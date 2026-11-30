@@ -498,10 +498,33 @@ pub fn check(obj: &Obj, code: &FunctionCode, img: &crate::pe::Image, sites: &[Si
     Check { refs }
 }
 
-/// Each call's target in order: ours as φ's addresses of the relocated callee (a direct call's or an import's
-/// `call [__imp_X]`), the original's as the address it calls (or the import slot it calls through). None when a call
-/// of ours has no callee φ places (a call through a register, our own section, a symbol φ does not know).
-fn call_sequences(obj: &Obj, code: &FunctionCode, refs_of: &Refs, theirs: &[u8], va: u32) -> Option<(Vec<Vec<i64>>, Vec<i64>)> {
+/// One call of a function's call sequence.
+#[derive(Clone, Debug, PartialEq)]
+enum Call {
+    /// a call of a named callee: ours by φ's addresses of it (a direct call's or an import's `call [__imp_X]`), the
+    /// original's by the one address it calls (or the import slot it calls through)
+    To(Vec<i64>),
+    /// a call through a register or a computed address (`call eax`, `call [esi+0x10]`): either side's, matched only
+    /// by another
+    Indirect,
+    /// a call of ours whose callee φ does not place: it matches any direct call of the original's
+    Unknown,
+}
+
+impl Call {
+    fn agrees(&self, theirs: &Call) -> bool {
+        match (self, theirs) {
+            (Call::To(e), Call::To(t)) => t.iter().any(|t| e.contains(t)),
+            (Call::Indirect, Call::Indirect) => true,
+            (Call::Unknown, Call::To(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Each call's callee in order, ours and the original's (None: a call of ours relocated against a symbol of no
+/// callee, e.g. our own section).
+fn call_sequences(obj: &Obj, code: &FunctionCode, refs_of: &Refs, theirs: &[u8], va: u32) -> Option<(Vec<Call>, Vec<Call>)> {
     let (cd, _) = code.code();
     let by_off: std::collections::HashMap<u32, usize> = code.relocs.iter().enumerate().map(|(k, (off, _))| (*off, k)).collect();
     let mut ours = vec![];
@@ -511,17 +534,26 @@ fn call_sequences(obj: &Obj, code: &FunctionCode, refs_of: &Refs, theirs: &[u8],
         }
         let o = i.addr - va;
         let field = if i.branch.size == 4 { Some(o + i.branch.at as u32) } else if i.disp.size == 4 { Some(o + i.disp.at as u32) } else { None };
-        let k = by_off.get(&field?)?;
+        let Some(k) = field.and_then(|f| by_off.get(&f)) else {
+            ours.push(Call::Indirect);
+            continue;
+        };
+        // a relocated displacement with a base or an index register (`call [g_fns + eax*4]`): computed
+        let computed = i.branch.size != 4 && i.ops.iter().any(|x| x.typ == crate::dis::OpType::Mem && (x.base != crate::dis::Reg::None || x.index != crate::dis::Reg::None));
+        if computed {
+            ours.push(Call::Indirect);
+            continue;
+        }
         let addend = obj.addend(code.secnum, &code.relocs[*k].1);
-        let expect = match &refs_of.targets[*k] {
+        ours.push(match &refs_of.targets[*k] {
             Target::Name { delta, .. } if !refs_of.expect[*k].is_empty() => {
                 // a call's field: the callee's start (rel32: the addend is -4 past it, ignored), an import's slot
                 let within = if i.branch.size == 4 { 0 } else { addend.wrapping_sub(*delta) as i32 as i64 };
-                refs_of.expect[*k].iter().map(|a| a + within).collect()
+                Call::To(refs_of.expect[*k].iter().map(|a| a + within).collect())
             }
+            Target::Name { .. } | Target::Anon(_) => Call::Unknown,
             _ => return None,
-        };
-        ours.push(expect);
+        });
     }
     let mut orig = vec![];
     for i in crate::dis::decode(theirs, va) {
@@ -529,15 +561,14 @@ fn call_sequences(obj: &Obj, code: &FunctionCode, refs_of: &Refs, theirs: &[u8],
             continue;
         }
         let o = (i.addr - va) as usize;
-        let t = match i.target {
-            Some(t) => t as i64,
+        orig.push(match i.target {
+            Some(t) => Call::To(vec![t as i64]),
             None if i.disp.size == 4 && i.ops.iter().any(|x| x.typ == crate::dis::OpType::Mem && x.base == crate::dis::Reg::None && x.index == crate::dis::Reg::None) => {
                 let at = o + i.disp.at as usize;
-                u32::from_le_bytes(theirs.get(at..at + 4)?.try_into().ok()?) as i64
+                Call::To(vec![u32::from_le_bytes(theirs.get(at..at + 4)?.try_into().ok()?) as i64])
             }
-            None => return None,
-        };
-        orig.push(t);
+            None => Call::Indirect,
+        });
     }
     Some((ours, orig))
 }
@@ -554,7 +585,7 @@ impl Check {
             return self;
         }
         let Some((ours, orig)) = call_sequences(obj, code, refs_of, theirs, va) else { return self };
-        if ours.len() != orig.len() || ours.iter().zip(&orig).any(|(e, t)| !e.contains(t)) {
+        if ours.len() != orig.len() || ours.iter().zip(&orig).any(|(e, t)| !e.agrees(t)) {
             return self;
         }
         self.refs.retain(|r| !(r.differs() && r.rule == "M8" && calls.contains(&r.ins)));
@@ -967,6 +998,41 @@ mod tests {
         let (obj, code) = ours();
         let refs = Refs::new(&obj, &code, phi);
         check(&obj, &code, img, &sites_matched(&code, img, VA), &refs, phi)
+    }
+
+    /// Register-rotated hunks paired `call _strupr` with the original's `call sprintf` although both sides make the
+    /// same calls (bug report false-m8-from-misaligned-calls): the call sequences settle it, also when a call
+    /// through a register stands between them (that made the sequence unknown, the M8 stayed).
+    #[test]
+    fn misaligned_calls_settle_through_indirect_calls() {
+        // ours: call _g_a; call eax; call _g_b; ret
+        let code = [0xe8u8, 0, 0, 0, 0, 0xff, 0xd0, 0xe8, 0, 0, 0, 0, 0xc3];
+        let relocs = [(1u32, 2u32, 0x14u16), (8, 3, 0x14)];
+        let syms = [(".text", 0, 1, 3), ("_f", 0, 1, 2), ("_g_a", 0, 0, 2), ("_g_b", 0, 0, 2)];
+        let obj = Obj::parse(&crate::coff::testlib::code_obj(&code, &relocs, &syms)).unwrap();
+        let code = obj.function_code(obj.function_index()["f"]);
+        let theirs = |x: u32, y: u32| {
+            let mut t = vec![0xe8u8];
+            t.extend(x.wrapping_sub(VA + 5).to_le_bytes());
+            t.extend([0xff, 0xd0, 0xe8]);
+            t.extend(y.wrapping_sub(VA + 12).to_le_bytes());
+            t.push(0xc3);
+            t.resize(0x60, 0xcc);
+            crate::pe::Image::parse(build_with(None, Some(&t))).unwrap()
+        };
+        let p = phi(&[]);
+        let refs = Refs::new(&obj, &code, &p);
+        // the same calls; the alignment paired our first call with the original's second
+        let img = theirs(A, B);
+        let sites = vec![Site { k: 0, ins: VA, to: B, exact: true, near: vec![] }, Site { k: 1, ins: VA + 7, to: B, exact: true, near: vec![] }];
+        let c = check(&obj, &code, &img, &sites, &refs, &p);
+        assert_eq!(c.differs().count(), 1);
+        assert_eq!(c.settle_calls(&obj, &code, &refs, &img.read(VA, 13), VA).differs().count(), 0);
+        // the calls swapped: a difference of the sequence, it stays
+        let img = theirs(B, A);
+        let c = check(&obj, &code, &img, &sites_matched(&code, &img, VA), &refs, &p);
+        assert_eq!(c.differs().count(), 2);
+        assert_eq!(c.settle_calls(&obj, &code, &refs, &img.read(VA, 13), VA).differs().count(), 2);
     }
 
     #[test]
