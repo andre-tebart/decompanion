@@ -200,8 +200,12 @@ fn decide<'a>(is_byte: bool, chk: &crate::refcheck::Check, judged: impl Fn() -> 
         let proof = if chk.literal_differs() { None } else { judged().2 };
         code_grade(true, false, proof.is_some(), chk)
     } else {
-        let (v, _, proof, _) = judged();
-        code_grade(false, v.shape, proof.is_some(), chk)
+        let (v, _, proof, slots) = judged();
+        let g = code_grade(false, v.shape, proof.is_some(), chk);
+        // another element or field of a paired local (slotmap.rs) is another value, whatever the hunk classes call
+        // its displacement (slots): a meaning difference, unless a proof shows the behaviour the same. Measured on
+        // gildegold: no shape function had one, four reported wrong reads graded shape had
+        if g == "shape" && proof.is_none() && !slots.is_empty() { "draft" } else { g }
     }
 }
 
@@ -384,6 +388,9 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
             if g == "shape" && !lines.is_empty() {
                 w.push(format!("B2 shape: the same behaviour, proved ({} block pairs) with every reference at φ's address: the references \
                                 cross ({rules}); the hunks: {}", proof.unwrap_or(0), v.summary()));
+            } else if g == "draft" && v.shape && proof.is_none() && !judged().3.is_empty() && chk.differs().next().is_none() {
+                // the hunks are shape, a read of a paired local is at another element or field
+                w.push(format!("B3 draft: {} access(es) of a paired local read another element or field (M.slotmap): a meaning difference; the hunks: {}", judged().3.len(), v.summary()));
             } else if g == "draft" && (v.shape || proof.is_some()) {
                 // the code is shape, a reference it makes is not the original's
                 w.push(format!("B3 draft: {} reference(s) differ from the original's ({rules}): a meaning difference; the hunks: {}",
@@ -402,8 +409,9 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
             }
             why = w;
         }
-        // the census and our addresses used as numbers: listed and warned (not yet a concrete difference: to be
-        // measured on a project first)
+        // another element of a paired local (M.slotmap: a meaning difference, the grade has it), the census and our
+        // addresses used as numbers (listed and warned: not yet a concrete difference, to be measured on a project
+        // first)
         let name = f.src.s("symbol").unwrap_or("");
         if !is_byte {
             for d in &judged().3 {

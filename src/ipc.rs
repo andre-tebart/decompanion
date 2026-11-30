@@ -22,6 +22,12 @@ pub fn address(root: &Path) -> String {
     }
 }
 
+/// build/dcp-daemon-busy.json of a project root: the request the daemon runs now ({"argv", "started", "pid"}), so
+/// that a client waiting for it can say what it waits for.
+pub fn busy_path(root: &Path) -> PathBuf {
+    root.join("build").join("dcp-daemon-busy.json")
+}
+
 /// build/dcp-daemon.json of a project root.
 pub fn info_path(root: &Path) -> PathBuf {
     root.join("build").join("dcp-daemon.json")
@@ -140,14 +146,21 @@ mod sys {
         }
     }
 
-    /// The client's side: open the pipe, waiting while every instance is busy (another command runs).
-    pub fn connect(addr: &str) -> std::io::Result<std::fs::File> {
+    /// The client's side: open the pipe, waiting while every instance is busy (another command runs);
+    /// `on_wait` is called once when the wait passes a second.
+    pub fn connect(addr: &str, on_wait: &mut dyn FnMut()) -> std::io::Result<std::fs::File> {
         let name = wide(addr);
+        let t0 = std::time::Instant::now();
+        let mut said = false;
         loop {
             match std::fs::OpenOptions::new().read(true).write(true).open(addr) {
                 Ok(f) => return Ok(f),
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
-                    unsafe { WaitNamedPipeW(name.as_ptr(), 0xFFFF_FFFF) };
+                    unsafe { WaitNamedPipeW(name.as_ptr(), 1000) };
+                    if !said && t0.elapsed() >= std::time::Duration::from_secs(1) {
+                        said = true;
+                        on_wait();
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -185,7 +198,8 @@ mod sys {
         }
     }
 
-    pub fn connect(addr: &str) -> std::io::Result<std::fs::File> {
+    /// The client's side (a busy daemon accepts into the backlog: no wait here).
+    pub fn connect(addr: &str, _on_wait: &mut dyn FnMut()) -> std::io::Result<std::fs::File> {
         let s = UnixStream::connect(addr)?;
         Ok(unsafe { std::fs::File::from_raw_fd(s.into_raw_fd()) })
     }

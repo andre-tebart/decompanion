@@ -407,7 +407,9 @@ fn check(io: &mut Io, sel: &Sel, strict: bool, against: Option<String>) -> Resul
     let mut failed = false;
     let base = against.as_ref().map(|rev| crate::queues::grades_baseline_at(&p0.root.to_string_lossy(), rev));
     for name in every_target(sel)? {
-        let (p, _) = build_target(io, sel, Some(&name), true, false)?;
+        let (p, rep) = build_target(io, sel, Some(&name), true, false)?;
+        // the grade changes of the compile this check made (an edit not built yet): a fall is named as it happens
+        io.report("check", &rep.changes.iter().map(|c| format!("  {c}")).collect::<Vec<_>>(), None, 0);
         let built = glue::has_build(&p)?;
         if built && crate::lintrun::lint_available(&p) {
             crate::matchcmd::lint_command(&p)?;
@@ -552,9 +554,10 @@ fn build(io: &mut Io, sel: &Sel, all_targets: bool, force: bool, units: bool, va
         if i > 0 {
             io.say("");
         }
+        let before = crate::queues::grade_snapshot(&open(sel, name.as_deref())?.store_path());
         let (mut p, rep) = build_target(io, sel, name.as_deref(), false, force)?;
-        let (lines, bad) = crate::clicmd::build_summary(&p, (rep.units, rep.compiled, rep.removed, rep.ms), units)?;
-        io.report("build", &lines, None, 0);
+        let compile = (rep.units, rep.compiled, rep.removed, rep.ms);
+        let (mut lines, bad) = crate::clicmd::build_summary(&p, compile, units)?;
         failed = failed || bad;
         // the declaration-set sweeps (tiebreak.rs): the functions that fell, so that M1 tells a declaration-set move
         // from a fall, and the close functions this tree changed, so that a text only the declaration set keeps from
@@ -572,9 +575,19 @@ fn build(io: &mut Io, sel: &Sel, all_targets: bool, force: bool, units: bool, va
         let cleared = crate::queues::grades_auto_clear(&p)?;
         let cl: Vec<String> = cleared.iter().map(|l| format!("  {l}")).collect();
         io.report("build", &cl, None, 0);
+        let mut changes = rep.changes;
         if !cleared.is_empty() {
             p = build_target(io, sel, name.as_deref(), true, force)?.0;
+            lines = crate::clicmd::build_summary(&p, compile, units)?.0;
         }
+        if !cleared.is_empty() || !probed.is_empty() && !bad {
+            changes = crate::queues::grade_changes(&before, &crate::queues::grade_snapshot(&p.store_path()), glue::RAISED_SHOWN);
+        }
+        // the summary last, after the refresh of a tag clear (its totals count the cleared tags), with the grade
+        // changes since the grades the build found before its `grades:` totals, the target's last line
+        let at = lines.iter().rposition(|l| l.starts_with("  grades: ")).unwrap_or(lines.len());
+        lines.splice(at..at, changes.iter().map(|c| format!("  {c}")));
+        io.report("build", &lines, None, 0);
         if let Some(v) = &variant {
             let (lines, ok) = crate::run::variant_build_command(&p, v, force)?;
             io.report("build", &lines, None, 0);

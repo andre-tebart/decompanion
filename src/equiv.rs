@@ -678,6 +678,7 @@ enum Term {
     Tail(u32),
 }
 
+#[derive(Clone)]
 struct Block {
     ins: Vec<Ins>,
     term: Term,
@@ -2209,14 +2210,49 @@ fn attempt(ca: &Cfg, cb: &Cfg, esc0: (Esc, Esc)) -> Result<Outcome, (Esc, Esc)> 
         let (Some(ba), Some(bb)) = (ca.blocks.get(&a), cb.blocks.get(&b)) else {
             return unknown("a jump to no block".into(), a, b);
         };
-        let ra = match run(&mut ar, ba, pair, 0, &corr) {
+        let (mut ba, mut bb) = (std::borrow::Cow::Borrowed(ba), std::borrow::Cow::Borrowed(bb));
+        let mut ra = match run(&mut ar, &ba, pair, 0, &corr) {
             Ok(r) => r,
             Err((e, at)) => return unknown(e, at, b),
         };
-        let rb = match run(&mut ar, bb, pair, 1, &corr) {
+        let mut rb = match run(&mut ar, &bb, pair, 1, &corr) {
             Ok(r) => r,
             Err((e, at)) => return unknown(e, a, at),
         };
+        // blocks cut at other places (a jump-threaded or split layout: one side jumps on where the other goes on
+        // in the same block): the side whose block ends in a plain jump, with its effects a part of the other's
+        // from the start (or all of them, the other's block ending otherwise), runs on into the jump's block, as one
+        // block of the two (at most 4 joined, never into a block already joined)
+        let mut joined: (Vec<u32>, Vec<u32>) = (vec![a], vec![b]);
+        loop {
+            let ahead = |x: &[Effect], y: &[Effect]| x.len() < y.len() && y[..x.len()] == *x;
+            let on = |t: &Term, u: &Term, x: &[Effect], y: &[Effect]| match (t, u) {
+                (Term::Jmp(_), Term::Jmp(_)) => ahead(x, y),
+                (Term::Jmp(_), _) => ahead(x, y) || x == y,
+                _ => false,
+            };
+            let side = if on(&ba.term, &bb.term, &ra.effects, &rb.effects) {
+                0
+            } else if on(&bb.term, &ba.term, &rb.effects, &ra.effects) {
+                1
+            } else {
+                break;
+            };
+            let (c, blk, chain) = if side == 0 { (ca, &mut ba, &mut joined.0) } else { (cb, &mut bb, &mut joined.1) };
+            let Term::Jmp(t) = blk.term else { break };
+            let t = c.thread(t);
+            let Some(next) = c.blocks.get(&t).filter(|_| chain.len() < 5 && !chain.contains(&t)) else { break };
+            chain.push(t);
+            let mut ins = blk.ins.clone();
+            ins.extend(next.ins.iter().cloned());
+            *blk = std::borrow::Cow::Owned(Block { ins, term: next.term.clone() });
+            let r = match run(&mut ar, blk, pair, side, &corr) {
+                Ok(r) => r,
+                Err((e, at)) => return if side == 0 { unknown(e, at, b) } else { unknown(e, a, at) },
+            };
+            if side == 0 { ra = r } else { rb = r }
+        }
+        let (ba, bb) = (&*ba, &*bb);
         lower(&mut low.0, ra.esc);
         lower(&mut low.1, rb.esc);
         if ra.effects != rb.effects || std::env::var_os("DCP_EQUIV_TRACE").is_some() {
@@ -2227,7 +2263,23 @@ fn attempt(ca: &Cfg, cb: &Cfg, esc0: (Esc, Esc)) -> Result<Outcome, (Esc, Esc)> 
         }
         if ra.effects != rb.effects {
             let k = ra.effects.iter().zip(&rb.effects).position(|(x, y)| x != y).unwrap_or(ra.effects.len().min(rb.effects.len()));
-            return unknown(differ(ra.effects.get(k), rb.effects.get(k), &ar), a, b);
+            let mut why = differ(ra.effects.get(k), rb.effects.get(k), &ar);
+            // the shorter side's block ends at a branch before the effect (ch_UpdateLowPoly: ours threads the tail
+            // past a test of the slot it made already and stores, the original tests the slot again first): the
+            // blocks are cut otherwise, the effect may well lie behind that branch - an alignment the prover does
+            // not follow yet, not shown to be a missing effect
+            let short = match ra.effects.len().cmp(&rb.effects.len()) {
+                std::cmp::Ordering::Less => Some((ba, "ours'")),
+                std::cmp::Ordering::Greater => Some((bb, "the original's")),
+                std::cmp::Ordering::Equal => None,
+            };
+            if let Some((blk, whose)) = short.filter(|_| k == ra.effects.len().min(rb.effects.len())) {
+                if let (Term::Cond(..), Some(br)) = (&blk.term, blk.ins.last()) {
+                    why = format!("{why}; {whose} block branches before it ({} at {:#x}): blocks cut otherwise (a threaded jump, a test \
+                                   made again), the effect may lie behind the branch", br.mn, br.addr);
+                }
+            }
+            return unknown(why, a, b);
         }
         if ra.fpu.len() != rb.fpu.len() {
             return unknown("the FPU stacks differ in depth".into(), a, b);
@@ -2774,6 +2826,24 @@ mod tests {
         // a store of another value
         let c = [0x8b, 0x4c, 0x24, 0x08, 0x89, 0x0d, 0x00, 0x00, 0x50, 0x00, 0xc3]; // mov ecx,[esp+8]; mov [0x500000],ecx
         assert!(matches!(p(&a, &c), Outcome::Unknown(_)));
+    }
+
+    #[test]
+    fn blocks_cut_at_other_places() {
+        // ours jumps to its second store (a threaded tail), the original has it inline:
+        // mov eax,[esp+4]; mov dword [eax],1; jmp L; int3; L: mov dword [eax+4],2; ret
+        let ours = |v: u8| vec![0x8b, 0x44, 0x24, 0x04, 0xc7, 0x00, 0x01, 0, 0, 0, 0xeb, 0x01, 0xcc, 0xc7, 0x40, 0x04, v, 0, 0, 0, 0xc3];
+        let orig = [0x8b, 0x44, 0x24, 0x04, 0xc7, 0x00, 0x01, 0, 0, 0, 0xc7, 0x40, 0x04, 0x02, 0, 0, 0, 0xc3];
+        assert!(matches!(p(&ours(2), &orig), Outcome::Equal { .. }), "{:?}", p(&ours(2), &orig));
+        assert!(matches!(p(&orig, &ours(2)), Outcome::Equal { .. }), "{:?}", p(&orig, &ours(2)));
+        // another value stored behind the jump: not the same
+        assert!(matches!(p(&ours(3), &orig), Outcome::Unknown(_)));
+        // ch_UpdateLowPoly: the original tests ecx again before the store ours makes at once (mov eax,[esp+4];
+        // mov ecx,[esp+8]; test ecx,ecx; je L; [test ecx,ecx; je L;] mov [eax],ecx; L: ret): the stop names the branch
+        let ours = [0x8b, 0x44, 0x24, 0x04, 0x8b, 0x4c, 0x24, 0x08, 0x85, 0xc9, 0x74, 0x02, 0x89, 0x08, 0xc3];
+        let orig = [0x8b, 0x44, 0x24, 0x04, 0x8b, 0x4c, 0x24, 0x08, 0x85, 0xc9, 0x74, 0x06, 0x85, 0xc9, 0x74, 0x02, 0x89, 0x08, 0xc3];
+        let Outcome::Unknown(s) = p(&ours, &orig) else { panic!() };
+        assert!(s.why.starts_with("one side has an effect the other does not: ours store4") && s.why.contains("the original's block branches before it (je at 0x40100e)"), "{}", s.why);
     }
 
     #[test]

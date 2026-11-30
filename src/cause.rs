@@ -103,6 +103,15 @@ impl Changes {
         git(root, &args).unwrap_or_default().lines().take(max).map(|l| l.chars().take(90).collect()).collect()
     }
 
+    /// The commits since the base that changed lines lo..=hi of `file` as HEAD has them (git log -L), newest first,
+    /// at most `max`.
+    pub fn commits_of_lines(&self, root: &str, file: &str, lo: i64, hi: i64, max: usize) -> Vec<String> {
+        let range = format!("{}..HEAD", self.rev);
+        let l = format!("-L{lo},{hi}:{}", file.replace('\\', "/"));
+        git(root, &["log", "--format=%h %s", "--no-patch", &l, &range]).unwrap_or_default().lines().filter(|x| !x.trim().is_empty())
+            .take(max).map(|x| x.chars().take(90).collect()).collect()
+    }
+
     /// What changed of the inputs of the unit compiled from `file` (project-relative).
     pub fn of_unit(&self, root: &str, file: &str) -> Cause {
         let own = norm(file);
@@ -147,10 +156,32 @@ impl Cause {
     }
 
     /// `text`, with the commits since the base that made the change (wrap-unexplained-grade-change.md: a raise by a
-    /// shared macro fixed for another function, or by a fix committed outside a session, named no edit).
-    pub fn text_with_commits(&self, ch: &Changes, root: &str, max: usize) -> String {
+    /// shared macro fixed for another function, or by a fix committed outside a session, named no edit). `lines`:
+    /// the function's (file, first, last line) today: of its own unit's commits only those that changed these lines
+    /// count (every function of a unit was credited with the unit's last commits, another function's among them),
+    /// with the headers' commits after them.
+    pub fn text_with_commits(&self, ch: &Changes, root: &str, max: usize, lines: Option<(&str, i64, i64)>) -> String {
         let t = self.text(&ch.since, max);
-        let c = ch.commits(root, &self.files(), 3);
+        let mut c = vec![];
+        let mut files = self.files();
+        if let (Some((f, u)), Some((file, lo, hi))) = (&self.unit, lines) {
+            if lo >= 1 && hi >= lo && norm(f) == norm(file) {
+                c = ch.commits_of_lines(root, file, lo, hi, 3);
+                files.retain(|x| norm(x) != norm(f));
+                if c.is_empty() && !*u {
+                    // the unit's commits left the function's lines alone: its own text is not the cause
+                    let rest = ch.commits(root, &files, 3);
+                    let own = format!("its unit {f} changed");
+                    let t = t.replacen(&own, &format!("{own} (no commit since changed its lines)"), 1);
+                    return if rest.is_empty() { t } else { format!("{t}; by {}", rest.join(", ")) };
+                }
+            }
+        }
+        for x in ch.commits(root, &files, 3) {
+            if c.len() < 3 && !c.contains(&x) {
+                c.push(x);
+            }
+        }
         if c.is_empty() { t } else { format!("{t}; by {}", c.join(", ")) }
     }
 
@@ -198,6 +229,40 @@ mod tests {
         let c = Changes::of("abc1234", &[("include/T.h", true), ("src/local.h", false), ("src/a.c", false)]).of_unit(&root, "src/a.c");
         assert_eq!(c.text("abc1234", 3), "since abc1234: its unit src/a.c changed; include/t.h changed, uncommitted (src/a.c > include/a.h > include/t.h); src/local.h changed");
         assert_eq!(c.text("abc1234", 1), "since abc1234: its unit src/a.c changed; include/t.h changed, uncommitted (src/a.c > include/a.h > include/t.h); 1 more headers changed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A grade change names the commits that changed the function's own lines, not the unit's last commits (a
+    /// sibling's commits were credited to every function of the unit); a function no commit touched says so.
+    #[test]
+    fn commits_by_the_functions_lines() {
+        let dir = crate::testkit::scratch("cause-lines");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        let g = |args: &[&str]| assert!(std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args)
+            .current_dir(&dir).output().unwrap().status.success(), "{args:?}");
+        let text = |a: &str, b: &str, c: &str| format!("int a(void)\n{{\n    return {a};\n}}\n\nint b(void)\n{{\n    return {b};\n}}\n\nint c(void)\n{{\n    return {c};\n}}\n");
+        let commit = |t: String, m: &str| {
+            std::fs::write(dir.join("src/u.c"), t).unwrap();
+            g(&["add", "-A"]);
+            g(&["commit", "-q", "-m", m]);
+        };
+        g(&["init", "-q", "-b", "main"]);
+        commit(text("1", "1", "1"), "base");
+        let base = git(&root, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        commit(text("2", "1", "1"), "fix a");
+        commit(text("2", "2", "1"), "fix b");
+        let ch = Changes::since(&root, &base).unwrap();
+        let cause = ch.of_unit(&root, "src/u.c");
+        let a = cause.text_with_commits(&ch, &root, 3, Some(("src/u.c", 1, 4)));
+        assert!(a.contains("; by ") && a.contains(" fix a") && !a.contains("fix b"), "{a}");
+        let b = cause.text_with_commits(&ch, &root, 3, Some(("src/u.c", 6, 9)));
+        assert!(b.contains(" fix b") && !b.contains("fix a"), "{b}");
+        let c = cause.text_with_commits(&ch, &root, 3, Some(("src/u.c", 11, 14)));
+        assert!(c.contains("its unit src/u.c changed (no commit since changed its lines)") && !c.contains("; by "), "{c}");
+        let whole = cause.text_with_commits(&ch, &root, 3, None);
+        assert!(whole.contains("fix a") && whole.contains("fix b"), "without lines the unit's commits: {whole}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

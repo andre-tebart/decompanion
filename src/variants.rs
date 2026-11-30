@@ -141,6 +141,13 @@ pub fn parse(text: &str) -> std::result::Result<Vec<Variant>, String> {
                         };
                         return Err(format!("{at}: {why}"));
                     }
+                    // a marker glued to the end of a text line (a generator wrote the old text without its last
+                    // newline: `    }===`): the line is no marker, and the block's error would name the wrong thing
+                    (None, t) if (old.is_some() || new.is_some()) && glued_marker(t).is_some() => {
+                        let m = glued_marker(t).unwrap();
+                        return Err(format!("{at}: `{t}`: the {m} marker ends this line; a marker stands on a line of its own \
+                                            (the text before it lacks its newline)"));
+                    }
                     (None, t) => match (&mut old, &mut new) {
                         (_, Some(n)) => n.push(l),
                         (Some(o), None) => o.push(l),
@@ -178,6 +185,14 @@ pub fn parse(text: &str) -> std::result::Result<Vec<Variant>, String> {
     }
     finish(cur, &mut out)?;
     Ok(out)
+}
+
+/// The `===` or `>>>` a trimmed text line ends in after other text (`}===`, `0);>>>`); a run of the marker's
+/// character (`// =====`) is text.
+fn glued_marker(t: &str) -> Option<&'static str> {
+    ["===", ">>>"].into_iter().find(|m| {
+        t.strip_suffix(m).is_some_and(|r| r.trim_end().chars().last().is_some_and(|c| c != m.as_bytes()[0] as char))
+    })
 }
 
 /// For a block that does not apply: where its first old text absent from the function occurs in the rest of the
@@ -774,6 +789,11 @@ mod tests {
         // `=====` in a comment is text
         let v = parse("### c\n<<<\n    /* a\n       ===== */\n===\n    /* b */\n>>>\n").unwrap();
         assert_eq!(v[0].edit, Edit::Pairs(vec![("    /* a\n       ===== */".into(), "    /* b */".into(), Occ::Once)]));
+        // a marker glued to the end of the text (a generator's old text without its last newline) is named as such
+        let g = e("### a\n<<<\n    if (x)\n    }===\n    }\n>>>\n");
+        assert!(g.contains("line 3 of its text") && g.contains("`}===`: the === marker ends this line"), "{g}");
+        assert!(e("### a\n<<<\n    x;\n===\n    y == 0);>>>\n").contains("the >>> marker ends this line"));
+        assert!(parse("### c\n<<<\n    x; // =====\n===\n    y;\n>>>\n").is_ok(), "a run of = is text");
     }
 
     /// --apply writes the variant over the function's lines and keeps every other byte: a Latin-1 byte (0xfc) in

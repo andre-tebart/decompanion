@@ -288,6 +288,15 @@ fn changes(root: &str, base: &str) -> Result<Changes, String> {
     })
 }
 
+/// Each source function's (file, comment line, last line), by name: the lines whose commits caused its grade change.
+fn function_spans(p: &crate::project::Project) -> HashMap<String, (String, i64, i64)> {
+    let root = p.root.to_string_lossy().into_owned();
+    let src = p.input_hash("src").ok().flatten().unwrap_or_default();
+    let Ok(sc) = crate::frontend::scan(&root, Some(&src)) else { return HashMap::new() };
+    sc.functions().filter(|f| f.1 .5 > 0).map(|((file, _, _, name, ..), (_, _, _, comment, _, end, ..))| (name.clone(), (file.clone(), *comment as i64, *end as i64)))
+        .collect()
+}
+
 /// The functions of one target whose grade differs from the baseline ledger/grades.tsv at the base commit: (addr,
 /// unit, name, before `code+readability[ level]` or None for a new function, after or None for one gone).
 #[allow(clippy::type_complexity)]
@@ -418,7 +427,8 @@ pub fn session_report(root: &str, base: &str, targets: Vec<(String, &crate::proj
         out.push(format!("grades changed ({name}): {}", ch.len()));
         out.push(format!("  {}", handups(&ch)));
         let files = if ch.is_empty() { HashMap::new() } else { crate::compile::tu_keys(&tp.store_path()).unwrap_or_default() };
-        let mut causes: HashMap<String, String> = HashMap::new();
+        let mut causes: HashMap<String, crate::cause::Cause> = HashMap::new();
+        let mut spans: Option<HashMap<String, (String, i64, i64)>> = None;
         let by_addr: HashMap<i64, &Map<String, Value>> = rows.iter().map(|r| (r.get("addr").and_then(|v| v.as_i64()).unwrap_or(0), r)).collect();
         // the grade changes the declaration set made (tie-break sensitive, their own text the same: tiebreak.rs), one
         // line per changed header set
@@ -436,7 +446,12 @@ pub fn session_report(root: &str, base: &str, targets: Vec<(String, &crate::proj
             let cause = match (&b, &aft, files.get(&unit)) {
                 (Some(_), Some(_), Some(k)) => {
                     let ch = changes.get_or_insert_with(open_changes);
-                    ch.as_ref().map(|ch| causes.entry(unit.clone()).or_insert_with(|| ch.of_unit(root, &k.amalg).text_with_commits(ch, root, 3)).clone())
+                    // the unit's cause once, its commits per function: those that changed the function's own lines
+                    let lines = spans.get_or_insert_with(|| function_spans(p)).get(&fname).cloned();
+                    ch.as_ref().map(|ch| {
+                        let unit_cause = causes.entry(unit.clone()).or_insert_with(|| ch.of_unit(root, &k.amalg));
+                        unit_cause.text_with_commits(ch, root, 3, lines.as_ref().map(|(f, lo, hi)| (f.as_str(), *lo, *hi)))
+                    })
                 }
                 _ => None,
             };

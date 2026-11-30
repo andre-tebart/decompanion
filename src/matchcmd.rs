@@ -454,6 +454,18 @@ pub fn asmdiff_of(p: &crate::project::Project, name: &str, obj: &crate::coff::Ob
     asmdiff_render(p, r, name, None, false, false, View { changed: true, at: None, context: None, side: None, lines: false })
 }
 
+/// Whether `--regs` leaves the saves and restores of the callee-saved registers (Shape::save) as they are: they
+/// follow the renaming when VC6 pushed them where each register is first used (di_UpdateButtons: `push ebp` where
+/// the original has `push ebx`), and keep their names when both sides save in the same order whatever the function
+/// keeps in them (amt_ElectDeputies: ebx and ebp swapped for the whole function, both sides `push ebx; push ebp` -
+/// renamed, two differing pushes and two differing pops per return). As they are when so they read the original's
+/// sequence of saves and renamed (`renamed`: our texts) they do not.
+fn saves_keep_names(la: &[crate::x86::Line], lb: &[crate::x86::Line], renamed: &[String]) -> bool {
+    let saves = |t: &mut dyn Iterator<Item = &String>, l: &[crate::x86::Line]| t.zip(l).filter(|x| x.1.shape.save).map(|x| x.0.clone()).collect::<Vec<_>>();
+    let theirs = saves(&mut lb.iter().map(|x| &x.text), lb);
+    saves(&mut la.iter().map(|x| &x.text), la) == theirs && saves(&mut renamed.iter(), la) != theirs
+}
+
 fn asmdiff_render(p: &crate::project::Project, r: crate::asmcmd::Reading, name: &str, regs: Option<String>, all: bool, plain: bool,
                   view: View) -> Result<Out> {
     let mut a: Vec<String> = r.la.iter().map(|x| x.text.clone()).collect();
@@ -473,10 +485,16 @@ fn asmdiff_render(p: &crate::project::Project, r: crate::asmcmd::Reading, name: 
                 (k.to_string(), v.to_string())
             }).collect()
         };
-        a = crate::x86::rename_registers(&a, &pairs);
-        sa = crate::x86::rename_registers(&sa, &pairs);
+        let renamed = crate::x86::rename_registers(&a, &pairs);
+        // the saves and restores keep their names or follow the renaming: saves_keep_names
+        let raw_saves = saves_keep_names(&r.la, &r.lb, &renamed);
+        let keep = |old: &[String], new: Vec<String>| -> Vec<String> {
+            new.into_iter().zip(old).zip(&r.la).map(|((n, o), l)| if raw_saves && l.shape.save { o.clone() } else { n }).collect()
+        };
+        a = keep(&a, renamed);
+        sa = keep(&sa, crate::x86::rename_registers(&sa, &pairs));
         if let Some(map) = crate::shape::reg_map(&pairs.iter().map(|(k, v)| (crate::x86::full_reg(k), crate::x86::full_reg(v))).collect::<Vec<_>>()) {
-            ka = ka.iter().map(|s| crate::shape::rename(s, &map)).collect();
+            ka = ka.iter().map(|s| if raw_saves && s.save { s.clone() } else { crate::shape::rename(s, &map) }).collect();
         }
     }
     let b: Vec<String> = r.lb.iter().map(|x| x.text.clone()).collect();
@@ -1030,6 +1048,24 @@ mod tests {
         assert!(code == 1 && out[0].starts_with("promote=refused  dirty=1") && out[1] == "  dirty ?? include/net.h", "{out:?}");
         assert_eq!(read_baseline(&root), "target\taddress\n");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn regs_keep_or_rename_the_saves() {
+        let l = |code: &[u8]| crate::x86::listing(code, 0x1000, None, (0x400000, 0x800000), &Default::default());
+        let regs = [("ebx".to_string(), "ebp".to_string()), ("ebp".into(), "ebx".into())];
+        let renamed = |l: &[crate::x86::Line]| crate::x86::rename_registers(&l.iter().map(|x| x.text.clone()).collect::<Vec<_>>(), &regs);
+        // amt_ElectDeputies: both save ebx then ebp, the values inside swapped: the saves keep their names
+        // (push ebx; push ebp; mov ebp, 1; mov ebx, 2; pop ebp; pop ebx; ret, the original mov ebx, 1; mov ebp, 2)
+        let ours = l(&[0x53, 0x55, 0xbd, 1, 0, 0, 0, 0xbb, 2, 0, 0, 0, 0x5d, 0x5b, 0xc3]);
+        let orig = l(&[0x53, 0x55, 0xbb, 1, 0, 0, 0, 0xbd, 2, 0, 0, 0, 0x5d, 0x5b, 0xc3]);
+        assert!(ours[0].shape.save && ours[5].shape.save);
+        assert!(saves_keep_names(&ours, &orig, &renamed(&ours)));
+        // di_UpdateButtons: each register pushed where it is first used: the saves follow the renaming
+        // (push ebp; xor ebp, ebp; push ebx; mov ebx, 2; pop ebx; pop ebp; ret, the original the other way round)
+        let ours = l(&[0x55, 0x33, 0xed, 0x53, 0xbb, 2, 0, 0, 0, 0x5b, 0x5d, 0xc3]);
+        let orig = l(&[0x53, 0x33, 0xdb, 0x55, 0xbd, 2, 0, 0, 0, 0x5d, 0x5b, 0xc3]);
+        assert!(!saves_keep_names(&ours, &orig, &renamed(&ours)));
     }
 
     #[test]

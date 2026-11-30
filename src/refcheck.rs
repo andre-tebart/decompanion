@@ -473,7 +473,14 @@ pub fn check(obj: &Obj, code: &FunctionCode, img: &crate::pe::Image, sites: &[Si
             Target::Name { name, delta } => {
                 let a = base(s.to, *delta);
                 let expect = &refs_of.expect[s.k];
-                let state = if expect.is_empty() {
+                let named_so = || phi.names_at(a as i64).iter().any(|n| same_symbol(name, n))
+                    || img.imports().iter().find(|i| i.slot == a).and_then(|i| i.known_name()).is_some_and(|n| same_symbol(name, n));
+                let state = if expect.is_empty() && named_so() {
+                    // no address of ours, but the original's field is at the address φ names by our symbol under
+                    // the decoration (a library function or an import: strupr / _strupr, AIL_startup /
+                    // _AIL_startup@0): the same callee, checked by its name
+                    State::Same
+                } else if expect.is_empty() {
                     State::Open
                 } else if expect.contains(&(a as i64)) || (!s.exact && s.near.iter().any(|&n| expect.contains(&(base(n, *delta) as i64)))) {
                     State::Same
@@ -626,6 +633,21 @@ impl Check {
                           to {}; open, not checked", r.rule, r.ins - va, r.ours, named(phi, r.raw)),
         }).collect()
     }
+}
+
+/// Whether two symbol names are one C symbol under VC6's decorations: the import prefix (`__imp_`), the leading
+/// underscores (cdecl's `_`, OLDNAMES' `strupr` for `_strupr`) and stdcall's `@N` set aside.
+fn same_symbol(a: &str, b: &str) -> bool {
+    fn bare(s: &str) -> &str {
+        let s = s.rsplit_once('!').map_or(s, |x| x.1); // an import's label: DLL!name
+        let s = s.strip_prefix("__imp_").unwrap_or(s).trim_start_matches('_');
+        match s.rsplit_once('@') {
+            Some((n, k)) if !n.is_empty() && !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()) => n,
+            _ => s,
+        }
+    }
+    let (x, y) = (bare(a), bare(b));
+    !x.is_empty() && x == y
 }
 
 /// The note of a difference the alignment made: the queues read it (queues::risk), a line without it is a meaning
@@ -957,6 +979,14 @@ mod tests {
         assert_eq!(c.open().map(|r| r.ours.as_str()).collect::<Vec<_>>(), ["g_c"]);
         assert!(c.open_lines(&p, VA)[0].starts_with("M8 at +0x11: g_c has no address in φ"), "{:?}", c.open_lines(&p, VA));
         assert_eq!(crate::grade::code_grade(true, false, false, &c), "byte");
+        // the original's field is where φ names our symbol decorated (a library function, an import's slot): checked
+        // by the name, not open; another name there stays open
+        for n in ["_g_c", "_g_c@4", "__imp__g_c@8"] {
+            let c = run(&img, &phi(&[(C, n)]));
+            assert_eq!((c.open().count(), c.differs().count()), (0, 0), "{n}");
+        }
+        assert_eq!(run(&img, &phi(&[(C, "_g_d")])).open().count(), 1);
+        assert!(!same_symbol("g_c", "_g_cd") && !same_symbol("", "_") && same_symbol("strupr", "_strupr"));
         // the two loads swapped (a match-base report: v1a4 / v1a0, the bytes equal at this layout): two concrete
         // differences naming both targets; draft, unless a proof shows the effects the same
         let c = run(&image(B, A, VA + 0x40), &p);

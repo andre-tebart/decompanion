@@ -290,6 +290,17 @@ pub fn check(ours: &[u8], theirs: &[u8], va: u32, la: &[Line], lb: &[Line]) -> V
         (n >= 2 && 2 * n > total).then_some(d)
     };
     let paired: BTreeSet<(i32, i32, i32, i32)> = inside.iter().map(|x| (x.1, x.2, x.3, x.4)).collect();
+    // an access between two accesses of the pair of arrays that keep the correspondence (one below it, one above:
+    // a struct's field read once, between fields that pair at their own offsets) is inside one object on both
+    // sides, not a scalar after an array that the two frames lay out otherwise (ai_FillSaveSlots read hdr+0x5c
+    // where the original reads hdr+0x60, no other access of either field: graded shape on `slots 2`)
+    let bracketed = |sa: i32, sb: i32, d: i32, oa: i32| {
+        let keep = |x: &&(u32, i32, i32, i32, i32, usize)| x.1 == sa && x.2 == sb && x.4 - x.3 == d;
+        let agree: Vec<i32> = inside.iter().filter(keep).map(|x| x.3).collect();
+        // the paired bases are the objects' offset 0 on both sides: an access below every field when the
+        // correspondence is the identity
+        agree.len() >= 3 && (d == 0 && oa > 0 || agree.iter().any(|&o| o < oa)) && agree.iter().any(|&o| o > oa)
+    };
     // a hunk whose two sides touch the same elements of the pair of arrays (the original's offsets those of ours by
     // the correspondence, as multisets) is reordered code paired crosswise by position, no other element
     let crossed = |h: usize, sa: i32, sb: i32, d: i32| {
@@ -315,7 +326,8 @@ pub fn check(ours: &[u8], theirs: &[u8], va: u32, la: &[Line], lb: &[Line]) -> V
         let Some(d) = dominant(sa, sb) else { continue };
         let n = |m: &HashMap<i32, usize>, s: i32| m.get(&s).copied().unwrap_or(0);
         let missing = n(&ta_all, sa + oa) != n(&tb_all, sb + oa + d) && n(&ta_all, sa + ob - d) != n(&tb_all, sb + ob);
-        if oa != ob && ob - oa != d && (paired.contains(&(sa, sb, ob - d, ob)) || paired.contains(&(sa, sb, oa, oa + d))) && !crossed(h, sa, sb, d)
+        if oa != ob && ob - oa != d && (paired.contains(&(sa, sb, ob - d, ob)) || paired.contains(&(sa, sb, oa, oa + d)) || bracketed(sa, sb, d, oa))
+            && !crossed(h, sa, sb, d)
             && missing && seen.insert(at) {
             out.push(SlotDiff { off: at - va, ours: (sa, oa), theirs: (sb, ob) });
         }
@@ -578,6 +590,32 @@ mod tests {
         }
         c.extend([0x83, 0xc4, 0x60, 0xc3]);
         c
+    }
+
+    /// `sub esp, 0x60; lea eax, [esp+0x10]; push eax; call f; add esp, 4`, then a read of the struct's field at K and
+    /// plain reads at the given offsets of it (the fields that pair at their own offsets on both sides).
+    fn g(k: u8, others: &[u8]) -> Vec<u8> {
+        let mut c = vec![0x83, 0xec, 0x60, 0x8d, 0x44, 0x24, 0x10, 0x50, 0xe8, 0xf3, 0xef, 0x0f, 0x00, 0x83, 0xc4, 0x04, 0x8b, 0x44, 0x24, 0x10 + k];
+        for (n, o) in others.iter().enumerate() {
+            c.extend([0x8b, [0x4c, 0x54, 0x5c][n % 3], 0x24, 0x10 + o]);
+        }
+        c.extend([0x83, 0xc4, 0x60, 0xc3]);
+        c
+    }
+
+    /// A struct's field read once at another offset than the original's (ai_FillSaveSlots: hdr+0x5c for hdr+0x60, no
+    /// other access of either field) is listed when fields that pair at their own offsets lie above it (the base
+    /// below it): it is inside the struct on both sides. With every agreeing field below it, it may be a scalar after
+    /// the object that the two frames lay out otherwise: nothing.
+    #[test]
+    fn a_field_between_paired_fields_is_listed() {
+        let (a, b) = (g(0x10, &[0x4, 0x8, 0x20]), g(0x14, &[0x4, 0x8, 0x20]));
+        let got = check(&a, &b, VA, &lines(&a), &lines(&b));
+        assert_eq!(got, [SlotDiff { off: 0x10, ours: (-0x50, 0x10), theirs: (-0x50, 0x14) }], "{got:?}");
+        let (a, b) = (g(0x10, &[0x4, 0x8, 0xc]), g(0x14, &[0x4, 0x8, 0xc]));
+        assert_eq!(check(&a, &b, VA, &lines(&a), &lines(&b)), [], "nothing agreeing above it");
+        let (a, b) = (g(0x10, &[0x4, 0x20]), g(0x14, &[0x4, 0x20]));
+        assert_eq!(check(&a, &b, VA, &lines(&a), &lines(&b)), [], "two agreeing fields are no correspondence");
     }
 
     #[test]

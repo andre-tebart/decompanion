@@ -85,8 +85,25 @@ fn info(root: &Path) -> Option<Info> {
 /// A connection to the running daemon of root (and its key), or None.
 fn connect(root: &Path) -> Option<(ipc::Conn, Info)> {
     let i = info(root)?;
-    let c = ipc::connect(&i.address).ok()?;
+    let c = ipc::connect(&i.address, &mut || say_waiting(root)).ok()?;
     Some((c, i))
+}
+
+/// A client that waits for the daemon (it runs another request: requests run one at a time) says so on stderr,
+/// once per process, with the request it waits for.
+fn say_waiting(root: &Path) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let busy: Option<Value> = std::fs::read_to_string(ipc::busy_path(root)).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let what = busy.map(|b| {
+        let argv: Vec<&str> = b["argv"].as_array().map(|a| a.iter().skip(1).filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let secs = (now - b["started"].as_f64().unwrap_or(now)).max(0.0) as u64;
+        format!(": it runs `dcp {}` (pid {}, for {secs} s)", argv.join(" "), b["pid"])
+    }).unwrap_or_default();
+    let _ = writeln!(std::io::stderr(), "dcp: waiting for the daemon{what}; requests run one at a time (--no-daemon runs this one apart)");
 }
 
 /// The daemon of root, started when none answers: a copy of this executable (build/daemon/dcp-<build>.exe, so a

@@ -883,6 +883,9 @@ pub fn rules_command(p: &crate::project::Project, verbose: bool) -> Result<Vec<S
 
 // ------------------------------------------------------------------------------------------------ build / check
 
+/// The error findings a build summary lists one by one.
+const ERRORS_SHOWN: usize = 5;
+
 /// `dcp build`'s summary of one target after its compile: (units, compiled, removed, ms) of the compile; `units`
 /// lists every unit's build row, not only the failed ones. (lines, failed).
 pub fn build_summary(p: &crate::project::Project, compile: (i64, i64, i64, i64), units: bool) -> Result<(Vec<String>, bool)> {
@@ -907,6 +910,22 @@ pub fn build_summary(p: &crate::project::Project, compile: (i64, i64, i64, i64),
     }
     let no_unit = no_unit_files(p)?;
     out.extend(no_unit.iter().map(|m| format!("  L.src {m}")));
+    // the bug / error findings the session gate fails on (an extern declared unlike its definition: M5), named when
+    // the build makes them, not first at the wrap; the full link's M.layout is `dcp check`'s
+    let conf = findings(&db, None)?;
+    let errs = by_category(conf.iter().filter(|c| c.0 == "bug" || c.0 == "error"));
+    if !errs.is_empty() {
+        let mut n: BTreeMap<&str, usize> = BTreeMap::new();
+        for c in &errs {
+            *n.entry(c.1.as_str()).or_default() += 1;
+        }
+        out.push(format!("  errors={}  {}  (the gate fails on them: dcp check)", errs.len(),
+                         n.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")));
+        out.extend(errs.iter().take(ERRORS_SHOWN).map(|c| format!("    {}", finding_line(c))));
+        if errs.len() > ERRORS_SHOWN {
+            out.push(format!("    .. and {} more", errs.len() - ERRORS_SHOWN));
+        }
+    }
     let rows = crate::queues::function_grades(&db)?;
     if !rows.is_empty() {
         let mut c: BTreeMap<(String, String), usize> = BTreeMap::new();

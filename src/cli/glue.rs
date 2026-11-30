@@ -102,6 +102,7 @@ pub struct Compiled {
     pub compiled: i64,
     pub removed: i64,
     pub ms: i64,
+    pub changes: Vec<String>, // the grade changes the compile made (queues::grade_changes), falls first
 }
 
 /// Bring the objects of the target up to date (compile.rs); the inputs the compile changed are forgotten. `log`:
@@ -116,7 +117,7 @@ pub fn ensure(io: &mut Io, p: &Project, log: bool, force: bool) -> Result<Compil
             io.say(l);
         }
     }
-    Ok(Compiled { names: compiled.clone(), units: units as i64, compiled: compiled.len() as i64, removed: removed.len() as i64, ms })
+    Ok(Compiled { names: compiled.clone(), units: units as i64, compiled: compiled.len() as i64, removed: removed.len() as i64, ms, changes: vec![] })
 }
 
 /// A project that lints (a `dcp lint` ran before, libclang is there): lint the units that changed since, before the
@@ -128,12 +129,18 @@ pub fn lint_built(p: &Project) -> Result<()> {
     Ok(())
 }
 
-/// Compile the stale units of one target and refresh its rules: (project, compile report).
+/// The raises a build names one by one (the falls are named every one).
+pub const RAISED_SHOWN: usize = 20;
+
+/// Compile the stale units of one target and refresh its rules: (project, compile report with the grade changes
+/// against the store's grades before it).
 pub fn build_target(io: &mut Io, sel: &Sel, target: Option<&str>, quiet: bool, force: bool) -> Result<(Project, Compiled)> {
     let p = open(sel, target)?;
-    let rep = ensure(io, &p, !quiet, force)?;
+    let before = crate::queues::grade_snapshot(&p.store_path());
+    let mut rep = ensure(io, &p, !quiet, force)?;
     lint_built(&p)?;
     refresh(io, &p, false, false)?;
+    rep.changes = crate::queues::grade_changes(&before, &crate::queues::grade_snapshot(&p.store_path()), RAISED_SHOWN);
     Ok((p, rep))
 }
 

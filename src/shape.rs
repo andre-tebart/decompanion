@@ -193,11 +193,16 @@ struct Unify {
     slots: Slots,
     sfwd: HashMap<(Reg, Num), (Reg, Num)>,
     sback: HashMap<(Reg, Num), (Reg, Num)>,
+    /// a pair bound by a write of a part only (renew_part: `mov dl, ..` against `mov al, ..`), by our register: the
+    /// part (gpr_part's numbering) the pair holds for, 0 when it holds for the whole register; the rest of the two
+    /// registers is what each held before, so any other part read is no renaming
+    part: [u8; 8],
 }
 
 impl Unify {
     fn new(allowed: u8, slots: Slots) -> Unify {
-        Unify { allowed, fwd: [Bind::Free; 8], back: [Bind::Free; 8], kill: false, pairs: vec![], slots, sfwd: HashMap::new(), sback: HashMap::new() }
+        Unify { allowed, fwd: [Bind::Free; 8], back: [Bind::Free; 8], kill: false, pairs: vec![], slots, sfwd: HashMap::new(), sback: HashMap::new(),
+                part: [0; 8] }
     }
 
     /// The same with the map renewed where both sides overwrite a register (explain's classes: a hunk reuses a
@@ -221,6 +226,7 @@ impl Unify {
     }
 
     fn bind(&mut self, ga: u8, gb: u8) {
+        self.part[ga as usize] = 0;
         self.fwd[ga as usize] = Bind::To(gb);
         self.back[gb as usize] = Bind::To(ga);
         if !self.pairs.contains(&(ga, gb)) {
@@ -233,6 +239,10 @@ impl Unify {
             Ok(p) => p,
             Err(same) => return same,
         };
+        // a pair of a part only: the other parts still hold the registers' old values
+        if self.part[ga as usize] != 0 && dis::gpr_part(a).map(|p| p.1) != Some(self.part[ga as usize]) {
+            return false;
+        }
         match (self.fwd[ga as usize], self.back[gb as usize]) {
             (Bind::Free, Bind::Free) => {
                 self.bind(ga, gb);
@@ -260,6 +270,34 @@ impl Unify {
             }
         }
         self.bind(ga, gb);
+        true
+    }
+
+    /// Both sides overwrite the same part of a and b (`mov dl, byte ptr [eax + 0x54]` against `mov al, byte ptr
+    /// [eax + 0x54]`, ls_ReadSceneRecords): that part corresponds from here on, the rest of each register keeps
+    /// what it held. A pair the renaming already has stays whole (`xor edx, edx` then `mov dl, ..` on both sides:
+    /// the zero-extension idiom keeps edx whole), and so does a pair of two registers still free (the renaming
+    /// takes their old values as corresponding, as `reg` would). Otherwise the old partners lose their correspondence as in renew,
+    /// and the new pair holds for the part alone (Unify::part): a read of the whole or another part of either
+    /// register is no renaming.
+    fn renew_part(&mut self, a: Reg, b: Reg) -> bool {
+        let (ga, gb) = match self.renamable(a, b) {
+            Ok(p) => p,
+            Err(same) => return same,
+        };
+        let p = dis::gpr_part(a).map_or(0, |p| p.1);
+        if self.fwd[ga as usize] == Bind::To(gb) && (self.part[ga as usize] == 0 || self.part[ga as usize] == p) {
+            return true;
+        }
+        // two registers the hunk has not paired yet: the renaming takes them as corresponding whole, rest and all
+        if (self.fwd[ga as usize], self.back[gb as usize]) == (Bind::Free, Bind::Free) {
+            self.bind(ga, gb);
+            return true;
+        }
+        if !self.renew(a, b) {
+            return false;
+        }
+        self.part[ga as usize] = p;
         true
     }
 
@@ -315,6 +353,15 @@ impl Unify {
             if let (Opnd::Reg(x), Opnd::Reg(y)) = (a.ops[0], b.ops[0]) {
                 // what it reads first (`mov esi, [esi + 0x10]` reads the old esi), then the overwrite
                 return a.ops[1..].iter().zip(&b.ops[1..]).all(|(x, y)| self.op(x, y)) && self.renew(x, y);
+            }
+        }
+        // a part of a register written without its old value being read (a byte or word `mov`, a setcc)
+        if self.kill && (a.mn == "mov" || a.mn.starts_with("set")) {
+            if let (Some(Opnd::Reg(x)), Some(Opnd::Reg(y))) = (a.ops.first(), b.ops.first()) {
+                let part = |r: Reg| dis::gpr_part(r).map_or(0, |p| p.1);
+                if part(*x) != 0 && part(*x) == part(*y) {
+                    return a.ops[1..].iter().zip(&b.ops[1..]).all(|(x, y)| self.op(x, y)) && self.renew_part(*x, *y);
+                }
             }
         }
         a.ops.iter().zip(&b.ops).all(|(x, y)| self.op(x, y))
@@ -566,8 +613,8 @@ pub(crate) fn st_masked(s: &Shape) -> Shape {
 
 /// The renaming of registers most of a function agrees on (`asmdiff --regs auto`): the two listings aligned with
 /// their registers masked, every aligned pair votes for the registers it pairs (ours -> the original's, whole
-/// registers, esp never), and the pairs with the most votes are taken while they stay one-to-one. The pairs that
-/// move something, by our names.
+/// registers, esp never; a save or restore of a callee-saved register votes for nothing), and the pairs with the
+/// most votes are taken while they stay one-to-one. The pairs that move something, by our names.
 pub fn voted_renaming(a: &[Shape], b: &[Shape]) -> Vec<(String, String)> {
     let (ma, mb): (Vec<Shape>, Vec<Shape>) = (a.iter().map(mask_regs).collect(), b.iter().map(mask_regs).collect());
     let mut votes: HashMap<(u8, u8), usize> = HashMap::new();
@@ -583,6 +630,11 @@ pub fn voted_renaming(a: &[Shape], b: &[Shape]) -> Vec<(String, String)> {
             continue;
         }
         for k in 0..i2 - i1 {
+            // a save or restore names the caller's register on both sides, whatever the function keeps in it: no
+            // vote (amt_ElectDeputies: both sides `push ebx; push ebp`, ebx and ebp swapped inside)
+            if a[i1 + k].save || b[j1 + k].save {
+                continue;
+            }
             for (x, y) in regs(&a[i1 + k]).into_iter().zip(regs(&b[j1 + k])) {
                 if let (Some(gx), Some(gy)) = (dis::gpr(x), dis::gpr(y)) {
                     if RENAMABLE & 1 << gx != 0 && RENAMABLE & 1 << gy != 0 {
@@ -604,6 +656,19 @@ pub fn voted_renaming(a: &[Shape], b: &[Shape]) -> Vec<(String, String)> {
                 out.push((name(x), name(y)));
             }
         }
+    }
+    // the renaming stays a permutation: a register no vote placed keeps its name where that is free, else takes a
+    // name left free (di_UpdateButtons: ebp->ebx voted, ebx's own lines all in code hunks - left as it was, ebp and
+    // ebx both read ebx)
+    let free = |m: &[bool; 8]| (0..8u8).filter(|&g| RENAMABLE & 1 << g != 0 && !m[g as usize]).collect::<Vec<_>>();
+    for g in free(&fwd) {
+        if !back[g as usize] {
+            fwd[g as usize] = true;
+            back[g as usize] = true;
+        }
+    }
+    for (x, y) in free(&fwd).into_iter().zip(free(&back)) {
+        out.push((name(x), name(y)));
     }
     out.sort();
     out
@@ -1158,6 +1223,26 @@ mod tests {
     }
 
     #[test]
+    fn renaming_of_a_byte_written_alone() {
+        // ls_ReadSceneRecords: the byte goes to dl in ours, to al in the original, from the eax both still read
+        let ours = ["mov dl, byte ptr [eax + 0x54]", "add dl, 0x67", "mov byte ptr [esp + 0x20], dl"];
+        let orig = ["mov al, byte ptr [eax + 0x54]", "add al, 0x67", "mov byte ptr [esp + 0x20], al"];
+        assert_eq!(cls(&ours, &orig), Some(("regs".into(), "edx->eax".into())));
+        // the rest of the two registers is what each held before: a whole read after it is no renaming
+        let ours = ["mov dl, byte ptr [eax + 0x54]", "add dl, 0x67", "push edx"];
+        let orig = ["mov al, byte ptr [eax + 0x54]", "add al, 0x67", "push eax"];
+        assert_eq!(cls(&ours, &orig), None);
+        // nor is the old eax the original overwrote a part of
+        let ours = ["mov dl, byte ptr [eax + 0x54]", "mov ecx, dword ptr [eax]"];
+        let orig = ["mov al, byte ptr [eax + 0x54]", "mov ecx, dword ptr [eax]"];
+        assert_eq!(cls(&ours, &orig), None);
+        // the zero-extension idiom keeps the register whole
+        let ours = ["xor edx, edx", "mov dl, byte ptr [esi]", "push edx"];
+        let orig = ["xor eax, eax", "mov al, byte ptr [esi]", "push eax"];
+        assert_eq!(cls(&ours, &orig), Some(("regs".into(), "edx->eax".into())));
+    }
+
+    #[test]
     fn renaming_with_another_order() {
         // one rotation (eax->ecx, ecx->edx, edx->eax) and a lea moved before a load
         let ours = ["mov ecx, dword ptr [esi + 0x34]", "lea eax, [esi + 0x48]", "push eax", "push ecx", "mov edx, dword ptr [esi + 0x38]", "push edx"];
@@ -1184,6 +1269,19 @@ mod tests {
                                "inc eax", "push ebx", "ret"]);
         let v = voted_renaming(&ours, &orig);
         assert_eq!(v, [("eax".to_string(), "ecx".to_string()), ("ecx".into(), "edx".into()), ("edx".into(), "eax".into())]);
+        // the saves vote for nothing (both sides push ebx then ebp, the values inside swapped), and the renaming
+        // stays a permutation: ebx's one line aligns with nothing, it takes the name ebp's vote left free
+        let marked = |l: &[&str]| {
+            let mut v = parse_all(l);
+            mark_saves(&mut v.iter_mut().collect::<Vec<_>>());
+            v
+        };
+        let ours = marked(&["push ebx", "push ebp", "mov ebp, dword ptr [esp + 0xc]", "mov eax, dword ptr [ebp]", "add eax, ebp", "inc ebx",
+                            "pop ebp", "pop ebx", "ret"]);
+        let orig = marked(&["push ebx", "push ebp", "mov ebx, dword ptr [esp + 0xc]", "mov eax, dword ptr [ebx]", "add eax, ebx", "push 1",
+                            "pop ebp", "pop ebx", "ret"]);
+        let v = voted_renaming(&ours, &orig);
+        assert_eq!(v, [("ebp".to_string(), "ebx".to_string()), ("ebx".into(), "ebp".into())]);
     }
 
     #[test]

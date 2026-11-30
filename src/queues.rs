@@ -85,6 +85,51 @@ fn function_rows(db: &str) -> Result<Vec<Row>> {
     Ok(out)
 }
 
+/// The function grades of a store as they stand (no refresh): address -> (name, unit, code, readability); empty
+/// for a store without grades (a first build).
+pub fn grade_snapshot(db: &str) -> std::collections::BTreeMap<i64, [String; 4]> {
+    if !std::path::Path::new(db).is_file() {
+        return Default::default();
+    }
+    let rows = function_grades(db).map(|r| r.to_vec()).unwrap_or_default();
+    rows.iter().filter_map(|r| Some((r.get("addr")?.as_i64()?, [s(r, "name"), s(r, "unit"), s(r, "code"), s(r, "readability")].map(String::from))))
+        .collect()
+}
+
+/// The grade changes between two snapshots (grade_snapshot), falls first: `fell: 0x00401000 NAME byte+readable ->
+/// shape+readable (unit U)`, then `raised: ..`. A fall is a drop in either dimension, also when the other one rose
+/// (a byte fall that a raise elsewhere hides in the totals is still named). A function new in `after` is no change;
+/// one gone from it fell to none. Raises beyond `max_raised` are counted, never a fall.
+pub fn grade_changes(before: &std::collections::BTreeMap<i64, [String; 4]>, after: &std::collections::BTreeMap<i64, [String; 4]>,
+                     max_raised: usize) -> Vec<String> {
+    if before.is_empty() {
+        return vec![];
+    }
+    let (mut fell, mut raised) = (vec![], vec![]);
+    for (a, [name, unit, code, rd]) in before {
+        let was = format!("{code}+{rd}");
+        match after.get(a) {
+            None => fell.push(format!("fell: {a:#010x} {name} {was} -> none (unit {unit}): no grade any more")),
+            Some([_, nunit, ncode, nrd]) if ncode != code || nrd != rd => {
+                let now = format!("{ncode}+{nrd}");
+                if at_least(ncode, nrd, &was) {
+                    raised.push(format!("raised: {a:#010x} {name} {was} -> {now} (unit {nunit})"));
+                } else {
+                    fell.push(format!("fell: {a:#010x} {name} {was} -> {now} (unit {nunit})"));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    let more = raised.len().saturating_sub(max_raised);
+    raised.truncate(max_raised);
+    fell.extend(raised);
+    if more > 0 {
+        fell.push(format!("raised: {more} more"));
+    }
+    fell
+}
+
 pub fn unit_grades(db: &str) -> Result<Rc<Vec<Row>>> {
     store::derived(db, "grades.unit", || unit_rows(db))
 }
@@ -571,6 +616,29 @@ pub fn grades_baseline_at(root: &str, rev: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A build names every grade change since the grades it found: a byte fall hidden in the totals by a raise
+    /// elsewhere is named, a drop of readability under a code raise is a fall, the raises are capped.
+    #[test]
+    fn grade_changes_name_the_falls() {
+        let g = |rows: &[(i64, &str, &str, &str)]| -> std::collections::BTreeMap<i64, [String; 4]> {
+            rows.iter().map(|&(a, n, c, r)| (a, [n.to_string(), "u".to_string(), c.to_string(), r.to_string()])).collect()
+        };
+        let before = g(&[(0x1000, "a", "byte", "readable"), (0x2000, "b", "draft", "readable"), (0x3000, "c", "draft", "readable"),
+                         (0x4000, "d", "shape", "draft"), (0x5000, "e", "shape", "readable")]);
+        let after = g(&[(0x1000, "a", "shape", "readable"), (0x2000, "b", "byte", "readable"), (0x3000, "c", "draft", "readable"),
+                        (0x4000, "d", "byte", "draft"), (0x6000, "new", "draft", "draft")]);
+        let ch = grade_changes(&before, &after, 1);
+        assert_eq!(ch, vec![
+            "fell: 0x00001000 a byte+readable -> shape+readable (unit u)".to_string(),
+            "fell: 0x00005000 e shape+readable -> none (unit u): no grade any more".to_string(),
+            "raised: 0x00002000 b draft+readable -> byte+readable (unit u)".to_string(),
+            "raised: 1 more".to_string(),
+        ]);
+        let mixed = grade_changes(&g(&[(1, "m", "draft", "readable")]), &g(&[(1, "m", "byte", "draft")]), 9);
+        assert_eq!(mixed, vec!["fell: 0x00000001 m draft+readable -> byte+draft (unit u)".to_string()]);
+        assert!(grade_changes(&Default::default(), &after, 9).is_empty(), "a first build names nothing");
+    }
+
     #[test]
     fn queue_order() {
         use crate::rules::testkit::Kit;
@@ -921,7 +989,8 @@ pub fn size_unexplained(ours: i64, orig: i64) -> Option<(i64, i64, i64)> {
 /// The concrete differences of a reading, one line each: the witness (a call or a global store one side lacks),
 /// the references that differ (unless they only cross and the proof shows the effects the same: shape), the
 /// branches whose targets do not correspond (unless the proof shows the behaviour the same), and the reference
-/// census (an object one side never refers into). M.slotmap is left out: x87 temporaries give it false positives.
+/// census (an object one side never refers into), and (unless the proof shows the behaviour the same) a read of a
+/// paired local at another element or field (M.slotmap).
 pub fn concrete(rd: &crate::asmcmd::Reading) -> Vec<String> {
     let mut out = vec![];
     if let Some(w) = &rd.witness {
@@ -935,6 +1004,10 @@ pub fn concrete(rd: &crate::asmcmd::Reading) -> Vec<String> {
         out.extend(rd.verdict.branches.iter().map(|b| format!("branch: {b}")));
     }
     out.extend(rd.census.iter().cloned());
+    if !proved {
+        let va = rd.row.get("addr").and_then(|v| v.as_i64()).unwrap_or(0) as u32;
+        out.extend(crate::slotmap::check(&rd.code.0, &rd.code.1, va, &rd.fc.la, &rd.fc.lb).iter().map(|d| d.line()));
+    }
     out
 }
 

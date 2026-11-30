@@ -160,7 +160,7 @@ pub fn run(root: &Path) -> i32 {
                     break;
                 }
                 requests += 1;
-                handle(&conn, &req);
+                handle(&conn, &req, &root);
             }
         }
     }
@@ -173,8 +173,11 @@ pub fn run(root: &Path) -> i32 {
 
 /// One command: in the client's environment and working directory, its output streamed back, then its exit code
 /// (and the launch spec a `dcp run` hands over).
-fn handle(conn: &Rc<RefCell<ipc::Server>>, req: &Value) {
+fn handle(conn: &Rc<RefCell<ipc::Server>>, req: &Value, root: &Path) {
     let t0 = Instant::now();
+    // the request it runs, for a client that waits for it (client::say_waiting)
+    let busy = ipc::busy_path(root);
+    let _ = std::fs::write(&busy, json!({"argv": req["argv"], "started": now(), "pid": std::process::id()}).to_string());
     let saved_env: Vec<(String, String)> = std::env::vars().collect();
     let saved_cwd = std::env::current_dir().ok();
     set_env(req["env"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect()).unwrap_or_else(|| saved_env.clone()));
@@ -198,6 +201,7 @@ fn handle(conn: &Rc<RefCell<ipc::Server>>, req: &Value) {
     }
     let _ = out.flush();
     let _ = err.flush();
+    let _ = std::fs::remove_file(&busy);
     let spec = crate::launch::handoff_slot(false);
     set_env(saved_env);
     if let Some(d) = saved_cwd {

@@ -245,9 +245,12 @@ fn a_fall_after_a_dcp_write_is_loud() {
     let text = crate::edit::read(&path.to_string_lossy());
     crate::edit::write(&path.to_string_lossy(), &text.replace("return counter;", "return counter + 1;")).unwrap();
     crate::written::set_command("");
-    let (code, _, err) = dcp3(&t, &["build"]);
+    let (code, out, err) = dcp3(&t, &["build"]);
     assert!(code == 0 && err.contains("WARNING: 0x10001020 get fell byte+readable -> ") && err.contains("src/net.c")
             && err.contains("(dcp try get v.txt --apply worse)"), "{err}");
+    // the summary names the fall too, before its totals, which stay its last line
+    let fell = out.lines().position(|l| l.starts_with("  fell: 0x10001020 get byte+readable -> ") && l.ends_with("(unit net)"));
+    assert!(fell.is_some() && out.trim_end().lines().last().unwrap().starts_with("  grades: "), "{out}");
     assert!(!dcp3(&t, &["build"]).2.contains("WARNING"), "said once");
     assert!(!t.join("build/dcp-writes.json").exists());
     // back to byte by hand, then an edit of anyone else before a dcp write: no warning
@@ -257,7 +260,8 @@ fn a_fall_after_a_dcp_write_is_loud() {
     let text = crate::edit::read(&path.to_string_lossy());
     crate::edit::write(&path.to_string_lossy(), &text.replace("/* 0x10001020, reads the counter */", "/* 0x10001020, reads the counter @deep x */")).unwrap();
     let (_, out, err) = dcp3(&t, &["build"]);
-    assert!(!err.contains("WARNING") && !out.contains("byte+readable=1"), "{out} {err}");
+    assert!(!err.contains("WARNING") && !out.contains("byte+readable=1") && out.contains("  fell: 0x10001020 get byte+readable -> "), "{out} {err}");
+    assert!(!dcp(&t, &["build"]).1.contains("fell:"), "a build with nothing changed names nothing");
 }
 
 #[test]
@@ -440,6 +444,9 @@ fn lint_consistency_and_exemption() {
     unit(&t, "log", &["long helper(int x);\n", "/* 0x10001030, logs */\nvoid log3(void)\n{\n}\n"]);
     let (code, out) = dcp(&t, &["lint"]);
     assert!(code == 1 && out.contains("m5=1") && out.contains("M5"), "{out}");
+    // the build names it too: the gate would fail on it at the wrap
+    let (_, out) = dcp(&t, &["build"]);
+    assert!(out.contains("  errors=1  M5=1  (the gate fails on them: dcp check)") && out.contains("    error  "), "{out}");
 }
 
 #[test]

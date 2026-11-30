@@ -237,7 +237,35 @@ pub struct Import {
     pub hint: Option<u16>,
 }
 
+/// The Winsock 1.1 functions by their fixed ordinals (the specification's; wsock32.dll and ws2_32.dll export them
+/// at these), which a VC6 program imports by ordinal through wsock32.lib.
+const WINSOCK_ORDINALS: &[(u32, &str)] = &[
+    (1, "accept"), (2, "bind"), (3, "closesocket"), (4, "connect"), (5, "getpeername"), (6, "getsockname"), (7, "getsockopt"),
+    (8, "htonl"), (9, "htons"), (10, "ioctlsocket"), (11, "inet_addr"), (12, "inet_ntoa"), (13, "listen"), (14, "ntohl"),
+    (15, "ntohs"), (16, "recv"), (17, "recvfrom"), (18, "select"), (19, "send"), (20, "sendto"), (21, "setsockopt"),
+    (22, "shutdown"), (23, "socket"), (51, "gethostbyaddr"), (52, "gethostbyname"), (53, "getprotobyname"),
+    (54, "getprotobynumber"), (55, "getservbyname"), (56, "getservbyport"), (57, "gethostname"), (101, "WSAAsyncSelect"),
+    (102, "WSAAsyncGetHostByAddr"), (103, "WSAAsyncGetHostByName"), (104, "WSAAsyncGetProtoByNumber"),
+    (105, "WSAAsyncGetProtoByName"), (106, "WSAAsyncGetServByPort"), (107, "WSAAsyncGetServByName"),
+    (108, "WSACancelAsyncRequest"), (109, "WSASetBlockingHook"), (110, "WSAUnhookBlockingHook"), (111, "WSAGetLastError"),
+    (112, "WSASetLastError"), (113, "WSACancelBlockingCall"), (114, "WSAIsBlocking"), (115, "WSAStartup"), (116, "WSACleanup"),
+    (151, "__WSAFDIsSet"),
+];
+
 impl Import {
+    /// The function's name: the imported name, or for an import by ordinal of a Winsock DLL the name its ordinal
+    /// stands for (None for another DLL's ordinal).
+    pub fn known_name(&self) -> Option<&str> {
+        if let Some(n) = &self.name {
+            return Some(n);
+        }
+        let dll = self.dll.to_ascii_lowercase();
+        if !matches!(dll.as_str(), "wsock32.dll" | "ws2_32.dll") {
+            return None;
+        }
+        WINSOCK_ORDINALS.iter().find(|(o, _)| Some(*o) == self.ordinal).map(|(_, n)| *n)
+    }
+
     /// DLL!name or DLL!#ordinal
     pub fn label(&self) -> String {
         match &self.name {
@@ -757,6 +785,11 @@ mod tests {
         assert_eq!(im.len(), 2);
         assert_eq!(im[0], Import { dll: "KERNEL32.dll".into(), name: Some("GetTickCount".into()), ordinal: None, slot: BASE + DATA + 0x150, hint: Some(7) });
         assert_eq!((im[1].label(), im[1].slot), ("KERNEL32.dll!#3".to_string(), BASE + DATA + 0x154));
+        // an ordinal names a function only for Winsock's fixed ones
+        assert_eq!((im[0].known_name(), im[1].known_name()), (Some("GetTickCount"), None));
+        let ws = |dll: &str, o: u32| Import { dll: dll.into(), name: None, ordinal: Some(o), slot: 0, hint: None };
+        assert_eq!((ws("WSOCK32.dll", 3).known_name(), ws("ws2_32.dll", 115).known_name(), ws("WSOCK32.dll", 999).known_name()),
+                   (Some("closesocket"), Some("WSAStartup"), None));
         let r = i.import_regions();
         let d = BASE + DATA;
         assert_eq!(r, vec![
