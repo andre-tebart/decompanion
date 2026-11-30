@@ -62,10 +62,57 @@ pub fn main() -> i32 {
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
     if !local {
         if let Some(root) = project_root(rest) {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            let b = busy(&root, now);
+            if let Some(b) = b.as_ref().filter(|b| runs_apart(cmd, b)) {
+                let _ = writeln!(err, "dcp: the daemon runs `dcp {}` (pid {}, for {} s): this read runs apart (as --no-daemon)", b.argv, b.pid, b.secs);
+                return crate::cli::run(&argv, &mut out, &mut err);
+            }
+            if b.is_some_and(|b| b.secs >= 1) {
+                say_waiting(&root);
+            }
             return via_daemon(&root, &argv);
         }
     }
     crate::cli::run(&argv, &mut out, &mut err)
+}
+
+/// The commands that only read the project: a client of one does not wait for a daemon busy with a long request
+/// (a `dcp try` of many variants, a forced build), it runs the command in its own process.
+const READS: &[&str] = &["report", "why", "claims", "answers", "phi", "exceptions", "findings", "grade", "functions", "progress", "asmdiff",
+                         "diffclass", "frame", "listing", "fn", "disasm", "dump", "refs"];
+/// How long (seconds) the daemon's request has run when a read runs apart instead of waiting.
+const LONG_SECS: u64 = 2;
+
+/// The request the project's daemon runs now (build/dcp-daemon-busy.json, the daemon of build/dcp-daemon.json).
+#[derive(Debug, PartialEq)]
+struct Busy {
+    argv: String,
+    pid: u64,
+    secs: u64,
+}
+
+fn busy(root: &Path, now: f64) -> Option<Busy> {
+    busy_of(&std::fs::read_to_string(ipc::info_path(root)).ok()?, &std::fs::read_to_string(ipc::busy_path(root)).ok()?, now)
+}
+
+/// The busy record of the running daemon (its pid the daemon record's: one left by a daemon that is gone says
+/// nothing), at time `now`.
+fn busy_of(info: &str, busy: &str, now: f64) -> Option<Busy> {
+    let i: Value = serde_json::from_str(info).ok()?;
+    let b: Value = serde_json::from_str(busy).ok()?;
+    let pid = b["pid"].as_u64()?;
+    if i["pid"].as_u64() != Some(pid) {
+        return None;
+    }
+    let argv: Vec<&str> = b["argv"].as_array().map(|a| a.iter().skip(1).filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+    let secs = (now - b["started"].as_f64().unwrap_or(now)).max(0.0) as u64;
+    Some(Busy { argv: argv.join(" "), pid, secs })
+}
+
+/// Whether command `cmd` runs in its own process instead of waiting for the daemon's request `b`.
+fn runs_apart(cmd: Option<&str>, b: &Busy) -> bool {
+    cmd.is_some_and(|c| READS.contains(&c)) && b.secs >= LONG_SECS
 }
 
 // ------------------------------------------------------------------------------------------------ the connection
@@ -96,13 +143,8 @@ fn say_waiting(root: &Path) {
     if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    let busy: Option<Value> = std::fs::read_to_string(ipc::busy_path(root)).ok().and_then(|t| serde_json::from_str(&t).ok());
-    let what = busy.map(|b| {
-        let argv: Vec<&str> = b["argv"].as_array().map(|a| a.iter().skip(1).filter_map(|x| x.as_str()).collect()).unwrap_or_default();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-        let secs = (now - b["started"].as_f64().unwrap_or(now)).max(0.0) as u64;
-        format!(": it runs `dcp {}` (pid {}, for {secs} s)", argv.join(" "), b["pid"])
-    }).unwrap_or_default();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let what = busy(root, now).map(|b| format!(": it runs `dcp {}` (pid {}, for {} s)", b.argv, b.pid, b.secs)).unwrap_or_default();
     let _ = writeln!(std::io::stderr(), "dcp: waiting for the daemon{what}; requests run one at a time (--no-daemon runs this one apart)");
 }
 
@@ -341,5 +383,25 @@ pub fn serve(io: &mut Io, root: Option<&str>, stop: bool, status: bool, foregrou
             io.warn(&format!("dcp serve: {e}"));
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_runs_apart_from_a_long_request() {
+        let info = r#"{"pid": 7, "address": "a", "key": "k", "build": "b"}"#;
+        let busy = r#"{"argv": ["dcp", "try", "f", "v.txt"], "started": 100.0, "pid": 7}"#;
+        let b = busy_of(info, busy, 175.5).unwrap();
+        assert_eq!(b, Busy { argv: "try f v.txt".into(), pid: 7, secs: 75 });
+        assert!(runs_apart(Some("disasm"), &b) && runs_apart(Some("grade"), &b) && runs_apart(Some("fn"), &b));
+        // a command that writes waits for its turn; a request just started is waited for
+        assert!(!runs_apart(Some("build"), &b) && !runs_apart(Some("try"), &b) && !runs_apart(None, &b));
+        assert!(!runs_apart(Some("disasm"), &busy_of(info, busy, 101.0).unwrap()));
+        // the record of a daemon that is gone (another pid runs now) says nothing
+        assert_eq!(busy_of(r#"{"pid": 8}"#, busy, 175.5), None);
+        assert_eq!(command(&["--target".into(), "exe".into(), "disasm".into(), "0x401000".into()]), Some("disasm"));
     }
 }
