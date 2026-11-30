@@ -1120,8 +1120,13 @@ pub fn sweep_command(p: &Project, name: &str, max: usize, table: bool, dry: bool
         out.push(format!("note: the trial compile gives {}, the build says {} (a stale build: dcp build)", r.control.as_deref().unwrap_or(""), l.built));
     }
     out.push(verdict(&r.best, &l.built, &r.set.words(), r.complete));
+    let transient = if dry || max != PERIOD { vec![] } else { transient_headers(&root, &t.file) };
     if dry || max != PERIOD {
         out.push("(nothing written)".into());
+    } else if !transient.is_empty() {
+        out.push(format!("not written: the unit reads header(s) with uncommitted changes ({}); the record would describe a declaration set \
+                          no commit holds (commit them first, or --dry-run)", transient.join(", ")));
+        return Ok((out, 1));
     } else {
         let src_hash = crate::fsmemo::sha256(&native_path(&format!("{root}/{}", t.file))).map_err(err)?;
         let inputs = inputs_with(&p.store_path(), &l.unit, &src_hash)?;
@@ -1348,6 +1353,10 @@ pub struct Sampled {
     pub built: String,
     pub compiled: usize,
     pub failed: usize,
+    /// why each failed sample failed: `sK: the reason; its declarations`
+    pub failures: Vec<String>,
+    /// the unit's file (project-relative)
+    pub file: String,
     /// the codegens seen: (grade, how many samples, the first sample's description), the control's first
     pub codegens: Vec<(String, usize, String)>,
 }
@@ -1442,13 +1451,19 @@ pub fn sample_function(p: &Project, name: &str, n: usize, seed: u64) -> Result<s
         seen.insert(0, ((vec![], vec![]), built.clone(), 0, format!("the build itself (the preprocessed control gives {g0}; or the build is stale: dcp build)")));
     }
     let (mut compiled, mut failed) = (0usize, 0usize);
+    let mut failures = vec![];
     for (k, o) in objs[1..].iter().enumerate() {
-        let Ok(o) = o else {
-            failed += 1;
-            continue;
+        let o = match o {
+            Ok(o) => o,
+            Err(e) => {
+                failed += 1;
+                failures.push(format!("s{k}: {}; {}", e.lines().find(|l| !l.trim().is_empty()).unwrap_or("the compile failed").trim(), describe(&samples[k])));
+                continue;
+            }
         };
         let Some(&j) = o.function_index().get(name) else {
             failed += 1;
+            failures.push(format!("s{k}: {name} is not in the compiled sample; {}", describe(&samples[k])));
             continue;
         };
         compiled += 1;
@@ -1468,7 +1483,18 @@ pub fn sample_function(p: &Project, name: &str, n: usize, seed: u64) -> Result<s
     let witness = format!("sample n={n} seed={seed} compiled={compiled} codegens={} best={best}", codegens.len());
     let rec = Record { target: p.target_name.clone(), addr: a, name: name.into(), unit, text: text_hash(&text), sensitive, best, witness,
                        inputs: inputs_with(&db, &t.unit, &crate::fsmemo::sha256(&native_path(&format!("{root}/{}", t.file))).map_err(err)?)? };
-    Ok(Ok(Sampled { rec, built, compiled, failed, codegens }))
+    Ok(Ok(Sampled { rec, built, compiled, failed, failures, file: t.file.clone(), codegens }))
+}
+
+/// The failed samples `dcp headers sample` lists by their reason.
+const FAILURES: usize = 5;
+
+/// The headers of the unit's include closure (`file`, project-relative) with uncommitted changes against HEAD
+/// (none outside git): a record measured now would describe a declaration set no commit holds.
+fn transient_headers(root: &str, file: &str) -> Vec<String> {
+    crate::cause::Changes::since(root, "HEAD")
+        .map(|c| c.of_unit(root, file).headers.into_iter().filter(|h| h.2).map(|h| h.0).collect())
+        .unwrap_or_default()
 }
 
 /// `dcp headers sample NAME [--n N] [--seed S] [--dry-run]`: the lines and the exit status. The record replaces the
@@ -1498,9 +1524,20 @@ pub fn sample_command(p: &Project, name: &str, n: usize, seed: u64, dry: bool) -
     for (g, k, what) in &r.codegens {
         out.push(format!("  codegen {g}: {k} sample(s); first: {what}"));
     }
+    for f in r.failures.iter().take(FAILURES) {
+        out.push(format!("  failed {f} (--seed {seed} --n {n} repeats it)"));
+    }
+    if r.failures.len() > FAILURES {
+        out.push(format!("  (+{} more failed sample(s))", r.failures.len() - FAILURES));
+    }
     out.push(verdict);
+    let transient = transient_headers(&root, &r.file);
     if dry {
         out.push("(--dry-run: nothing written)".into());
+    } else if !transient.is_empty() {
+        out.push(format!("not written: the unit reads header(s) with uncommitted changes ({}); the record would describe a declaration set \
+                          no commit holds (commit them first, or --dry-run)", transient.join(", ")));
+        return Ok((out, 1));
     } else {
         let mut recs: Vec<Record> = read(&root).into_iter().filter(|x| !(x.target == rec.target && x.addr == rec.addr)).collect();
         recs.push(rec);
@@ -1681,6 +1718,31 @@ mod tests {
         let room_edit = fn_text(&root, "src/he_b.c", 1, 5).unwrap();
         assert!(edited_since_head(&root, &ch, &mut heads, "src/he_b.c", &room_edit));
         assert!(to_ledger(&ledger, &r(&text_hash(&room_edit), "i2", "shape"), true));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A sample or a sweep while a header the unit reads has uncommitted changes would record a declaration set no
+    /// commit holds (bug report headers-sample-records-transient-tree): those headers are named, a header the unit
+    /// does not read is not.
+    #[test]
+    fn transient_headers_of_a_unit() {
+        let d = crate::testkit::scratch("tiebreak-transient");
+        let _ = std::fs::remove_dir_all(&d);
+        let root = d.to_string_lossy().replace('\\', "/");
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&d).output().unwrap().status.success());
+        crate::testkit::write(&d, "src/sv.c", "#include \"sv.h\"\nint f(void) { return 1; }\n");
+        crate::testkit::write(&d, "include/sv.h", "#include \"base.h\"\nextern int sv_x;\n");
+        crate::testkit::write(&d, "include/base.h", "typedef int B;\n");
+        crate::testkit::write(&d, "include/other.h", "typedef int O;\n");
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c"]);
+        // the unit's own text (its text hash keys the record) and a header it does not read are no transient headers
+        crate::testkit::write(&d, "src/sv.c", "#include \"sv.h\"\nint f(void) { return 2; }\n");
+        crate::testkit::write(&d, "include/other.h", "typedef int O2;\n");
+        crate::testkit::write(&d, "include/base.h", "typedef int B;\ntypedef int C;\n");
+        crate::fsmemo::new_epoch();
+        assert_eq!(transient_headers(&root, "src/sv.c"), ["include/base.h"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
