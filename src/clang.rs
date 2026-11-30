@@ -187,6 +187,7 @@ const TOKEN_COMMENT: c_int = 4;
 const CC_C: c_int = 1;
 const BREAK: c_int = 0;
 const CONTINUE: c_int = 1;
+const RECURSE: c_int = 2;
 const DETAILED: c_uint = 0x01;
 const PREAMBLE: c_uint = 0x04;
 const KEEP_GOING: c_uint = 0x200;
@@ -377,6 +378,34 @@ impl Unit {
         let a = api()?;
         let t = lock(self);
         refs(a, &t, root, text, &names)
+    }
+
+    /// The locals of the function definition `name` that live in its frame (no static, no extern): (name, the size of
+    /// its type, 0 when clang knows none), in declaration order (block-scope ones too).
+    pub(crate) fn locals(&self, name: &str) -> Result<Vec<(String, i64)>> {
+        let a = api()?;
+        let t = lock(self);
+        let mut defs = vec![];
+        visit(a, unsafe { (a.clang_getTranslationUnitCursor)(t.tu) }, |c| {
+            if unsafe { (a.clang_getCursorKind)(c) } == FUNCTION_DECL && unsafe { (a.clang_isCursorDefinition)(c) } != 0 && spelling(a, c) == name {
+                defs.push(c);
+            }
+            CONTINUE
+        });
+        let mut out = vec![];
+        for f in defs {
+            visit(a, f, |c| {
+                if unsafe { (a.clang_getCursorKind)(c) } == VAR_DECL {
+                    let sc = unsafe { (a.clang_Cursor_getStorageClass)(c) };
+                    if sc != SC_STATIC && sc != SC_EXTERN {
+                        let ty = unsafe { (a.clang_getCanonicalType)((a.clang_getCursorType)(c)) };
+                        out.push((spelling(a, c), unsafe { (a.clang_Type_getSizeOf)(ty) }.max(0)));
+                    }
+                }
+                RECURSE
+            });
+        }
+        Ok(out)
     }
 }
 

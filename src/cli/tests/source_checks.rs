@@ -319,3 +319,21 @@ fn tentative_definitions_of_one_common() {
         assert_eq!(defs_at(&t), n, "{other}: {out}");
     }
 }
+
+/// The declared sizes of a function's frame locals (dcp frame: a slot past a variable's size is a temporary): block
+/// scope ones too, no static or extern one, a name two locals of other sizes share left out.
+#[test]
+#[ignore = "e2e: libclang"]
+fn local_sizes_of_a_function() {
+    if !has_clang() {
+        return;
+    }
+    let t = tiny();
+    write(&t, "include/net.h", "typedef struct { float x, y, z; } VEC;\n");
+    unit(&t, "net", &["#include \"net.h\"\n", "/* 0x10001030, logs hello */\nvoid log_hello(void)\n{\n    float pos[4];\n    VEC up;\n    static int calls;\n    extern int counter;\n    \
+                       int i;\n    for (i = 0; i < 2; i++) {\n        char i2[3];\n        short k;\n        i2[0] = 0;\n    }\n    {\n        char k[7];\n        k[0] = 0;\n    }\n    pos[0] = up.x;\n}\n"]);
+    let m = crate::frontend::local_sizes(&t.to_string_lossy(), "tiny", "src/net.c", "log_hello").unwrap();
+    let mut got: Vec<(&str, i64)> = m.iter().map(|(n, z)| (n.as_str(), *z)).collect();
+    got.sort();
+    assert_eq!(got, [("i", 4), ("i2", 3), ("pos", 16), ("up", 12)]);
+}

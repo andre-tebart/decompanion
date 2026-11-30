@@ -539,8 +539,10 @@ pub fn frame_command(p: &crate::project::Project, name: &str) -> Result<Out> {
     // slot is N + c, where c = K + esp's depth is the function's own constant (VC6 bases its symbols at the entry or
     // 4 below it): measured on the listing's operands against our walk of the depths, the most common value
     let fname = row.get("name").and_then(|v| v.as_str()).unwrap_or(name).to_string();
+    let mut unit_file: Option<String> = None;
     let names: Vec<(i32, String)> = match crate::listing::of_function(p, &fname)? {
-        Ok((_, part)) => {
+        Ok((file, part)) => {
+            unit_file = Some(file);
             let ins = crate::dis::decode(&r.code.0, a as u32);
             let d = crate::slotmap::depths(&ins, a as u32).unwrap_or_default();
             // address = esp + K + N = entry + depth + K + N: the slot is N + (K + depth); VC6 bases its locals and its
@@ -582,6 +584,15 @@ pub fn frame_command(p: &crate::project::Project, name: &str) -> Result<Out> {
             vec![]
         }
     };
+    // each variable's declared size (the front end's parse of the unit): a slot past it is a temporary, not an element
+    let sizes = match (&unit_file, names.is_empty()) {
+        (Some(f), false) => crate::frontend::local_sizes(&p.root.to_string_lossy(), &p.target_name, f, &fname),
+        _ => None,
+    };
+    let names: Vec<(i32, String, Option<i64>)> = names.into_iter().map(|(o, n)| {
+        let z = sizes.as_ref().and_then(|m| m.get(&n).copied());
+        (o, n, z)
+    }).collect();
     out.extend(crate::slotmap::frame(&r.code.0, &r.code.1, a as u32, &r.la, &r.lb, &names));
     Ok((out, None, 0))
 }

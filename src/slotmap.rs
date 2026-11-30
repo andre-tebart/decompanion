@@ -414,7 +414,7 @@ fn slots(ins: &[Ins], d: &HashMap<u32, i32>) -> (Slots, i32, BTreeSet<i32>) {
 /// address taken or indexed), and the original's slots the alignment pairs it with; the slots of one side paired with
 /// several of the other (locals that share a slot on one side only), and the holes (bytes of the locals no access
 /// touches, an array up to the next slot).
-pub fn frame(ours: &[u8], theirs: &[u8], va: u32, la: &[Line], lb: &[Line], names: &[(i32, String)]) -> Vec<String> {
+pub fn frame(ours: &[u8], theirs: &[u8], va: u32, la: &[Line], lb: &[Line], names: &[(i32, String, Option<i64>)]) -> Vec<String> {
     let (ia, ib) = (dis::decode(ours, va), dis::decode(theirs, va));
     let (Some(da), Some(db)) = (depths(&ia, va), depths(&ib, va)) else {
         return vec!["the stack depth is not followed through one of the two functions (an ebp frame, or esp written another way): no frame view".into()];
@@ -466,16 +466,23 @@ pub fn frame(ours: &[u8], theirs: &[u8], va: u32, la: &[Line], lb: &[Line], name
                                    format!("; the original's body esp {}{:#x} from ours", if x < 0 { "-" } else { "+" }, x.unsigned_abs())
                                })];
     // our variables by slot (VC6's frame symbols, the entry-relative slot): an exact slot, or inside the nearest
-    // variable below it (an element or a field)
-    let mut by_slot: std::collections::BTreeMap<i32, Vec<&str>> = Default::default();
-    for (o, n) in names {
-        by_slot.entry(*o).or_default().push(n.as_str());
+    // variable below it (an element or a field); with the variable's declared size (the front end's) a slot past
+    // its end is none of its elements: a compiler temporary, `(temp)`
+    let mut by_slot: std::collections::BTreeMap<i32, Vec<(&str, Option<i64>)>> = Default::default();
+    for (o, n, z) in names {
+        by_slot.entry(*o).or_default().push((n.as_str(), z.filter(|&z| z > 0)));
     }
+    let joined = |ns: &[(&str, Option<i64>)]| ns.iter().map(|x| x.0).collect::<Vec<_>>().join("/");
     let name_of = |slot: i32| -> String {
         match by_slot.range(..=slot).next_back() {
-            Some((o, ns)) if *o == slot => ns.join("/"),
+            Some((o, ns)) if *o == slot => joined(ns),
             Some((o, ns)) if slot < 0 && slot - o < 0x400 && by_slot.range(o + 1..).next().is_none_or(|(n, _)| *n > slot) && sa.get(o).is_some_and(|x| x.base) => {
-                format!("{}+{:#x}", ns.join("/"), slot - o)
+                // past the end of every variable declared here (their sizes known): no element of theirs
+                let size = ns.iter().map(|x| x.1).try_fold(0i64, |m, z| z.map(|z| m.max(z)));
+                match size {
+                    Some(z) if (slot - o) as i64 >= z => "(temp)".to_string(),
+                    _ => format!("{}+{:#x}", joined(ns), slot - o),
+                }
             }
             _ => String::new(),
         }
@@ -493,7 +500,10 @@ pub fn frame(ours: &[u8], theirs: &[u8], va: u32, la: &[Line], lb: &[Line], name
     }
     let lone: Vec<String> = sb.iter().filter(|(q, _)| !from.contains_key(q)).map(|(q, s)| format!("{} {:#x} {}", at(*q, body_b), s.size, fmt_slot(s))).collect();
     if !lone.is_empty() {
-        out.push(format!("  the original's slots no slot of ours pairs with: {}", lone.join("; ")));
+        // the original's frame larger: its unpaired slots are where its extra bytes are used
+        let extra = (-body_b - vb_saves) - (-body_a - va_saves);
+        let lead = if extra > 0 { format!("the original's {extra:#x} more bytes of locals; ") } else { String::new() };
+        out.push(format!("  {lead}the original's slots no slot of ours pairs with: {}", lone.join("; ")));
     }
     // a slot of the original paired with several of ours: the original shares it between locals ours keeps apart
     for (q, m) in from.iter().filter(|(_, m)| m.len() > 1).collect::<std::collections::BTreeMap<_, _>>() {
@@ -566,13 +576,26 @@ mod tests {
     fn the_frame_view_pairs_slots() {
         // ours reads element 0x44 of the array, the original element 0: the load's slot pairs elsewhere
         let (a, b) = (f(0x44, true), f(0, true));
-        let v = frame(&a, &b, VA, &lines(&a), &lines(&b), &[(-0x50, "buf".to_string())]);
+        let v = frame(&a, &b, VA, &lines(&a), &lines(&b), &[(-0x50, "buf".to_string(), None)]);
         let text = v.join("\n");
         assert!(v[0].starts_with("frame: ours 0x60 bytes of locals (0 saved registers), the original 0x60 (0)"), "{text}");
         assert!(text.contains("[esp+0x10]") && text.contains("array") && text.contains(" buf "), "{text}");
         assert!(text.contains("buf+0x44"), "{text}");
         assert!(text.contains("[esp+0x54]") && text.contains("<- moved"), "{text}");
         assert!(text.contains("holes: ours"), "{text}");
+    }
+
+    /// A slot past a variable's declared size is no element of it (bug report frame-mislabels-temporaries: a 16-byte
+    /// `float pos[4]` labelled `pos+0x10`): `(temp)`; within the size, or with no size known, an element.
+    #[test]
+    fn a_slot_past_a_declared_size_is_a_temporary() {
+        let (a, b) = (f(0x44, true), f(0, true));
+        let named = |z: Option<i64>| frame(&a, &b, VA, &lines(&a), &lines(&b), &[(-0x50, "buf".to_string(), z)]).join("
+");
+        let t = named(Some(0x40));
+        assert!(t.contains("(temp)") && !t.contains("buf+0x44"), "{t}");
+        assert!(named(Some(0x48)).contains("buf+0x44"));
+        assert!(named(Some(0)).contains("buf+0x44"));
     }
 
     fn lines(code: &[u8]) -> Vec<Line> {

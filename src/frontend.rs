@@ -107,6 +107,30 @@ pub fn system_dirs(p: &Project) -> Vec<String> {
     out
 }
 
+/// The declared size of each frame local of the function `name` defined in the unit file `rel` (project-relative), as
+/// the target `target`'s compile sees it: name -> size (a name two locals of other sizes share is left out; 0: a type
+/// clang does not know). None without libclang or when the file does not parse. The parse stays live (an edit's
+/// scan or lint reuses it).
+pub fn local_sizes(root: &str, target: &str, rel: &str, name: &str) -> Option<HashMap<String, i64>> {
+    let front = Front::of(root).ok()?;
+    let defines = front.targets.iter().find(|t| t.0.as_deref() == Some(target)).or(front.targets.first()).map(|t| t.1.clone()).unwrap_or_default();
+    let path = native_path(&format!("{root}/{rel}"));
+    let text = fsmemo::read_text(&path).ok()?;
+    let locals = with_parse(&path, &front.args(&defines), &text, true, |u| u.locals(name).map_err(|e| e.to_string())).ok()?;
+    let mut out: HashMap<String, i64> = HashMap::new();
+    let mut shared = vec![];
+    for (n, z) in locals {
+        if out.get(&n).is_some_and(|&o| o != z) {
+            shared.push(n.clone());
+        }
+        out.insert(n, z);
+    }
+    for n in shared {
+        out.remove(&n);
+    }
+    Some(out)
+}
+
 // ------------------------------------------------------------------------------------------------ the models
 
 type Files = Arc<Vec<(String, Arc<FileModel>)>>;
