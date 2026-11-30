@@ -81,7 +81,7 @@ pub fn fmt_g(x: f64, prec: usize) -> String {
 /// int(s, 16) for 0x..., else int(s, 0).
 pub fn parse_addr(s: &str) -> Result<i64, String> {
     let t = s.trim();
-    let bad = || format!("invalid literal for int(): {}", crate::decl::quote_str(t));
+    let bad = || format!("not an address or a number: {}", crate::decl::quote_str(t));
     if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         return i64::from_str_radix(&h.replace('_', ""), 16).map_err(|_| bad());
     }
@@ -364,6 +364,23 @@ fn disasm_ours(r: &Reader, key: &str, lv: &ListingView) -> Result<Out> {
         out.push(format!("{}{tail}{}", lv.line(la as i64, bytes, &text), if fill { "   ; fill" } else { "" }));
     }
     Ok((out, None))
+}
+
+/// `dcp disasm --ours NAME ADDR [LEN|..END]` as a range of the listing (`ADDR..END`): ADDR an address of the
+/// function at the original's address or `+N` from its start; without LEN or END to the function's end.
+fn ours_range(addr: &str, len: Option<&str>) -> std::result::Result<String, String> {
+    let (rel, lo) = match addr.strip_prefix('+') {
+        Some(o) => (true, parse_addr(o)?),
+        None => (false, parse_addr(addr)?),
+    };
+    let hi = match len {
+        None => return Ok(format!("{addr}..")),
+        Some(l) => match l.strip_prefix("..") {
+            Some(e) => return Ok(format!("{addr}..{e}")),
+            None => lo + parse_addr(l)?,
+        },
+    };
+    Ok(if rel { format!("{addr}..+{hi:#x}") } else { format!("{addr}..{hi:#x}") })
 }
 
 /// An instruction's text with the number of a relocated field (`value`, inside the brackets when `in_mem`, else the
@@ -905,7 +922,12 @@ pub fn read_command(p: &crate::project::Project, cmd: &str, args: HashMap<String
             disasm(&r, arg("addr").as_deref(), arg("len").as_deref(), &lv)
         }
         "disasm-ours" => {
-            let lv = ListingView::of(flag("no_bytes"), arg("range").as_deref()).map_err(Error::value)?;
+            let range = match (arg("addr"), arg("range")) {
+                (Some(_), Some(_)) => return Ok((vec![], Some("--ours: ADDR [LEN|..END] or --range LO..HI, not both".into()))),
+                (Some(a), None) => Some(ours_range(&a, arg("len").as_deref()).map_err(Error::value)?),
+                (None, r) => r,
+            };
+            let lv = ListingView::of(flag("no_bytes"), range.as_deref()).map_err(Error::value)?;
             disasm_ours(&r, &arg("name").unwrap_or_default(), &lv)
         }
         "dump" => dump(&r, &arg("addr").unwrap_or_default(), arg("len").as_deref(), flag("str"), flag("dword"), flag("float")),
@@ -947,6 +969,18 @@ mod tests {
         assert!(!v.keeps(0x1010, 0x1000).unwrap() && v.keeps(0x5000, 0x1000).unwrap());
         assert_eq!(v.line(0x1018, &[0x90], "nop"), "   0x00001018  90               nop");
         assert!(ListingView::of(false, Some("0x10")).is_err());
+    }
+
+    #[test]
+    fn disasm_ours_from_an_address() {
+        // `dcp disasm --ours NAME ADDR [LEN|..END]` lists from ADDR (it listed from the function's start)
+        assert_eq!(ours_range("0x58a080", None).unwrap(), "0x58a080..");
+        assert_eq!(ours_range("0x58a080", Some("0x20")).unwrap(), "0x58a080..0x58a0a0");
+        assert_eq!(ours_range("0x58a080", Some("..0x58a100")).unwrap(), "0x58a080..0x58a100");
+        assert_eq!(ours_range("+0x10", Some("0x8")).unwrap(), "+0x10..+0x18");
+        let v = ListingView::of(true, Some(&ours_range("+0x10", Some("0x8")).unwrap())).unwrap();
+        assert!(!v.keeps(0x100f, 0x1000).unwrap() && v.keeps(0x1017, 0x1000).unwrap() && !v.keeps(0x1018, 0x1000).unwrap());
+        assert_eq!(ours_range("--symbols", None).unwrap_err(), "not an address or a number: '--symbols'");
     }
 
     #[test]

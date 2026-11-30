@@ -552,6 +552,9 @@ fn unlinked_helper_builds_without_a_grade() {
     assert!(out.contains("unlinked=twice  file=src/net.c"), "{out}");
     let (code, out) = dcp(&t, &["disasm", "--ours", "get"]);
     assert!(code == 0 && out.contains("ours=get") && out.contains("relocations=1") && out.contains("dword ptr [counter]"), "{out}");
+    // an address after the name lists from there (it was ignored: the listing always began at the start)
+    let (code, out) = dcp(&t, &["disasm", "--ours", "get", "+0x5"]);
+    assert!(code == 0 && !out.contains("dword ptr [counter]") && out.contains("ret"), "{out}");
 }
 
 /// The queries and the journal: `dcp functions` lists the functions with and without a source, filters and counts

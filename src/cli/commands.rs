@@ -340,7 +340,7 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
             Ok(io.report("fn", &l, e.as_deref(), c))
         }
         Cmd::Disasm(DisasmArgs { addr, len, ours, no_bytes, range }) => match ours {
-            Some(n) => read(io, sel, "disasm", "disasm-ours", &[("name", Some(n)), ("no_bytes", flag(no_bytes)), ("range", range)]),
+            Some(n) => read(io, sel, "disasm", "disasm-ours", &[("name", Some(n)), ("addr", addr), ("len", len), ("no_bytes", flag(no_bytes)), ("range", range)]),
             None => read(io, sel, "disasm", "disasm", &[("addr", addr), ("len", len), ("no_bytes", flag(no_bytes)), ("range", range)]),
         },
         Cmd::Dump(DumpArgs { addr, len, str, dword, float }) => {
