@@ -13,17 +13,17 @@
 
 use serde_json::{json, Map, Value};
 use std::path::Path;
-use std::sync::Mutex;
 
-static COMMAND: Mutex<String> = Mutex::new(String::new());
+// per thread: the daemon runs requests side by side (and the tests their commands), each names its own writer
+thread_local!(static COMMAND: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
 
-/// The command line being run (cli::run): what a record names as the writer.
+/// The command line being run on this thread (cli::run): what a record names as the writer.
 pub fn set_command(c: &str) {
-    *COMMAND.lock().unwrap() = c.to_string();
+    COMMAND.with(|x| *x.borrow_mut() = c.to_string());
 }
 
 fn command() -> String {
-    let c = COMMAND.lock().unwrap().clone();
+    let c = COMMAND.with(|x| x.borrow().clone());
     if c.is_empty() { "a dcp command".into() } else { format!("dcp {c}") }
 }
 

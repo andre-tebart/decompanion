@@ -30,14 +30,15 @@ pub fn open(sel: &Sel, target: Option<&str>) -> Result<Project> {
         crate::fsmemo::attach(&p.root.to_string_lossy());
         let db = p.store_path();
         let id = identity(&db);
-        let mut open = OPEN.lock().unwrap();
-        let m = open.get_or_insert_with(HashMap::new);
-        let known = m.get(&db).cloned();
+        // the lock only around the map: a store's open (its schema checked, a new one made) runs outside it, so
+        // the opens of other stores (the daemon's requests, the tests' threads) do not wait on each other
+        let known = OPEN.lock().unwrap().as_ref().and_then(|m| m.get(&db).cloned());
         if known.is_none() || known != Some(id) || id.is_none() {
             crate::storedb::st_close(&db);
         }
         crate::storedb::st_open(&db)?;
-        m.insert(db.clone(), identity(&db));
+        let now = identity(&db);
+        OPEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(db, now);
         Ok(p)
     })
 }

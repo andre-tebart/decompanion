@@ -219,8 +219,11 @@ pub fn sha256(path: &str) -> std::io::Result<String> {
     let to = ATTACHED.with(|a| a.borrow().clone());
     let mut st = state();
     st.sha.insert(path.to_string(), (stamp, h.clone()));
-    if let Some(root) = to.or_else(|| st.last.clone()).filter(|r| st.roots.contains_key(r)) {
-        st.disk.insert(path.to_string(), (stamp, h.clone(), now_ns()));
+    // a racy entry (modified within RACY_NS of its hashing) is never trusted from the disk: not persisted (a file
+    // just written would otherwise rewrite stamps.tsv after every command for nothing)
+    let now = now_ns();
+    if let Some(root) = to.or_else(|| st.last.clone()).filter(|r| st.roots.contains_key(r) && stamp.1 < now - RACY_NS) {
+        st.disk.insert(path.to_string(), (stamp, h.clone(), now));
         let r = st.roots.get_mut(&root).unwrap();
         r.paths.insert(path.to_string());
         r.dirty = true;
