@@ -553,3 +553,24 @@ fn data_order() {
         .map(|f| (f.lo, f.value["extent"].as_str().unwrap_or("").to_string())).collect();
     assert!(syms[&0x10002000] == "site" && syms[&0x10002004] == "draft", "{syms:?}");
 }
+
+/// A sample that does not compile is counted and named with its reason and declarations (bug report
+/// headers-sample-silent-drop): a padding array the function indexes, wrapped in a struct by a sample, is no array.
+#[test]
+#[ignore = "e2e: VC6"]
+fn headers_sample_names_a_failed_sample() {
+    if !has_vc6() {
+        return;
+    }
+    let t = tiny();
+    with_vc6(&t);
+    net_decl(&t);
+    let head = "struct rec {\n    int lo;\n    char pad[8];\n};\nextern struct rec counter;\n";
+    unit(&t, "net", &[head, "/* 0x10001020, reads the counter */\nint get(void)\n{\n    return counter.pad[1];\n}\n"]);
+    assert_eq!(dcp(&t, &["build"]).0, 0);
+    let (_, out) = dcp(&t, &["headers", "sample", "get", "--n", "24", "--dry-run"]);
+    let failed: usize = line_with(&out, "fn=").split("failed=").nth(1).and_then(|x| x.split_whitespace().next()).and_then(|x| x.parse().ok()).unwrap();
+    assert!(failed > 0, "{out}");
+    assert_eq!(out.lines().filter(|l| l.starts_with("  failed s")).count(), failed.min(5), "{out}");
+    assert!(out.contains("pad[0x8] wrapped in a struct") && out.contains("(--seed 1 --n 24 repeats it)"), "{out}");
+}
