@@ -167,6 +167,52 @@ impl Memo {
     }
 }
 
+/// The content hashes of the compiled units' inputs (their sources, their include sets) read again once the
+/// compiles are done, each file once and past every memo.
+struct After {
+    hashes: HashMap<String, String>,
+    root: String,
+}
+
+fn direct_hash(path: &str) -> String {
+    match std::fs::read(path) {
+        Ok(b) => fsmemo::hex(&Sha256::digest(&b)),
+        Err(_) => "missing".into(),
+    }
+}
+
+fn settled<'a>(root: &str, n: usize, units: impl Iterator<Item = (&'a Tu, &'a Option<Vec<String>>)>) -> After {
+    let mut paths: Vec<String> = vec![];
+    let mut seen = std::collections::HashSet::new();
+    for (a, files) in units {
+        let src = native_path(&format!("{root}/{}", a.file));
+        for f in std::iter::once(&src).chain(files.iter().flatten()) {
+            if seen.insert(f.clone()) {
+                paths.push(f.clone());
+            }
+        }
+    }
+    let hs = run_threads(n, &paths, |p| direct_hash(p));
+    After { hashes: paths.into_iter().zip(hs).collect(), root: root.to_string() }
+}
+
+impl After {
+    /// The inputs of unit `a` (its source, its include set `files`) that read otherwise now than when the build
+    /// hashed them before compiling (project-relative where they are the project's).
+    fn moved(&self, a: &Tu, files: &[String], memo: &Memo) -> Vec<String> {
+        let rel = |f: &str| {
+            let r = native_path(&self.root);
+            if f.to_lowercase().starts_with(&r.to_lowercase()) { f[r.len()..].replace('\\', "/").trim_start_matches('/').to_string() } else { f.to_string() }
+        };
+        let mut out = vec![];
+        if self.hashes.get(&native_path(&format!("{}/{}", self.root, a.file))).is_some_and(|h| *h != a.src_hash) {
+            out.push(a.file.clone());
+        }
+        out.extend(files.iter().filter(|f| self.hashes.get(*f).is_some_and(|h| *h != memo.file(f))).map(|f| rel(f)));
+        out
+    }
+}
+
 /// What a build did.
 #[derive(Default)]
 pub struct Report {
@@ -323,6 +369,11 @@ pub fn ensure(p: &Project, force: bool, jobs: Option<usize>) -> Result<Report, S
             (res, files, obj_hash)
         });
         let _ = std::fs::create_dir_all(native_path(&format!("{root}/build/obj")));
+        // the inputs as they read after the compiles: a source or a header written while its unit compiled (an edit,
+        // a revert, another process's trial) may have been read in either state, so the row must not call the object
+        // current for the state hashed before (seen: a header edited and put back around a build left an object of
+        // the edited state current until `dcp build --force`)
+        let after = settled(&root, n, stale.iter().map(|k| work[*k].0).zip(results.iter().map(|r| &r.1)));
         for (k, (res, files, obj_hash)) in stale.iter().zip(results) {
             let (a, flags, key) = &work[*k];
             let res = res?;
@@ -331,7 +382,12 @@ pub fn ensure(p: &Project, force: bool, jobs: Option<usize>) -> Result<Report, S
             }
             let mut diags: Vec<Value> = res.diags.iter().map(|d| json!([d.file, d.line, d.severity, d.code, d.message])).collect();
             diags.extend(res.refused.iter().map(|f| json!(["", 0, "error", "refused", f])));
-            let include_hash = files.as_ref().map(|f| memo.set(f)).unwrap_or_else(|| "unknown".into());
+            let mut include_hash = files.as_ref().map(|f| memo.set(f)).unwrap_or_else(|| "unknown".into());
+            let moved = files.as_ref().map(|f| after.moved(a, f, &memo)).unwrap_or_default();
+            if !moved.is_empty() {
+                include_hash = "changed while compiling".into();
+                rep.log.push(format!("  note {}: {} changed while it compiled: the next build compiles it again", a.unit, moved.join(", ")));
+            }
             let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
             with_db(&db, |c| c.execute(
                 "INSERT OR REPLACE INTO tu (unit, amalg, src_hash, flags, flags_hash, include_hash, obj_hash, ok, log, diags, at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -721,5 +777,35 @@ mod tests {
         let m: std::collections::BTreeMap<String, String> = [("get".to_string(), "read".to_string())].into();
         let t = "#line 1 \"get.h\"\nint get(void); int getter = 0x1get; char *s = \"get\", c = 'g'; x = get;\n";
         assert_eq!(renamed_tokens(t, &m), "#line 1 \"get.h\"\nint read(void); int getter = 0x1get; char *s = \"get\", c = 'g'; x = read;\n");
+    }
+
+    /// A header written while its unit compiles (bug report stale-object-after-header-change: an edit put back around
+    /// a build left the edited state's object current): the inputs read again after the compiles name it, and the
+    /// build's row then never calls the object current.
+    #[test]
+    fn inputs_changed_while_compiling() {
+        let _shared = fsmemo::EXCLUSIVE.read().unwrap_or_else(|e| e.into_inner());
+        let d = crate::testkit::scratch("compile-settled");
+        let _ = std::fs::remove_dir_all(&d);
+        crate::testkit::write(&d, "src/he.c", "#include \"main.h\"\nint f(void) { return 1; }\n");
+        crate::testkit::write(&d, "include/main.h", "extern int a;\n");
+        crate::testkit::write(&d, "include/cm.h", "extern int b;\n");
+        let root = d.to_string_lossy().into_owned();
+        fsmemo::new_epoch();
+        let src_hash = fsmemo::sha256(&native_path(&format!("{root}/src/he.c"))).unwrap();
+        let a = Tu { target: "exe".into(), unit: "he".into(), file: "src/he.c".into(), functions: vec![], file_name: None, src_hash };
+        let files = Some(vec![native_path(&format!("{root}/include/main.h")), native_path(&format!("{root}/include/cm.h"))]);
+        let memo = Memo::default();
+        let before = memo.set(files.as_ref().unwrap());
+        // nothing written meanwhile: nothing moved
+        let after = settled(&root, 2, [(&a, &files)].into_iter());
+        assert!(after.moved(&a, files.as_ref().unwrap(), &memo).is_empty());
+        // main.h written during the compile (the row keeps the hash from before: `before`)
+        crate::testkit::write(&d, "include/main.h", "extern int a;\nextern int c;\n");
+        crate::testkit::write(&d, "src/he.c", "#include \"main.h\"\nint f(void) { return 2; }\n");
+        let after = settled(&root, 2, [(&a, &files)].into_iter());
+        assert_eq!(after.moved(&a, files.as_ref().unwrap(), &memo), ["src/he.c", "include/main.h"]);
+        assert_eq!(memo.set(files.as_ref().unwrap()), before);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
