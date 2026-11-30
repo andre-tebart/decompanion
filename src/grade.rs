@@ -242,7 +242,12 @@ impl Grader<'_> {
             crate::refcheck::check(obj, code, self.env.img, &judged().1, &refs, self.phi)
                 .settle_calls(obj, code, &refs, &self.env.img.read(lo as u32, o.code.max(0) as usize), lo as u32)
         };
-        (decide(matched, &chk, judged), chk.differs().map(|r| r.rule).collect())
+        // the reference rules that differ, then our references outside their object (M.contain) and the fields of one
+        // record at another distance (M.layout): errors whatever the grade
+        let mut rules: Vec<&'static str> = chk.differs().map(|r| r.rule).collect();
+        rules.extend(refs.outside.iter().map(|_| "M.contain"));
+        rules.extend(refs.layout.iter().map(|_| "M.layout"));
+        (decide(matched, &chk, judged), rules)
     }
 }
 
@@ -453,6 +458,12 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
         for o in &refs[i].outside {
             let site = lo + o.off as i64;
             out.finding("error", "M.contain", site, site + 4, format!("{} at {lo:#x}: {}", f.src.s("symbol").unwrap_or(""), o.line()), &f.src.by);
+        }
+        // fields of one record the object keeps at another distance than the original's (layoutcheck::in_object):
+        // the relinked image reads the neighbour's bytes, whatever the bytes compare at this layout
+        for v in &refs[i].layout {
+            why.push(format!("layout: {}", v.line()));
+            out.finding("error", "M.layout", lo, lo + 1, format!("{} at {lo:#x}: {}", f.src.s("symbol").unwrap_or(""), v.line()), &f.src.by);
         }
         let open = chk.open_lines(&phi, lo as u32);
         rows.push(Row { src: f.src.clone(), code: g, why, hunks, open,

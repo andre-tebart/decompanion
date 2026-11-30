@@ -132,6 +132,9 @@ pub struct Refs {
     pub outside: Vec<Outside>,
     /// our addresses used as numbers (an immediate of a bitwise or multiplicative operation): M.addrnum
     pub numeric: Vec<Numeric>,
+    /// fields of one record (two objects addressed through one register expression) the object defines in one
+    /// section at another distance than the original's: M.layout before any link
+    pub layout: Vec<crate::layoutcheck::Violation>,
 }
 
 /// The operations whose immediate is a number, never an address: no compiler places `&x + N` there.
@@ -244,8 +247,36 @@ impl Refs {
                 None => {}
             }
         }
-        Refs { targets, expect, outside, numeric }
+        let layout = layout_in_object(obj, code, &targets, phi, &mut ins);
+        Refs { targets, expect, outside, numeric, layout }
     }
+}
+
+/// M.layout of one function before any link (layoutcheck::in_object): only for a function that refers to two named
+/// objects its object defines in one section at another distance than φ's (the decode and the grouping then).
+fn layout_in_object(obj: &Obj, code: &FunctionCode, targets: &[Target], phi: &Phi, ins: &mut Option<Vec<crate::dis::Ins>>)
+    -> Vec<crate::layoutcheck::Violation> {
+    let names: std::collections::BTreeSet<&str> = targets.iter().filter_map(|t| match t {
+        Target::Name { name, .. } => Some(name.as_str()),
+        _ => None,
+    }).collect();
+    if names.len() < 2 {
+        return vec![];
+    }
+    let at: Vec<(i16, i64, i64)> = names.iter().filter_map(|n| {
+        let m = phi.of(n).filter(|m| m.len() == 1)?;
+        let s = obj.symbols.iter().find(|s| s.defined() && s.named() && crate::coff::undecorate(&s.name) == *n)?;
+        Some((s.secnum, s.value as i64, *m.keys().next()?))
+    }).collect();
+    let suspect = at.iter().enumerate().any(|(i, x)| at[i + 1..].iter().any(|y| x.0 == y.0 && y.1 - x.1 != y.2 - x.2));
+    if !suspect {
+        return vec![];
+    }
+    let name = obj.symbols.iter().find(|s| s.secnum as usize == code.secnum && s.value == code.start && s.named() && !s.name.starts_with('.'))
+        .map(|s| crate::coff::undecorate(&s.name)).unwrap_or_default();
+    let ins = ins.get_or_insert_with(|| crate::dis::decode(code.code().0, 0));
+    let groups = crate::layoutcheck::function_groups(obj, &name, code, ins, &Default::default());
+    crate::layoutcheck::in_object(obj, &groups, phi)
 }
 
 /// The datum of ours φ gives the address, if any: an address comment's or a declaration's name, not a placeholder

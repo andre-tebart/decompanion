@@ -37,6 +37,8 @@ pub struct Reading {
     /// our references outside their object's declared size (refcheck::Outside, M.contain): (our field's address,
     /// its line)
     pub outside: Vec<(u32, String)>,
+    /// fields of one record the object keeps at another distance than the original's (M.layout before any link)
+    pub layout: Vec<String>,
     /// our code (the function's bytes, relocated fields as compiled) and the original's at the function's address
     pub code: (Vec<u8>, Vec<u8>),
 }
@@ -447,6 +449,7 @@ pub fn reading_of(p: &Project, row: Value, names: Option<&crate::names::Names>, 
     let byte_equal = fc.la.len() == fc.lb.len() && fc.la.iter().zip(&fc.lb).all(|(x, y)| x.text == y.text);
     let open_lines = refs.open_lines(phi, a as u32);
     let outside = refs_of.outside.iter().map(|o| (a as u32 + o.off, o.line())).collect();
+    let layout = refs_of.layout.iter().map(|v| v.line()).collect();
     let mut witness = None;
     let mut census = vec![];
     let mut calls = (vec![], 0);
@@ -476,7 +479,7 @@ pub fn reading_of(p: &Project, row: Value, names: Option<&crate::names::Names>, 
         (crate::timing::phase("r.prove", || crate::equiv::prove(&ours, &data, a as u32)), unbound)
     }) })?;
     let code = (code.code().0.to_vec(), data.clone());
-    Ok(Ok(Reading { row, fc, named, values, proof, witness, calls, refs, ref_lines, open_lines, outside, code }))
+    Ok(Ok(Reading { row, fc, named, values, proof, witness, calls, refs, ref_lines, open_lines, outside, layout, code }))
 }
 
 // ------------------------------------------------------------------------------------------------ entry points

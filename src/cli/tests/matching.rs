@@ -574,3 +574,31 @@ fn headers_sample_names_a_failed_sample() {
     assert_eq!(out.lines().filter(|l| l.starts_with("  failed s")).count(), failed.min(5), "{out}");
     assert!(out.contains("pad[0x8] wrapped in a struct") && out.contains("(--seed 1 --n 24 repeats it)"), "{out}");
 }
+
+/// Two fields of one record read through one register expression, defined in one unit at another distance than the
+/// original's (bug report layout-check-only-at-wrap): `dcp build` names the M.layout error without a link, and dcp
+/// try's rows carry it.
+#[test]
+#[ignore = "e2e: VC6"]
+fn build_names_a_record_layout_its_object_breaks() {
+    if !has_vc6() {
+        return;
+    }
+    let t = tiny();
+    with_vc6(&t);
+    net_decl(&t);
+    let head = |mid: &str| format!("int climate[1] = {{1}};  /* 0x10002000 */\n{mid}int weather[1] = {{2}};  /* 0x10002004 */\n");
+    let f = "/* 0x10001020, reads the counter */\nint get(int i)\n{\n    return climate[i] + weather[i];\n}\n";
+    unit(&t, "net", &[&head("int between = 3;\n"), f]);
+    let (_, out) = dcp(&t, &["build"]);
+    assert!(out.contains("M.layout=1") && out.contains("our object (one section: every link) at"), "{out}");
+    let (_, out) = dcp(&t, &["asmdiff", "get"]);
+    assert!(out.contains("  layout: M.layout: get addresses "), "{out}");
+    write(&t, "v.txt", "### same\n<<<\n    return climate[i] + weather[i];\n===\n    return weather[i] + climate[i];\n>>>\n");
+    let (_, out) = dcp(&t, &["try", "get", &t.join("v.txt").to_string_lossy()]);
+    assert!(out.contains("references differ: M.layout"), "{out}");
+    // the record kept whole: no M.layout
+    unit(&t, "net", &[&head(""), f]);
+    let (_, out) = dcp(&t, &["build"]);
+    assert!(!out.contains("M.layout"), "{out}");
+}

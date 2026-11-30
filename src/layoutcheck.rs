@@ -48,8 +48,17 @@ pub fn groups(obj: &Obj) -> Vec<Group> {
     let commons: BTreeSet<String> = obj.symbols.iter().filter(|s| s.common()).map(|s| crate::coff::undecorate(&s.name)).collect();
     for (name, k) in obj.function_index() {
         let code = obj.function_code(k);
+        let ins = dis::decode(code.code().0, 0);
+        out.extend(function_groups(obj, &name, &code, &ins, &commons));
+    }
+    out
+}
+
+/// The groups of one function (`ins`: its code decoded at offset 0).
+pub fn function_groups(obj: &Obj, name: &str, code: &crate::coff::FunctionCode, ins: &[dis::Ins], commons: &BTreeSet<String>) -> Vec<Group> {
+    let mut out = vec![];
+    {
         let (cd, _) = code.code();
-        let ins = dis::decode(cd, 0);
         let end = code.code_len.unwrap_or(cd.len() as u32);
         let relocs: HashMap<u32, usize> = code.relocs.iter().enumerate().filter(|(_, (off, _))| *off < end).map(|(i, (off, _))| (*off, i)).collect();
         let targets: HashSet<u32> = ins.iter().filter(|i| matches!(i.flow, Flow::Jump | Flow::CondJump)).filter_map(|i| i.target).collect();
@@ -62,18 +71,18 @@ pub fn groups(obj: &Obj) -> Vec<Group> {
                 let objs = open.remove(&k).unwrap_or_default();
                 if objs.len() >= 2 {
                     let cs = objs.iter().filter(|o| commons.contains(&o.0)).map(|o| o.0.clone()).collect();
-                    out.push(Group { function: name.clone(), expr: expr(k.0, k.1, k.2), objects: objs, commons: cs });
+                    out.push(Group { function: name.to_string(), expr: expr(k.0, k.1, k.2), objects: objs, commons: cs });
                 }
             }
         };
-        for i in &ins {
+        for i in ins {
             if targets.contains(&i.addr) {
                 close(&mut open, &|_| false, &mut out);
             }
             if i.disp.size == 4 {
                 if let Some(&ri) = relocs.get(&(i.addr + i.disp.at as u32)) {
                     if let Some(m) = i.ops.iter().find(|o| o.typ == OpType::Mem && (o.base != Reg::None || o.index != Reg::None) && o.base != Reg::ESP) {
-                        if let Target::Name { name: obj_name, delta } = crate::refcheck::target(obj, &code, &code.relocs[ri].1) {
+                        if let Target::Name { name: obj_name, delta } = crate::refcheck::target(obj, code, &code.relocs[ri].1) {
                             let within = obj.addend(code.secnum, &code.relocs[ri].1).wrapping_sub(delta) as i32 as i64;
                             let key = (m.base, m.index, m.scale);
                             let g = open.entry(key).or_default();
@@ -105,12 +114,15 @@ pub struct Violation {
     pub b: String,
     pub theirs: i64,
     pub ours: i64,
+    /// our distance is the one object's (both in one section: every link keeps it), else the link map's
+    pub object: bool,
 }
 
 impl Violation {
     pub fn line(&self) -> String {
         let off = |x: i64| if x < 0 { format!("-{:#x}", -x) } else { format!("+{x:#x}") };
-        format!("M.layout: {} addresses {} and {} through one register expression {}: the original keeps {} at {}{}, our link at {}{}; \
+        let ours = if self.object { "our object (one section: every link)" } else { "our link" };
+        format!("M.layout: {} addresses {} and {} through one register expression {}: the original keeps {} at {}{}, {ours} at {}{}; \
                  they are fields of one record table: declare the record (a struct array) instead of separate objects",
                 self.function, self.a, self.b, self.expr, self.b, self.a, off(self.theirs), self.a, off(self.ours))
     }
@@ -128,6 +140,24 @@ const RECORD_SPAN: i64 = 0x100;
 /// the original's; the fields of a record are no commons (one definition), and the original's distance between
 /// two commons is LINK's, not the source's.
 pub fn check(groups: &[Group], map: &HashMap<String, u32>, phi: &Phi) -> Vec<Violation> {
+    judge(groups, phi, false, |a, b| Some(*map.get(b)? as i64 - *map.get(a)? as i64))
+}
+
+/// The violations one object shows before any link (dcp build, dcp try): a pair the object defines in one section
+/// keeps its distance in every link (LINK places a section contribution whole), so the object's symbol values give
+/// our distance; a pair in two sections or objects, or a common, is the full link's (`check`, dcp check).
+pub fn in_object(obj: &Obj, groups: &[Group], phi: &Phi) -> Vec<Violation> {
+    let at: HashMap<String, (i16, u32)> = obj.symbols.iter().filter(|s| s.defined() && s.named())
+        .map(|s| (crate::coff::undecorate(&s.name), (s.secnum, s.value))).collect();
+    judge(groups, phi, true, |a, b| {
+        let (sa, va) = at.get(a)?;
+        let (sb, vb) = at.get(b)?;
+        (sa == sb).then_some(*vb as i64 - *va as i64)
+    })
+}
+
+/// The groups' pairs whose distance in φ is not ours (`ours(a, b)`: b's address less a's, None: not known).
+fn judge(groups: &[Group], phi: &Phi, object: bool, ours: impl Fn(&str, &str) -> Option<i64>) -> Vec<Violation> {
     let phi_one = |n: &str| -> Option<i64> {
         let m = phi.of(n)?;
         (m.len() == 1).then(|| *m.keys().next().unwrap())
@@ -136,17 +166,17 @@ pub fn check(groups: &[Group], map: &HashMap<String, u32>, phi: &Phi) -> Vec<Vio
     let mut seen = BTreeSet::new();
     for g in groups {
         let Some((a, _)) = g.objects.first() else { continue };
-        let (Some(pa), Some(&oa)) = (phi_one(a), map.get(a)) else { continue };
+        let Some(pa) = phi_one(a) else { continue };
         for (b, _) in &g.objects[1..] {
-            let (Some(pb), Some(&ob)) = (phi_one(b), map.get(b)) else { continue };
+            let (Some(pb), Some(ours)) = (phi_one(b), ours(a, b)) else { continue };
             if g.commons.contains(a) && g.commons.contains(b) {
                 continue;
             }
-            let (theirs, ours) = (pb - pa, ob as i64 - oa as i64);
+            let theirs = pb - pa;
             let single = |n: &str| phi.size_of(n).is_some_and(|z| z <= 4);
             let record = theirs.abs() <= RECORD_SPAN || single(a) || single(b);
             if theirs != ours && record && seen.insert((a.clone(), b.clone())) {
-                out.push(Violation { function: g.function.clone(), expr: g.expr.clone(), a: a.clone(), b: b.clone(), theirs, ours });
+                out.push(Violation { function: g.function.clone(), expr: g.expr.clone(), a: a.clone(), b: b.clone(), theirs, ours, object });
             }
         }
     }
@@ -237,6 +267,25 @@ mod tests {
         let p = phi(&[(0x500000, "g_a", 0x400), (0x600000, "g_b", 0x400)]);
         let map: HashMap<String, u32> = [("g_a".to_string(), 0x7000), ("g_b".to_string(), 0x9000)].into_iter().collect();
         assert!(check(&gs, &map, &p).is_empty());
+    }
+
+    /// One object defines both fields in one section (bug report layout-check-only-at-wrap: sv_SeasonClimate read
+    /// past its end into sv_Weather): every link keeps their distance, so the object shows it before any link; a
+    /// pair in two sections is the link's.
+    #[test]
+    fn fields_in_one_section_are_judged_from_the_object() {
+        use crate::coff::{Section, Symbol};
+        let gs = groups(&obj());
+        let p = phi(&[(0x760484, "g_a", 4), (0x760488, "g_b", 4)]);
+        let sec = |name: &str| Section { name: name.into(), chars: 0xc000_0040, data: None, size: 0x20, relocs: vec![], syms: vec![] };
+        let sym = |index: usize, name: &str, value: u32, secnum: i16| Symbol { index, name: name.into(), value, secnum, typ: 0, cls: 2 };
+        let with = |vb: u32, sb: i16| Obj { name: String::new(), sections: vec![sec(""), sec(".data"), sec(".data")],
+                                            symbols: vec![sym(0, "_g_a", 0x10, 1), sym(1, "_g_b", vb, sb)], by_index: Default::default() };
+        let v = in_object(&with(0x18, 1), &gs, &p);
+        assert_eq!(v.len(), 1);
+        assert!(v[0].line().contains("the original keeps g_b at g_a+0x4, our object (one section: every link) at g_a+0x8"), "{}", v[0].line());
+        assert!(in_object(&with(0x14, 1), &gs, &p).is_empty());
+        assert!(in_object(&with(0x18, 2), &gs, &p).is_empty()); // two sections: the link decides
     }
 
     /// Two commons indexed by one register expression (d3s_EdgeX / d3s_EdgeY): LINK orders them by its own hash

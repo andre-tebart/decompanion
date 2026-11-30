@@ -205,9 +205,10 @@ fn ref_lines(r: &crate::asmcmd::Reading, shape: bool) -> Vec<String> {
     }).collect()
 }
 
-/// Our references outside their object (M.contain, ill-formed whatever the bytes compare), one line each.
+/// Our references outside their object (M.contain, ill-formed whatever the bytes compare) and the fields of one record
+/// the object keeps at another distance (M.layout), one line each.
 fn contain_lines(r: &crate::asmcmd::Reading) -> Vec<String> {
-    r.outside.iter().map(|(_, l)| format!("  contain: {l}")).collect()
+    r.outside.iter().map(|(_, l)| format!("  contain: {l}")).chain(r.layout.iter().map(|l| format!("  layout: {l}"))).collect()
 }
 
 /// asmdiff's diff: (the differing lines, the frames when aligned, the printed lines). a / b the texts compared, pa /

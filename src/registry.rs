@@ -101,6 +101,7 @@ pub static CHECKS: &[(&str, Category)] = &[
     ("M6", Category::IllFormed),
     ("D7", Category::IllFormed),
     ("M.contain", Category::IllFormed),          // a reference of ours outside its object's declared size
+    ("M.layout", Category::Contradiction),       // fields of one record our object keeps at another distance
     // open where an answer is due
     ("L2", Category::Gap),
     ("L10", Category::Gap),
@@ -263,13 +264,16 @@ pub static RULES: &[RuleDef] = &[
 function's experiment). Reported at the address\nof the function whose span holds the diagnostic's line (the image base when none does). A lint run whose units'\ntexts differ from today's units is stale: a warning, M.lint.stale (`dcp lint`; `dcp check` lints first). Native:\nnative/dcp_core/src/rules.rs m_lint.",
     },
     RuleDef {
-        id: "G.grade", version: "21", max_support: REPRODUCED, phase: "G", loader: false,
+        id: "G.grade", version: "22", max_support: REPRODUCED, phase: "G", loader: false,
         needs: &["L.src", "M.match", "L.unit.extent", "L.src.extent", "S.sections", "S.relocs", "S.codewalk", "S.crt.code", "S.thunk", "S.exports", "S.entry",
                  "L.decl", "S.imports", "S.lib.data", "S.crt.refs", "S.crt.data", "S.entry.user", "M.tiebreak"], outputs: &["experiment", "readability"], inputs: &["objects", "src", "lint"],
         doc: "The grades of every sourced function of the current target and of every unit (the rules B1..B3, Q1..Q8\nand the unit grades of grade.rs), as `grade` facts: a function's at its address\n{of: function, name, unit, file, code, readability, failing (the failing rules with evidence), dist (differing instructions, differing bytes, our\nsize, the original's code size without its switch tables, the extent and the slot the diff read: a report,\nnot a gate; `dcp asmdiff` / `dcp diffclass` read the same extent and slot), hunks, open}; a unit's over its extent {of: unit, code,\nreadability, functions, named_by}. A function's grade fact is proven when its code is byte, else declared (its\naddress comment is the premise).\nThe object experiment tests the bytes and the targets of the references: the\nreference check (refcheck.rs) takes each relocation of ours whose instruction lines up with the original's (a\nbyte match, M.match: every one at its offset; else the listings' alignment: the equal lines, the same-mnemonic\nlines of a hunk of equal length) and compares the address the original's field refers to with φ(our symbol)\n(the name claims of names::NAME_RULES, all needed; a placeholder name's spelled address when φ has none), a\nstring literal or a floating constant by its bytes (at an address φ gives one of our data objects, no\nplaceholder: open, the datum or the literal, two declarations contradict; it binds only in read-only data). Equal: the reference is reproduced; different: a\nconcrete difference naming both targets (M8 another object, M9 a string, M10 a constant; a pair by position\nagrees when the original's side of the hunk refers to the target: reordered code); φ undefined: open, listed\n(open), not failing. Byte: the bytes match (M.match) and no reference differs. Shape: the shape classes, a\nproof or a byte match explain the code and no literal differs; a named reference that differs only with a\nproof (the prover, equiv.rs, binds every reference through φ, learning only literals and open symbols from the\naligned sites: the fields cross, the effects are the same). Else draft: B1 / B2 name each difference first (at\nmost 8), B3 the meaning difference or the unexplained hunks. A byte match with a difference left is an M8 / M9 /\nM10 error at the site (the findings view: equal bytes at this layout only). Containment: a reference of ours
 at sym + N outside sym's declared size (sizeof, the front end's, on φ's name claim; one past the end is inside),
 in an absolute memory operand without a register or an immediate more than one object size past either\nend (the compiler's loop pointers reach one element past), is an M.contain error at the site whatever
-the bytes compare: no address of sym (a constant spelled `&sym + N`), it moves with sym when relinked. dcp asmdiff / dcp diffclass\nread the same check, and diffclass's verdict is this grade.
+the bytes compare: no address of sym (a constant spelled `&sym + N`), it moves with sym when relinked.
+Record layout before any link: two named objects one function addresses through one register expression
+(layoutcheck.rs) that its object defines in one section (every link keeps their distance) at another distance than
+φ's, within a record's span, are an M.layout error at the function (the full link's pairs are dcp check's). dcp asmdiff / dcp diffclass\nread the same check, and diffclass's verdict is this grade.
 The declaration-set sweep (M.tiebreak, tiebreak.rs): a function's fresh sweep record is its experiment's `tiebreak`;
 a sensitive one whose best grade under a swept declaration set is above its built grade has `proven` (the source-proven
 grade: the code grade `dcp functions` shows), and its unit a G.tiebreak gap, a warning: the
