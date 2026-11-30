@@ -390,6 +390,9 @@ pub struct Verdict {
     pub into_code: Vec<String>,
     /// the instructions of the fpu hunks: no shape without a proof
     pub fpu: usize,
+    /// the bytes of the differing instructions: per hunk the longer side's (a positional count takes every byte
+    /// after one instruction of another length as differing)
+    pub bytes: usize,
 }
 
 impl Verdict {
@@ -849,7 +852,13 @@ fn judge(la: &[Line], lb: &[Line], hs: &[Hunk], tables: Option<&Tables>) -> Verd
     let shape = (code.is_empty() || moved || renamed) && !bad && branches.is_empty() && fpu == 0;
     code.truncate(6);
     Verdict { shape, hunks: weight, moved, renamed, code, distance: distance(&a, &b), tables: tables.cloned(), frame: None,
-              branches: branches.into_iter().take(12).collect(), into_code, fpu }
+              branches: branches.into_iter().take(12).collect(), into_code, fpu, bytes: hunk_bytes(la, lb, hs) }
+}
+
+/// The bytes of the hunks' instructions: per hunk the longer side's.
+fn hunk_bytes(la: &[Line], lb: &[Line], hs: &[Hunk]) -> usize {
+    let run = |l: &[Line], lo: usize, hi: usize| l[lo..hi].iter().map(|x| x.size as usize).sum::<usize>();
+    hs.iter().map(|h| run(la, h.0, h.1).max(run(lb, h.2, h.3))).sum()
 }
 
 /// diffclass.analyse: (the hunks, the verdict) of two listings: the plain diff, or the frame-aligned one when the
@@ -1197,6 +1206,24 @@ mod tests {
     /// f018; ours started from fnum - f020 (`fld st(0)` before `_ftol`). Every differing line is an FPU one (fpu 22),
     /// and that class was shape by itself: graded shape with the meaning bug in. Now an fpu hunk needs a proof, and
     /// the prover does not show the two the same.
+    /// One differing instruction 6 bytes long against our 3 (bug report try-bytes-column-counts-shift): the
+    /// verdict's bytes are that instruction's (the longer side), not every byte its length shifts.
+    #[test]
+    fn bytes_of_the_differing_instructions() {
+        let va = 0x401000;
+        let fills = HashSet::new();
+        let list = |b: &[u8]| x86::strip_fill(x86::listing(b, va, None, (0x400000, 0x600000), &fills));
+        let tail = [0x8bu8, 0x56, 0x08, 0x89, 0x4e, 0x0c, 0x89, 0x56, 0x10, 0x40, 0x41, 0x42, 0x43, 0xc3];
+        let ours: Vec<u8> = [&[0x8bu8, 0x4e, 0x04][..], &tail].concat();
+        let theirs: Vec<u8> = [&[0x8bu8, 0x4e, 0x10][..], &tail].concat();
+        let (_, v) = analyse(&list(&ours), &list(&theirs), None);
+        assert_eq!((v.distance, v.bytes), (2, 3));
+        let theirs: Vec<u8> = [&[0x8bu8, 0x8e, 0x00, 0x01, 0x00, 0x00][..], &tail].concat();
+        let (_, v) = analyse(&list(&ours), &list(&theirs), None);
+        assert_eq!((v.distance, v.bytes), (2, 6));
+        assert_eq!(analyse(&list(&ours), &list(&ours), None).1.bytes, 0);
+    }
+
     #[test]
     fn an_fpu_hunk_needs_a_proof() {
         let hex = |parts: &[&str]| -> Vec<u8> {

@@ -320,7 +320,10 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
         let (size, extent, slot) = (h.size, h.extent, h.slot);
         let orig_size = h.o.code;
         let n = size.min(orig_size);
-        let nbytes = f.c.diffs.iter().filter(|&&k| (k as i64) < n).count() as i64 + (size - orig_size).abs();
+        // the positional count; a function that is no byte match counts the bytes of its differing instructions on
+        // the aligned listings instead (one 3-byte for a 2-byte encoding shifted every byte after it: 37 bytes for
+        // 74 differing instructions, a ranking no one could read)
+        let mut nbytes = f.c.diffs.iter().filter(|&&k| (k as i64) < n).count() as i64 + (size - orig_size).abs();
         let (g, mut why, hunks, dist_ins);
         let is_byte = matched.contains(&lo);
         let unit = f.src.s("unit");
@@ -378,6 +381,7 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
             g = decide(false, &chk, judged).to_string();
             hunks = v.hunks_json();
             dist_ins = v.distance;
+            nbytes = v.bytes as i64;
             let mut w = vec![];
             let c_why = f.c.why();
             if !c_why.is_empty() {
