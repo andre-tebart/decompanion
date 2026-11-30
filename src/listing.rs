@@ -85,20 +85,33 @@ pub fn frame_symbols(part: &[String]) -> Vec<(i32, String)> {
     part.iter().take_while(|l| !l.contains(" PROC")).filter_map(|l| symbol(l)).collect()
 }
 
-/// The source line of each instruction of a function's part: (offset in the function, line), from the `; Line N`
-/// markers and the `  0001a\t8b ...` code lines.
-pub fn line_map(part: &[String]) -> Vec<(u32, u32)> {
+/// The source line of each instruction of a function's part, from the `; Line N` markers (and `; File X`) and the
+/// `  0001a\t8b ...` code lines: (offset in the function, the file's name, its physical line). VC6 numbers a line as
+/// the unit's `#line` directives say (after a `#line 1087` the next line is 1087 whatever its place in the file), so
+/// each is mapped back to the line of the unit's text (`text`, the file `rel`) it stands for (plan::locate); a line of
+/// another file (after a `; File X` marker: a header's code) or one no stretch of the text numbers keeps its number.
+pub fn source_lines(part: &[String], text: &str, rel: &str) -> Vec<(u32, String, u32)> {
+    let short = |f: &str| f.rsplit(['/', '\\']).next().unwrap_or(f).to_string();
+    let own = |f: &str| short(f).eq_ignore_ascii_case(&short(rel));
     let mut out = vec![];
-    let mut line = None;
+    let (mut cur, mut line) = (rel.to_string(), None);
     for l in part {
         let t = l.trim_start();
+        if let Some(f) = t.strip_prefix("; File ") {
+            cur = f.trim().to_string();
+            continue;
+        }
         if let Some(n) = t.strip_prefix("; Line ") {
             line = n.trim().parse::<u32>().ok();
             continue;
         }
         let Some(off) = t.split(['\t', ' ']).next().filter(|x| x.len() == 5 && x.chars().all(|c| c.is_ascii_hexdigit())) else { continue };
         if let (Ok(o), Some(n)) = (u32::from_str_radix(off, 16), line) {
-            out.push((o, n));
+            // a number several stretches give (a `#line` that numbers back): the place nearest the line before
+            let prev = out.last().map(|x: &(u32, String, u32)| x.2 as i64);
+            let hits = if own(&cur) { crate::plan::locate(text, rel, rel, n as i64) } else { vec![] };
+            let phys = hits.iter().min_by_key(|&&p| prev.map_or(0, |q| (p - q).abs())).map(|&p| p as u32).unwrap_or(n);
+            out.push((o, short(&cur), phys));
         }
     }
     out
@@ -158,4 +171,25 @@ pub fn symbol_depths(part: &[String]) -> Vec<(u32, String, i32)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// gfx.c's `#line 1087` (bug report asmdiff-lines-uses-line-directives): VC6 numbers the lines after it from
+    /// 1087, `--lines` printed those numbers; each is the file's physical line now. A header's code keeps its own.
+    #[test]
+    fn source_lines_undo_line_directives() {
+        let mut text = String::new();
+        for k in 1..=9 {
+            text.push_str(&format!("/* line {k} */\n"));
+        }
+        text.push_str("#line 1087\n"); // physical line 10: the next line (11) is 1087
+        text.push_str("int f(void)\n{\n    return 1;\n}\n");
+        let part: Vec<String> = ["_f\tPROC NEAR", "; Line 1088", "  00000\tb8 01 00 00 00\t mov eax, 1", "; File include\\h.h",
+                                 "; Line 5", "  00005\t90\t nop", "; File src\\gfx.c", "; Line 1090", "  00006\tc3\t ret 0", "_f\tENDP"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(source_lines(&part, &text, "src/gfx.c"), [(0, "gfx.c".to_string(), 12), (5, "h.h".to_string(), 5), (6, "gfx.c".to_string(), 14)]);
+    }
 }

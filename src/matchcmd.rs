@@ -501,13 +501,15 @@ fn asmdiff_render(p: &crate::project::Project, r: crate::asmcmd::Reading, name: 
         match crate::listing::of_function(p, &fname)? {
             Ok((file, part)) => {
                 let a = int(&row, "addr") as u32;
-                let map: std::collections::HashMap<u32, u32> = crate::listing::line_map(&part).into_iter().map(|(o, l)| (a + o, l)).collect();
-                let short = file.rsplit('/').next().unwrap_or(&file).to_string();
+                // the lines as the file reads them (VC6's numbers follow the unit's #line directives)
+                let text = crate::edit::read_src(&crate::project::native_path(&format!("{}/{file}", p.root.to_string_lossy()))).unwrap_or_default();
+                let map: std::collections::HashMap<u32, (String, u32)> =
+                    crate::listing::source_lines(&part, &text, &file).into_iter().map(|(o, f, l)| (a + o, (f, l))).collect();
                 body = body.into_iter().map(|l| {
                     let ours = !l.starts_with('+');
                     let addr = l.get(3..13).filter(|x| x.starts_with("0x")).and_then(|x| u32::from_str_radix(&x[2..], 16).ok());
                     match (ours, addr.and_then(|x| map.get(&x))) {
-                        (true, Some(n)) => format!("{l}   ; {short}:{n}"),
+                        (true, Some((f, n))) => format!("{l}   ; {f}:{n}"),
                         _ => l,
                     }
                 }).collect();
