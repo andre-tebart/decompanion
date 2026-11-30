@@ -925,7 +925,13 @@ struct Corr {
     /// the locations whose values are known whatever the path (constants, stack addresses, entry values: global),
     /// on each side
     known: (BTreeMap<Loc, E>, BTreeMap<Loc, E>),
+    /// what the branches taken on every path so far say about a location, on each side: its value's low `w` bytes
+    /// zero (true) or not (false) (a later test of the same value on that side is decided)
+    facts: (Facts, Facts),
 }
+
+/// Branch facts of one side: location -> (width, zero).
+type Facts = BTreeMap<Loc, (u8, bool)>;
 
 /// The escaped parts of one side's frame: the locals from `local.1` up to the return address (addressed from the
 /// first escaped address, `local.0`, so frames of other sizes line up), the arguments from `args` up (addressed by
@@ -1882,11 +1888,17 @@ struct Run {
     flags: Option<Flags>,
     eax: E,
     fpu: Vec<E>,
+    /// the branch facts at the block's end: the entry's, for the locations that still hold the value they were
+    /// about
+    facts: Facts,
+    /// the entry's facts by value: (value, width, zero)
+    facts_in: Vec<(E, u8, bool)>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run(ar: &mut Arena, b: &Block, pair: u32, side: u8, corr: &Corr) -> Result<Run, (String, u32)> {
     let mut x = Exec::new(ar, pair, side, corr);
+    let facts_in: Vec<(E, u8, bool)> = if side == 0 { &corr.facts.0 } else { &corr.facts.1 }.iter().map(|(l, &(w, z))| (x.input(*l), w, z)).collect();
     for (k, i) in b.ins.iter().enumerate() {
         if matches!(i.flow, Flow::CondJump | Flow::IndirectJump) {
             continue;
@@ -1927,7 +1939,9 @@ fn run(ar: &mut Arena, b: &Block, pair: u32, side: u8, corr: &Corr) -> Result<Ru
     }
     let eax = x.reg32(0);
     let mem = if x.effects.is_empty() { x.mem_in } else { (pair, x.effects.len() as u32) };
-    Ok(Run { mem, effects: x.effects, exit, written: x.written, sp: x.sp, pushed: x.pushed, reserved: x.reserved, esc: x.esc, flags: x.flags, eax, fpu: x.fpu })
+    let facts = exit.iter().filter_map(|(l, v)| facts_in.iter().find(|f| f.0 == *v).map(|f| (*l, (f.1, f.2)))).collect();
+    Ok(Run { mem, effects: x.effects, exit, written: x.written, sp: x.sp, pushed: x.pushed, reserved: x.reserved, esc: x.esc, flags: x.flags, eax, fpu: x.fpu,
+             facts, facts_in })
 }
 
 /// The correspondence at the successors: our locations and theirs that hold the same value at the end, one to one
@@ -1950,7 +1964,8 @@ fn exit_corr(ar: &Arena, ra: &Run, rb: &Run) -> Corr {
     // a class one side alone holds says nothing about the other
     let pairs = canon(pairs);
     Corr { pairs, written, mem: Some(ra.mem), sp: (ra.sp, rb.sp), pushed: (ra.pushed.clone(), rb.pushed.clone()),
-           reserved: (ra.reserved.clone(), rb.reserved.clone()), esc: (ra.esc, rb.esc), known, fpu: (ra.fpu.len() as u8, rb.fpu.len() as u8) }
+           reserved: (ra.reserved.clone(), rb.reserved.clone()), esc: (ra.esc, rb.esc), known, fpu: (ra.fpu.len() as u8, rb.fpu.len() as u8),
+           facts: (ra.facts.clone(), rb.facts.clone()) }
 }
 
 /// The classes in a canonical form: those both sides hold, numbered in the order of the locations (the same
@@ -1965,6 +1980,53 @@ fn canon(mut pairs: Vec<(u8, Loc, u32, u32)>) -> Vec<(u8, Loc, u32, u32)> {
         p.2 = *ids.entry(p.2).or_insert(n);
     }
     pairs
+}
+
+/// A branch on whether a value is zero: the tested value, its width and whether the branch is taken when it is
+/// zero (`test v, v` or `cmp v, 0`, then je / jne).
+fn zero_test(ar: &Arena, flags: Option<Flags>, cc: Cc) -> Option<(E, u8, bool)> {
+    let taken_on_zero = match cc {
+        Cc::E => true,
+        Cc::Ne => false,
+        _ => return None,
+    };
+    match flags? {
+        Flags::Test(a, b, w) if a == b => Some((a, w, taken_on_zero)),
+        Flags::Cmp(a, b, w) if ar.konst(b) == Some(0) => Some((a, w, taken_on_zero)),
+        _ => None,
+    }
+}
+
+/// The branch facts after an edge of a zero test (`zero`: the value is zero on this edge): the run's own, and each
+/// location that holds the tested value at the block's end.
+fn edge_facts(r: &Run, test: Option<(E, u8, bool)>, zero: bool) -> Facts {
+    let mut f = r.facts.clone();
+    if let Some((v, w, _)) = test {
+        for (l, x) in &r.exit {
+            if *x == v {
+                f.insert(*l, (w, zero));
+            }
+        }
+    }
+    f
+}
+
+/// Whether a side's block, which has no effects, branches on a value its path tested already: the successor it
+/// takes (a test made again: one side re-tests a slot the path tested, the other threads its jump past it).
+fn decided(ar: &Arena, blk: &Block, r: &Run) -> Option<u32> {
+    if !r.effects.is_empty() {
+        return None;
+    }
+    decided_on(ar, blk, r)
+}
+
+/// The successor a block's branch takes when its path decided the test already (decided, whatever the block does
+/// before the test).
+fn decided_on(ar: &Arena, blk: &Block, r: &Run) -> Option<u32> {
+    let Term::Cond(cc, t, f) = blk.term else { return None };
+    let (v, w, taken_on_zero) = zero_test(ar, r.flags, cc)?;
+    let &(_, _, zero) = r.facts_in.iter().find(|x| x.0 == v && x.1 == w)?;
+    Some(if zero == taken_on_zero { t } else { f })
 }
 
 fn meet(old: &Corr, new: &Corr) -> Option<Corr> {
@@ -2007,7 +2069,10 @@ fn meet(old: &Corr, new: &Corr) -> Option<Corr> {
     let both = |x: &BTreeMap<Loc, E>, y: &BTreeMap<Loc, E>| -> BTreeMap<Loc, E> { x.iter().filter(|(l, v)| y.get(l) == Some(v)).map(|(l, v)| (*l, *v)).collect() };
     let known = (both(&old.known.0, &new.known.0), both(&old.known.1, &new.known.1));
     let written = (old.written.0.union(&new.written.0).copied().collect(), old.written.1.union(&new.written.1).copied().collect());
-    Some(Corr { pairs, written, mem: if old.mem == new.mem { old.mem } else { None }, sp: old.sp, pushed, reserved, esc: old.esc, fpu: old.fpu, known })
+    // a branch fact every path into the block has
+    let common = |x: &Facts, y: &Facts| -> Facts { x.iter().filter(|(l, f)| y.get(l) == Some(f)).map(|(l, f)| (*l, *f)).collect() };
+    let facts = (common(&old.facts.0, &new.facts.0), common(&old.facts.1, &new.facts.1));
+    Some(Corr { pairs, written, mem: if old.mem == new.mem { old.mem } else { None }, sp: old.sp, pushed, reserved, esc: old.esc, fpu: old.fpu, known, facts })
 }
 
 /// What one side does that no allocation, layout or order explains: a call (direct, through an absolute address,
@@ -2183,7 +2248,7 @@ fn attempt(ca: &Cfg, cb: &Cfg, esc0: (Esc, Esc)) -> Result<Outcome, (Esc, Esc)> 
     // class g: register g (not canonical: the saves look for In(0, g))
     let all: Vec<(u8, Loc, u32, u32)> = (0..8u8).filter(|&g| g != ESP).flat_map(|g| [(0, Loc::Reg(g), g as u32, 0), (1, Loc::Reg(g), g as u32, 0)]).collect();
     let c0 = Corr { pairs: all, written: (BTreeSet::new(), BTreeSet::new()), mem: None, sp: (0, 0), pushed: (vec![], vec![]), reserved: (vec![], vec![]), esc: esc0, fpu: (0, 0),
-                   known: (BTreeMap::new(), BTreeMap::new()) };
+                   known: (BTreeMap::new(), BTreeMap::new()), facts: (BTreeMap::new(), BTreeMap::new()) };
     let mut ids: HashMap<(u32, u32), u32> = HashMap::new();
     let mut seen: HashMap<(u32, u32), Corr> = HashMap::new();
     let mut work = vec![(ca.entry, cb.entry, c0)];
@@ -2226,20 +2291,28 @@ fn attempt(ca: &Cfg, cb: &Cfg, esc0: (Esc, Esc)) -> Result<Outcome, (Esc, Esc)> 
         let mut joined: (Vec<u32>, Vec<u32>) = (vec![a], vec![b]);
         loop {
             let ahead = |x: &[Effect], y: &[Effect]| x.len() < y.len() && y[..x.len()] == *x;
-            let on = |t: &Term, u: &Term, x: &[Effect], y: &[Effect]| match (t, u) {
-                (Term::Jmp(_), Term::Jmp(_)) => ahead(x, y),
-                (Term::Jmp(_), _) => ahead(x, y) || x == y,
-                _ => false,
+            // where a block goes on: a plain jump's target, or the successor of a branch its path decided already (a
+            // test made again runs on like a jump, only ahead of a branch of the other side: two branches that may
+            // pair are left to pair)
+            let goes = |blk: &Block, r: &Run| match blk.term {
+                Term::Jmp(t) => Some((t, false)),
+                Term::Cond(..) => decided_on(&ar, blk, r).map(|t| (t, true)),
+                _ => None,
             };
-            let side = if on(&ba.term, &bb.term, &ra.effects, &rb.effects) {
-                0
-            } else if on(&bb.term, &ba.term, &rb.effects, &ra.effects) {
-                1
+            let on = |g: Option<(u32, bool)>, u: &Term, x: &[Effect], y: &[Effect]| match (g, u) {
+                (None, _) => false,
+                (Some(_), Term::Jmp(_)) | (Some((_, true)), Term::Cond(..)) => ahead(x, y),
+                (Some(_), _) => ahead(x, y) || x == y,
+            };
+            let (ga, gb) = (goes(&ba, &ra), goes(&bb, &rb));
+            let (side, t) = if on(ga, &bb.term, &ra.effects, &rb.effects) {
+                (0, ga.unwrap().0)
+            } else if on(gb, &ba.term, &rb.effects, &ra.effects) {
+                (1, gb.unwrap().0)
             } else {
                 break;
             };
             let (c, blk, chain) = if side == 0 { (ca, &mut ba, &mut joined.0) } else { (cb, &mut bb, &mut joined.1) };
-            let Term::Jmp(t) = blk.term else { break };
             let t = c.thread(t);
             let Some(next) = c.blocks.get(&t).filter(|_| chain.len() < 5 && !chain.contains(&t)) else { break };
             chain.push(t);
@@ -2255,6 +2328,46 @@ fn attempt(ca: &Cfg, cb: &Cfg, esc0: (Esc, Esc)) -> Result<Outcome, (Esc, Esc)> 
         let (ba, bb) = (&*ba, &*bb);
         lower(&mut low.0, ra.esc);
         lower(&mut low.1, rb.esc);
+        // a branch one side decides by what its path tested already, where the two do not pair as they stand (other
+        // effects, other ends, other conditions): that side steps alone to the successor it takes, the other
+        // stays at its block (ch_UpdateLowPoly: the original tests the slot again, ours threads past the test)
+        let pairs_as_is = ra.effects == rb.effects && match (&ba.term, &bb.term) {
+            (Term::Cond(cca, ..), Term::Cond(ccb, ..)) => {
+                let k = |side: u8, r: &Run, cc: Cc, ar: &mut Arena| -> Option<E> {
+                    let mut x = Exec::new(ar, pair, side, &corr);
+                    x.flags = r.flags;
+                    x.condition(cc).ok()
+                };
+                match (k(0, &ra, *cca, &mut ar), k(1, &rb, *ccb, &mut ar)) {
+                    (Some(x), Some(y)) => x == y || ar.not_cond(x) == Some(y),
+                    _ => false,
+                }
+            }
+            (Term::Cond(..), _) | (_, Term::Cond(..)) => false,
+            _ => true,
+        };
+        if !pairs_as_is {
+            let alone = decided(&ar, ba, &ra).map(|t| (0u8, t)).or_else(|| decided(&ar, bb, &rb).map(|t| (1u8, t)));
+            if let Some((side, to)) = alone {
+                // the other side stays where it is: its locations as they were at the pair's entry
+                let stay = Block { ins: vec![], term: Term::Ret(0) };
+                let still = match run(&mut ar, &stay, pair, 1 - side, &corr) {
+                    Ok(r) => r,
+                    Err((e, at)) => return if side == 0 { unknown(e, a, at) } else { unknown(e, at, b) },
+                };
+                let (r0, r1) = if side == 0 { (&ra, &still) } else { (&still, &rb) };
+                let mut next = exit_corr(&ar, r0, r1);
+                let stepped = if side == 0 { (&ra, ba) } else { (&rb, bb) };
+                if let Term::Cond(cc, t, _) = stepped.1.term {
+                    let test = zero_test(&ar, stepped.0.flags, cc);
+                    let zero = test.is_some_and(|x| x.2 == (to == t));
+                    let f = edge_facts(stepped.0, test, zero);
+                    if side == 0 { next.facts.0 = f } else { next.facts.1 = f }
+                }
+                work.push(if side == 0 { (to, b, next) } else { (a, to, next) });
+                continue;
+            }
+        }
         if ra.effects != rb.effects || std::env::var_os("DCP_EQUIV_TRACE").is_some() {
             if std::env::var_os("DCP_EQUIV_DEBUG").is_some() {
                 let show = |e: &[Effect], ar: &Arena| e.iter().map(|x| effect_text(x, ar)).collect::<Vec<_>>().join("\n    ");
@@ -2363,12 +2476,19 @@ fn attempt(ca: &Cfg, cb: &Cfg, esc0: (Esc, Esc)) -> Result<Outcome, (Esc, Esc)> 
                     Ok(k) => k,
                     Err(e) => return unknown(e, a, b),
                 };
+                // each edge with what its branch says about the tested values
+                let (za, zb) = (zero_test(&ar, ra.flags, *cca), zero_test(&ar, rb.flags, *ccb));
+                let edge = |taken_a: bool, taken_b: bool| -> Corr {
+                    let mut c = next.clone();
+                    c.facts = (edge_facts(&ra, za, za.is_some_and(|x| x.2 == taken_a)), edge_facts(&rb, zb, zb.is_some_and(|x| x.2 == taken_b)));
+                    c
+                };
                 if ka == kb {
-                    work.push((*ta, *tb, next.clone()));
-                    work.push((*fa, *fb, next));
+                    work.push((*ta, *tb, edge(true, true)));
+                    work.push((*fa, *fb, edge(false, false)));
                 } else if ar.not_cond(ka) == Some(kb) {
-                    work.push((*ta, *fb, next.clone()));
-                    work.push((*fa, *tb, next));
+                    work.push((*ta, *fb, edge(true, false)));
+                    work.push((*fa, *tb, edge(false, true)));
                 } else {
                     if std::env::var_os("DCP_EQUIV_DEBUG").is_some() {
                         eprintln!("equiv: block pair {a:#x} / {b:#x}: conditions\n  ours: {}\n  the original: {}\n  correspondence: {:?}",
@@ -2839,11 +2959,25 @@ mod tests {
         // another value stored behind the jump: not the same
         assert!(matches!(p(&ours(3), &orig), Outcome::Unknown(_)));
         // ch_UpdateLowPoly: the original tests ecx again before the store ours makes at once (mov eax,[esp+4];
-        // mov ecx,[esp+8]; test ecx,ecx; je L; [test ecx,ecx; je L;] mov [eax],ecx; L: ret): the stop names the branch
+        // mov ecx,[esp+8]; test ecx,ecx; je L; [test ecx,ecx; je L;] mov [eax],ecx; L: ret): the path tested ecx
+        // already, the second test is decided and the original steps over it alone
         let ours = [0x8b, 0x44, 0x24, 0x04, 0x8b, 0x4c, 0x24, 0x08, 0x85, 0xc9, 0x74, 0x02, 0x89, 0x08, 0xc3];
         let orig = [0x8b, 0x44, 0x24, 0x04, 0x8b, 0x4c, 0x24, 0x08, 0x85, 0xc9, 0x74, 0x06, 0x85, 0xc9, 0x74, 0x02, 0x89, 0x08, 0xc3];
+        assert!(matches!(p(&ours, &orig), Outcome::Equal { .. }), "{:?}", p(&ours, &orig));
+        assert!(matches!(p(&orig, &ours), Outcome::Equal { .. }), "{:?}", p(&orig, &ours));
+        // the second test of another value (edx, never tested): not decided, the stop names the branch
+        let orig = [0x8b, 0x44, 0x24, 0x04, 0x8b, 0x4c, 0x24, 0x08, 0x85, 0xc9, 0x74, 0x06, 0x85, 0xd2, 0x74, 0x02, 0x89, 0x08, 0xc3];
         let Outcome::Unknown(s) = p(&ours, &orig) else { panic!() };
         assert!(s.why.starts_with("one side has an effect the other does not: ours store4") && s.why.contains("the original's block branches before it (je at 0x40100e)"), "{}", s.why);
+        // the zero path: ours returns at once, the original goes to its second test, which the path decided the
+        // other way (mov ecx,[esp+8]; test ecx,ecx; je T; mov [eax],ecx; T: test ecx,ecx; je R; mov [eax+4],ecx; R: ret
+        // against the same with the tail threaded: je R2 straight to the return, the second store inline)
+        let orig = [0x8b, 0x44, 0x24, 0x04, 0x8b, 0x4c, 0x24, 0x08, 0x85, 0xc9, 0x74, 0x02, 0x89, 0x08, 0x85, 0xc9, 0x74, 0x03, 0x89, 0x48, 0x04, 0xc3];
+        let ours = [0x8b, 0x44, 0x24, 0x04, 0x8b, 0x4c, 0x24, 0x08, 0x85, 0xc9, 0x74, 0x05, 0x89, 0x08, 0x89, 0x48, 0x04, 0xc3];
+        assert!(matches!(p(&ours, &orig), Outcome::Equal { .. }), "{:?}", p(&ours, &orig));
+        // a fact is about the value: the second test after ecx is written again decides nothing
+        let orig = [0x8b, 0x44, 0x24, 0x04, 0x8b, 0x4c, 0x24, 0x08, 0x85, 0xc9, 0x74, 0x02, 0x89, 0x08, 0x49, 0x85, 0xc9, 0x74, 0x03, 0x89, 0x48, 0x04, 0xc3];
+        assert!(matches!(p(&ours, &orig), Outcome::Unknown(_)), "{:?}", p(&ours, &orig));
     }
 
     #[test]
