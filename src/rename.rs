@@ -24,7 +24,8 @@
 //!
 //! The rebuild after the write compiles only what the rename changed: a unit that reads a renamed file and whose
 //! preprocessed text (CL /E, before and after the write) differs only by the names keeps its object with the symbols
-//! renamed (compile.rs rename_after); a unit where a name is stringified, pasted or tested by #ifdef compiles.
+//! renamed (compile.rs rename_after); a unit where a name is stringified, pasted or tested by #ifdef compiles, as
+//! does one that defines a renamed datum in .bss or has a common (cl's layout of those follows the names).
 
 use crate::error::{Error, Result};
 use crate::cliread::{record, Tok};

@@ -692,6 +692,15 @@ pub fn tu_restore(p: &Project, rows: &[Vec<rusqlite::types::Value>]) -> Result<(
     Ok(())
 }
 
+/// Whether `s` is a renamed symbol defined in uninitialized data: cl lays a unit's .bss out in an order that
+/// follows its names (static int a, b, c of one unit land at other offsets under other names, measured on VC6 6.0
+/// /O2), so an object with the symbol renamed would keep offsets a compile under the new names may not give.
+/// Renaming any other symbol (a function, an extern, initialized data) leaves the .bss order as it is.
+fn renamed_bss(o: &crate::coff::Obj, s: &crate::coff::Symbol, mapping: &std::collections::BTreeMap<String, String>) -> bool {
+    s.defined() && o.sections.get(s.secnum as usize).is_some_and(|sec| sec.uninitialized())
+        && mapping.contains_key(&crate::coff::undecorate(&s.name))
+}
+
 /// After a rename's write: each unit of `before` whose preprocessed text is now its text then with the old
 /// identifiers replaced by the new ones (and none of the new names occurred then) compiles to the same object but
 /// for the names of the renamed symbols: its object is the one from before with those symbols renamed, its tu row
@@ -723,7 +732,7 @@ pub fn rename_after(p: &Project, before: Vec<Before>, mapping: &std::collections
         // an object with commons compiles again: cl's COFF size of a common depends on where its name falls in
         // the symbol table (0x14030 for a 0x14020-byte array under one name, 0x14020 under another), so a patched
         // object would keep a size the new names may not give
-        if crate::coff::Obj::parse(&old).map_or(true, |o| o.symbols.iter().any(|s| s.common())) {
+        if crate::coff::Obj::parse(&old).map_or(true, |o| o.symbols.iter().any(|s| s.common() || renamed_bss(&o, s, mapping))) {
             return Ok(None);
         }
         let Some(obj) = crate::coff::rename_symbols(&old, mapping) else { return Ok(None) };
@@ -777,6 +786,21 @@ mod tests {
         let m: std::collections::BTreeMap<String, String> = [("get".to_string(), "read".to_string())].into();
         let t = "#line 1 \"get.h\"\nint get(void); int getter = 0x1get; char *s = \"get\", c = 'g'; x = get;\n";
         assert_eq!(renamed_tokens(t, &m), "#line 1 \"get.h\"\nint read(void); int getter = 0x1get; char *s = \"get\", c = 'g'; x = read;\n");
+    }
+
+    /// cl orders a unit's .bss by the names (bug report stale-object-after-header-change: can VC6 code depend on a
+    /// name?): a renamed datum there compiles again, a renamed function or initialized datum keeps the object.
+    #[test]
+    fn a_renamed_bss_datum_compiles_again() {
+        use crate::coff::{Obj, Section, Symbol};
+        let sec = |name: &str, chars: u32| Section { name: name.into(), chars, data: None, size: 8, relocs: vec![], syms: vec![] };
+        let sym = |index: usize, name: &str, secnum: i16| Symbol { index, name: name.into(), value: 0, secnum, typ: 0, cls: 3 };
+        let o = Obj { name: String::new(), sections: vec![sec("", 0), sec(".text", 0x6000_0020), sec(".data", 0xc000_0040), sec(".bss", 0xc000_0080)],
+                      symbols: vec![sym(0, "_get", 1), sym(1, "_inited", 2), sym(2, "_zeroed", 3), sym(3, "_ext", 0)], by_index: Default::default() };
+        let m = |old: &str| -> std::collections::BTreeMap<String, String> { [(old.to_string(), "renamed".to_string())].into() };
+        let any = |old: &str| o.symbols.iter().any(|s| renamed_bss(&o, s, &m(old)));
+        assert!(any("zeroed"));
+        assert!(!any("get") && !any("inited") && !any("ext"));
     }
 
     /// A header written while its unit compiles (bug report stale-object-after-header-change: an edit put back around

@@ -42,6 +42,9 @@ impl Section {
     pub fn code(&self) -> bool {
         self.chars & SCN_CODE != 0
     }
+    pub fn uninitialized(&self) -> bool {
+        self.chars & SCN_UDATA != 0
+    }
     pub fn discard(&self) -> bool {
         self.chars & (SCN_LNK_INFO | SCN_LNK_REMOVE) != 0
     }
