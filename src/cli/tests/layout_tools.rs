@@ -1,6 +1,6 @@
 //! The layout tooling on the synthetic dll: the reading commands (disasm, dump, refs, layout literals / starts),
 //! drafting (unit new, draft, rename, unit rename, unit join, names.log), L9, L10, declared dead bytes owned by their
-//! unit, the analyzer lines of the report, the session gate and report, the skills.
+//! unit, the analyzer lines of the report, the queries (functions, progress) and the journal.
 
 use super::*;
 use crate::store::DECLARED;
@@ -126,7 +126,7 @@ fn unit_new_draft_rename() {
     assert!(read(&t, "include/net.h").contains("NET_H"));
     let n_err = errors(&t).len();
     // f1 from the analyzer (Ghidra's dialect): the callees spelled as placeholders of their unit, the data label kept, declarations added
-    let (code, out) = dcp(&t, &["draft", "--next"]);
+    let (code, out) = dcp(&t, &["draft", "0x10001000"]);
     assert!(code == 0 && out.contains("drafted=0x10001000") && out.contains("body=ghidra") && out.contains("file=src/net.c"), "{out}");
     let (text, head) = unit_text(&t);
     let f1 = &text[text.find("/* 0x10001000").unwrap()..];
@@ -137,7 +137,7 @@ fn unit_new_draft_rename() {
     assert!(read(&t, "include/net.h").contains("void net_10001000(void);"));
     assert!(t.join("include/dcp_ghidra.h").exists());
     // f2: its K&R line leaves the head, its prototype (one line) goes into the header, its text after f1's
-    let (_, out) = dcp(&t, &["draft", "--next"]);
+    let (_, out) = dcp(&t, &["draft", "0x10001020"]);
     assert!(out.contains("drafted=0x10001020"), "{out}");
     let (text, head) = unit_text(&t);
     assert!(text.contains("\n/* 0x10001020, net_10001020 */\nundefined4 net_10001020(void)\n"));
@@ -145,7 +145,7 @@ fn unit_new_draft_rename() {
     assert!(!head.contains("net_10001020"));
     assert!(read(&t, "include/net.h").contains("undefined4 net_10001020(void);"));
     // f3 without a draft: refused, nothing written
-    let (code, _, err) = dcp3(&t, &["draft", "--next"]);
+    let (code, _, err) = dcp3(&t, &["draft", "0x10001030"]);
     assert!(code == 1 && err.contains("no Ghidra draft at 0x10001030"), "{err}");
     assert!(!unit_text(&t).0.contains("/* 0x10001030"));
     assert_eq!(errors(&t).len(), n_err, "{:?}", errors(&t));
@@ -181,8 +181,8 @@ fn unit_join() {
     stub_drafts(&t, &[0x10001000, 0x10001020, 0x10001030, 0x10001050]);
     assert_eq!(dcp(&t, &["unit", "new", "a", "--range", "0x10001000..0x10001030", "--by", "guess", "--why", "first half"]).0, 0);
     assert_eq!(dcp(&t, &["unit", "new", "b", "--range", "0x10001030..0x10001060", "--by", "guess", "--why", "second half"]).0, 0);
-    for _ in 0..4 {
-        assert_eq!(dcp(&t, &["draft", "--next"]).0, 0);
+    for a in ["0x10001000", "0x10001020", "0x10001030", "0x10001050"] {
+        assert_eq!(dcp(&t, &["draft", a]).0, 0);
     }
     assert!(read(&t, "src/b.c").contains("/* 0x10001050, b_10001050"));
     let before = errors(&t).len();
@@ -544,7 +544,7 @@ fn unlinked_helper_builds_without_a_grade() {
     assert!(code == 0 && out.contains("failed=0") && !out.contains("ok=yes"), "{out}"); // only failed units get a row
     let (code, out) = dcp(&t, &["build", "--units"]);
     assert!(code == 0 && out.contains("tu=net") && out.contains("ok=yes"), "{out}");
-    let rows = crate::queues::function_grades(&project(&t, None).store_path()).unwrap();
+    let rows = crate::grades::function_grades(&project(&t, None).store_path()).unwrap();
     let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
     assert!(names == ["get"] && rows[0]["code"] == "byte", "{names:?}");
     assert!(!findings(&t, None).iter().any(|c| c.1 == "M.gen" || c.1 == "M.compile"));
@@ -554,49 +554,31 @@ fn unlinked_helper_builds_without_a_grade() {
     assert!(code == 0 && out.contains("ours=get") && out.contains("relocations=1") && out.contains("dword ptr [counter]"), "{out}");
 }
 
-fn git(root: &Path, args: &[&str]) {
-    let o = std::process::Command::new("git").args(args).current_dir(root).output().unwrap();
-    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
-}
-
+/// The queries and the journal: `dcp functions` lists the functions with and without a source, filters and counts
+/// them; `dcp journal add` counts an attempt that `dcp functions --attempts` and `dcp progress` read.
 #[test]
-#[ignore = "e2e: starts git"]
-fn session_start_and_wrap() {
+fn functions_progress_and_journal() {
     let t = tiny();
     stub_drafts(&t, &[0x10001000, 0x10001020]);
-    git(&t, &["init", "-q", "-b", "main"]);
-    write(&t, ".gitignore", "/build/\n.dcp/\n");
-    git(&t, &["add", "-A"]);
-    git(&t, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]);
-    let (code, out) = dcp(&t, &["session", "start", "--kind", "layout"]);
-    assert!(code == 0 && out.contains("gate: ok") && out.contains("next=0x10001000") && out.contains("over=yes"), "{out}");
-    assert!(t.join(".dcp/session.json").exists());
-    let (code, out) = dcp(&t, &["session", "status"]);
-    assert!(code == 0 && out.contains("session=running") && out.contains("elapsed=0m") && out.contains("over=no"), "{out}");
-    assert!(dcp(&t, &["layout", "next"]).1.lines().next().unwrap().starts_with("session=running"));
     assert_eq!(dcp(&t, &["unit", "new", "net", "--range", "0x10001000..0x10001060", "--by", "guess", "--why", "all"]).0, 0);
-    let (code, out) = dcp(&t, &["session", "start"]);
-    assert!(code == 1 && out.contains("dirty"), "{out}"); // the gate wants a clean tree
-    for _ in 0..2 {
-        assert_eq!(dcp(&t, &["draft", "--next"]).0, 0);
-    }
-    assert_eq!(dcp(&t, &["rename", "net_10001000", "Main", "--why", "the entry"]).0, 0);
-    let (_, out) = dcp(&t, &["session", "wrap"]);
-    for w in ["units: declared 1 (net)", "functions drafted: 2", "0x10001020", "renames: 1", "net_10001000 -> Main", "next: 0x10001030"] {
-        assert!(out.contains(w), "{w}: {out}");
-    }
-    assert!(t.join("build/session/report.md").exists());
-}
-
-#[test]
-fn skills_install() {
-    let t = tiny();
-    let (code, out) = dcp(&t, &["skills", "install"]);
-    assert_eq!(code, 0, "{out}");
-    let skill = read(&t, ".claude/skills/dcp-layout/SKILL.md");
-    assert!(skill.starts_with("---\nname: dcp-layout\n") && skill.contains("dcp session status") && !skill.contains("sleep 1800"));
-    let (_, out) = dcp(&t, &["skills", "install"]);
-    assert!(out.contains("skills=0"), "{out}"); // nothing changed
+    assert_eq!(dcp(&t, &["draft", "0x10001000"]).0, 0);
+    let (code, out) = dcp(&t, &["functions", "--source", "none"]);
+    assert!(code == 0 && out.contains("fn=0x10001020") && !out.contains("fn=0x10001000"), "{out}");
+    let (_, out) = dcp(&t, &["functions", "--source", "written", "--json"]);
+    let rows: Vec<serde_json::Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(rows.len() == 1 && rows[0]["addr"] == 0x10001000 && rows[0]["source"] == "written" && rows[0]["unit"] == "net", "{out}");
+    let (code, _, err) = dcp3(&t, &["functions", "--attempts", "x"]);
+    assert!(code == 2 && err.contains("a count is N"), "{err}");
+    let (code, out) = dcp(&t, &["journal", "add", "0x10001020", "tried the loop as a for", "--attempt"]);
+    assert!(code == 0 && out.contains("attempts=1"), "{out}");
+    assert_eq!(dcp(&t, &["journal", "add", "0x10001020", "the frame is 0x3bc"]).0, 0);
+    assert!(dcp(&t, &["functions", "--attempts", "1..", "--count"]).1.contains("functions=1"));
+    let (_, out) = dcp(&t, &["journal", "list", "0x10001020"]);
+    assert!(out.contains("entries=2  attempts=1") && out.contains("attempt  tried the loop as a for") && out.contains("note  the frame is 0x3bc"), "{out}");
+    let (code, out) = dcp(&t, &["progress", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert!(code == 0 && v["functions"]["attempts"] == 1 && v["functions"]["sourced"] == 1 && v["layout"]["units"] == 1, "{out}");
+    assert!(dcp(&t, &["progress", "--units"]).1.contains("unit=net"));
 }
 
 /// The configured analyzer is missing: one warning line, setup still exits 0, nothing else breaks.
@@ -607,7 +589,7 @@ fn setup_without_ghidra() {
     assert!(code == 0 && out.contains("analyzer=ghidra  drafts=0  export=none"), "{out}");
     let lines: Vec<&str> = err.lines().filter(|l| l.starts_with("analyzer=")).collect();
     assert!(lines.len() == 1 && lines[0].starts_with("analyzer=ghidra unavailable: Ghidra not found ([analyzer] root = C:/nowhere/ghidra)"), "{err}");
-    assert_eq!(dcp(&t, &["layout", "next"]).0, 0); // nothing else breaks
+    assert_eq!(dcp(&t, &["functions"]).0, 0); // nothing else breaks
     let (code, _, err) = dcp3(&t, &["setup", "--no-analyzer"]);
     assert!(code == 0 && !err.contains("unavailable"));
 }
@@ -842,13 +824,4 @@ fn disasm_inside_an_instruction() {
     let (code, out) = dcp(&t, &["disasm", &format!("{:#x}", first + 1)]);
     assert!(code == 0 && out.contains("is inside an instruction") && out.contains(&format!("disasm=0x{second:08x}..")) && !out.contains("do not decode"), "{out}");
     assert_eq!(out.lines().find(|l| l.starts_with("   0x")).unwrap().split_whitespace().next().unwrap(), format!("0x{second:08x}"));
-}
-
-/// The line after `gate: ok` fits the session's kind.
-#[test]
-fn session_start_guidance_by_kind() {
-    use crate::cli::commands::guidance;
-    assert!(guidance(Some("layout")).contains("over=yes") && !guidance(Some("layout")).contains("functions"));
-    assert!(guidance(Some("match-base")).contains("counted in functions") && !guidance(Some("match-base")).contains("over=yes"));
-    assert!(guidance(None).contains("A layout session") && guidance(None).contains("A match-base session"));
 }

@@ -212,17 +212,6 @@ impl Project {
         self.cfg.get("gate").and_then(|g| g.get("max_debt")).and_then(|v| v.as_integer()).unwrap_or(-1)
     }
 
-    /// The easy tier's bounds (crate::queues): `[queue] easy_max_bytes`, `easy_max_dist`,
-    /// `easy_read_max_bytes`, each the default when not set.
-    pub fn tiers(&self) -> crate::queues::Tiers {
-        let d = crate::queues::Tiers::default();
-        let q = self.cfg.get("queue");
-        let int = |k: &str, or: i64| q.and_then(|g| g.get(k)).and_then(|v| v.as_integer()).unwrap_or(or);
-        crate::queues::Tiers { max_bytes: int("easy_max_bytes", d.max_bytes), max_dist: int("easy_max_dist", d.max_dist),
-                               read_max_bytes: int("easy_read_max_bytes", d.read_max_bytes) }
-    }
-
-
     /// A path of the configuration: `{toolchain.root}` replaced, relative to the project root.
     pub fn expand(&self, s: &str) -> String {
         let s = s.replace("{toolchain.root}", &self.tc_str("root"));
@@ -559,6 +548,7 @@ reason = "probe"
         assert!(Project::open(&d, Some("nope"), "core").err().unwrap().contains("no target 'nope' (targets: a, srv)"));
         let _ = std::fs::remove_dir_all(&d);
         assert!(project("[target]\npath = \"a.dll\"\nbogus = 1\n").err().unwrap().contains("has unknown keys bogus"));
+        assert!(project("[target]\npath = \"a.dll\"\n[queue]\neasy_max_bytes = 1\n").err().unwrap().contains("[queue] table is gone"));
         assert!(project("[target]\nname = \"1x\"\npath = \"a.dll\"\n").err().unwrap().contains("is not an identifier"));
         let p = project("[target]\npath = \"a.dll\"\n").unwrap();
         assert_eq!(p.waiting("libs").unwrap(), ["libs.archives"]);
@@ -584,6 +574,9 @@ fn find_target<'a>(targets: &'a [Target], name: &str) -> Result<&'a Target, Stri
 
 /// The targets of a configuration: its `[[target]]` tables in order, or the one `[target]` table.
 fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> {
+    if cfg.contains_key("queue") {
+        return Err(format!("{CONFIG_NAME}: the [queue] table is gone (dcp has no work queues: dcp functions selects and orders); delete it"));
+    }
     let tables: Vec<&toml::Table> = match cfg.get("target") {
         Some(toml::Value::Table(t)) => vec![t],
         Some(toml::Value::Array(a)) if !a.is_empty() && a.iter().all(|v| v.is_table()) => a.iter().filter_map(|v| v.as_table()).collect(),

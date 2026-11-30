@@ -39,7 +39,7 @@ pub enum Cmd {
     /// differs from the toolchain here) markers and the declared `overrun`s (the original's access at an instruction
     /// overruns its object), each with its reason
     Exceptions,
-    /// the findings: contradictions, ill-formed sources or names, gaps, stale results, debt
+    /// the findings: contradictions, ill-formed sources or names, gaps, stale results, debt, open setup decisions (obligations)
     Findings(FindingsArgs),
     /// the gate: build, no bug or error finding, the link resolves
     Check(CheckArgs),
@@ -47,8 +47,6 @@ pub enum Cmd {
     Serve(ServeArgs),
     /// the rule graph and run status
     Rules(RulesArgs),
-    /// the phase and the open obligations in order, with the next step
-    Status(StatusArgs),
     /// the toolchain evidence; `probe`: the flag probe; `declare`: a declaration
     Toolchain(ToolchainArgs),
     /// the static library archives
@@ -61,9 +59,13 @@ pub enum Cmd {
     Headers(HeadersArgs),
     /// the grades: matrix and units, or one unit / function with the failing rules
     Grade(GradeArgs),
-    /// the next functions of the base (default), deep or names queue; each with its tier (easy or hard: which
-    /// worker it is for, `[queue]` of the configuration)
-    Next(NextArgs),
+    /// the functions of the target, one row each (grade, readability, failing rules, distance, risk, source,
+    /// journal), filtered and sorted
+    Functions(FunctionsArgs),
+    /// how far the project is: grades, layout, image coverage, findings, debt, journal (per unit with --units)
+    Progress(ProgressArgs),
+    /// the per-function journal (ledger/journal.tsv): what was tried, with attempt counts
+    Journal(JournalArgs),
     /// the instruction diff of one function (ours '-', the original '+')
     Asmdiff(AsmdiffArgs),
     /// the hunk classes of one function's instruction diff
@@ -74,13 +76,8 @@ pub enum Cmd {
     /// VC6's own assembly listing of one function (/FAc: offsets, bytes, `; Line N`, the frame symbols `_x$ = N`),
     /// its unit compiled as the build compiles it
     Listing(ListingArgs),
-    /// write `@deep why` into a function's address comment (--clear removes the tag); with --hard, `@hard why`
-    Escalate(EscalateArgs),
-    /// the match-deep journal: write what this session found into a deep function's `@deep` note, replacing this
-    /// session's earlier text (the note as the session found it stays as `prior:`)
-    Note(NoteArgs),
-    /// one-time source migrations: `stuck` turns every `@stuck why` tag into `@deep why` (the reasons kept) and
-    /// counts one unfinished attempt for each (ledger/attempts.tsv); safe to run again
+    /// one-time project migrations: `journal` moves the `@deep` / `@hard` / `@stuck` tags of the address comments
+    /// and ledger/attempts.tsv into the journal (ledger/journal.tsv); safe to run again
     Migrate(MigrateArgs),
     /// raise the grade baseline ledger/grades.tsv to the current grades (a fall no dcp debt add covers is
     /// refused)
@@ -91,7 +88,7 @@ pub enum Cmd {
     Link(LinkArgs),
     /// clang as the declaration checker (M5 / M6, and M7: the consistency convention)
     Lint(LintArgs),
-    /// create a target project (declares nothing: dcp setup, then dcp status)
+    /// create a target project (declares nothing: dcp setup names the open declarations)
     Init(InitArgs),
     /// the binaries of the project
     Target(TargetArgs),
@@ -118,10 +115,6 @@ pub enum Cmd {
     Draft(DraftArgs),
     /// rename identifiers over src/ and include/ (names.log); several pairs in one call share one rebuild
     Rename(RenameArgs),
-    /// the session protocol
-    Session(SessionArgs),
-    /// the agent skills
-    Skills(SkillsArgs),
     /// build a [[run]] profile, stage its directory, run its setup steps and start the program
     Run(RunArgs),
     /// dcp itself: `self install` builds this checkout and replaces the installed dcp
@@ -235,8 +228,6 @@ pub enum DeclCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum LayoutCmd {
-    /// the first open function of the game code with its evidence
-    Next(LayoutNextArgs),
     /// the unit table
     Units(LayoutUnitsArgs),
     /// the literal-pool view of a unit or range: first users, blocks, interleaving (B-LIT)
@@ -284,22 +275,6 @@ pub enum UnitCmd {
     Move(UnitMoveArgs),
     /// rename a unit (directory, header, includes, boundaries, placeholders)
     Rename(UnitRenameArgs),
-}
-
-#[derive(Subcommand, Debug)]
-pub enum SessionCmd {
-    /// the session gate (clean tree, built, checked, linked) and the overview
-    Start(SessionStartArgs),
-    /// build, link, check, promote, and the computed session report
-    Wrap,
-    /// the session clock: base, start time, minutes elapsed and left, over
-    Status(SessionStatusArgs),
-}
-
-#[derive(Subcommand, Debug)]
-pub enum SkillsCmd {
-    /// install the decompanion skills into .claude/skills/
-    Install(SkillsInstallArgs),
 }
 
 #[derive(Args, Debug)]
@@ -406,7 +381,7 @@ pub struct PhiArgs {
 /// `Cmd::Findings`'s arguments (its own type: clap builds and reads them in a function of their own).
 #[derive(Args, Debug)]
 pub struct FindingsArgs {
-    /// contradiction, ill-formed, gap, stale, debt
+    /// contradiction, ill-formed, gap, stale, debt, obligation
     #[arg(long, value_parser = parse_category)]
     pub category: Option<crate::registry::Category>,
     #[arg(long)]
@@ -451,14 +426,6 @@ pub struct RulesArgs {
     pub verbose: bool,
 }
 
-/// `Cmd::Status`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct StatusArgs {
-    /// the records of the output contract instead of the guided view
-    #[arg(long)]
-    pub json: bool,
-}
-
 /// `Cmd::Toolchain`'s arguments (its own type: clap builds and reads them in a function of their own).
 #[derive(Args, Debug)]
 pub struct ToolchainArgs {
@@ -501,34 +468,6 @@ pub struct HeadersArgs {
 pub struct GradeArgs {
     #[arg(value_name = "NAME|UNIT|ADDR")]
     pub what: Option<String>,
-}
-
-/// `Cmd::Next`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct NextArgs {
-    #[arg(long)]
-    pub base: bool,
-    /// only the base items of this tier (a deep or names item is hard)
-    #[arg(long, value_parser = ["easy", "hard"])]
-    pub tier: Option<String>,
-    #[arg(long)]
-    pub deep: bool,
-    #[arg(long)]
-    pub names: bool,
-    #[arg(short = 'n', default_value_t = 1)]
-    pub n: usize,
-    #[arg(long)]
-    pub unit: Option<String>,
-    /// k/N (or off); default: the file .dcp/shard
-    #[arg(long)]
-    pub shard: Option<String>,
-    /// only show the queue: record no match-deep session item (after dcp session wrap nothing is recorded anyway)
-    #[arg(long)]
-    pub peek: bool,
-    /// the deep queue nearest first: (unfinished attempts, distance ins, distance bytes, the queue's order); hands
-    /// out and records its first item as --deep does
-    #[arg(long, requires = "deep")]
-    pub nearest: bool,
 }
 
 /// `Cmd::Asmdiff`'s arguments (its own type: clap builds and reads them in a function of their own).
@@ -587,41 +526,116 @@ pub struct ListingArgs {
     pub name: String,
 }
 
-/// `Cmd::Escalate`'s arguments (its own type: clap builds and reads them in a function of their own).
+/// `Cmd::Functions`'s arguments (its own type: clap builds and reads them in a function of their own).
 #[derive(Args, Debug)]
-pub struct EscalateArgs {
-    pub name: String,
-    pub why: Option<String>,
+pub struct FunctionsArgs {
+    /// only the functions of this unit
     #[arg(long)]
-    pub clear: bool,
-    /// hand base work up to a stronger worker: the function stays in the base queue, in the hard tier (what was
-    /// tried and what is left, in the reason); shape + readable clears the tag
-    #[arg(long, conflicts_with_all = ["size_explained", "divergence_explained"])]
-    pub hard: bool,
-    /// escalate although the instruction count differs from the original's beyond what allocation explains
-    /// (max(12, 1/100 of the original's)): why allocation causes it (kept in the reason)
-    #[arg(long, value_name = "WHY")]
-    pub size_explained: Option<String>,
-    /// escalate although a call or a global store of one side is missing on the other, or a reference of ours
-    /// differs from the original's field (dcp diffclass names both): why it is not a meaning difference (kept
-    /// in the reason)
-    #[arg(long, value_name = "WHY")]
-    pub divergence_explained: Option<String>,
+    pub unit: Option<String>,
+    /// only the functions starting in 0xLO..0xHI (HI exclusive)
+    #[arg(long)]
+    pub range: Option<String>,
+    /// only these grades (repeatable): byte, shape, draft, open (not run), none (no source)
+    #[arg(long, value_parser = ["byte", "shape", "draft", "open", "none"])]
+    pub code: Vec<String>,
+    /// only the functions below this grade (byte > shape > draft > open > none)
+    #[arg(long, value_parser = ["byte", "shape", "draft"])]
+    pub below: Option<String>,
+    /// only the readable functions
+    #[arg(long, conflicts_with = "unreadable")]
+    pub readable: bool,
+    /// only the functions not readable
+    #[arg(long)]
+    pub unreadable: bool,
+    /// only the functions failing a rule starting with this (e.g. B, Q6, M8)
+    #[arg(long, value_name = "RULE")]
+    pub failing: Option<String>,
+    /// only the functions without a source (none) or with one (written)
+    #[arg(long, value_parser = ["none", "written"])]
+    pub source: Option<String>,
+    /// only the functions of this difference class: concrete, draft, shape, proved, byte
+    #[arg(long, value_parser = ["concrete", "draft", "shape", "proved", "byte"])]
+    pub risk: Option<String>,
+    /// only the functions with this many attempts in the journal: N, N.., ..M or N..M
+    #[arg(long, value_name = "N..M")]
+    pub attempts: Option<String>,
+    /// only the functions with a journal entry
+    #[arg(long)]
+    pub noted: bool,
+    /// only the functions of shard k of N (a stable hash of the address: workers in parallel take disjoint sets)
+    #[arg(long, value_name = "k/N")]
+    pub shard: Option<String>,
+    /// the order: addr, dist (instructions apart), bytes (bytes apart), size (the original's), attempts, unit, risk
+    #[arg(long, default_value = "addr", value_parser = ["addr", "dist", "bytes", "size", "attempts", "unit", "risk"])]
+    pub sort: String,
+    /// the order reversed
+    #[arg(long)]
+    pub desc: bool,
+    /// the first N rows only
+    #[arg(short = 'n')]
+    pub n: Option<usize>,
+    /// only the number of rows
+    #[arg(long)]
+    pub count: bool,
+    /// one json object per row
+    #[arg(long)]
+    pub json: bool,
 }
 
-/// `Cmd::Note`'s arguments (its own type: clap builds and reads them in a function of their own).
+/// `Cmd::Progress`'s arguments (its own type: clap builds and reads them in a function of their own).
 #[derive(Args, Debug)]
-pub struct NoteArgs {
-    pub name: String,
-    /// what the session found so far: the original at the hunks left, the mechanism, each round with its best row
+pub struct ProgressArgs {
+    /// one row per unit too
+    #[arg(long)]
+    pub units: bool,
+    /// every target in config order
+    #[arg(long)]
+    pub all_targets: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `Cmd::Journal`'s arguments (its own type: clap builds and reads them in a function of their own).
+#[derive(Args, Debug)]
+pub struct JournalArgs {
+    #[command(subcommand)]
+    pub sub: JournalCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum JournalCmd {
+    /// the entries of one function, or of every function
+    List(JournalListArgs),
+    /// append an entry to a function's journal
+    Add(JournalAddArgs),
+}
+
+/// `JournalCmd::List`'s arguments (its own type: clap builds and reads them in a function of their own).
+#[derive(Args, Debug)]
+pub struct JournalListArgs {
+    #[arg(value_name = "NAME|ADDR")]
+    pub key: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `JournalCmd::Add`'s arguments (its own type: clap builds and reads them in a function of their own).
+#[derive(Args, Debug)]
+pub struct JournalAddArgs {
+    #[arg(value_name = "NAME|ADDR")]
+    pub key: String,
+    /// what was tried, what was found, what is left
     pub text: String,
+    /// the entry counts one attempt at the function
+    #[arg(long)]
+    pub attempt: bool,
 }
 
 /// `Cmd::Migrate`'s arguments (its own type: clap builds and reads them in a function of their own).
 #[derive(Args, Debug)]
 pub struct MigrateArgs {
-    /// the migration: `stuck`
-    #[arg(value_parser = ["stuck"])]
+    /// the migration: `journal`
+    #[arg(value_parser = ["journal"])]
     pub what: String,
 }
 
@@ -765,10 +779,7 @@ pub struct RefsArgs {
 #[derive(Args, Debug)]
 pub struct DraftArgs {
     #[arg(value_name = "ADDR|NAME")]
-    pub addr: Option<String>,
-    /// the function `dcp layout next` shows
-    #[arg(long)]
-    pub next: bool,
+    pub addr: String,
     /// print the analyzer's draft of ADDR, write nothing
     #[arg(long)]
     pub show: bool,
@@ -789,20 +800,6 @@ pub struct RenameArgs {
     /// the evidence (required unless every --from line carries its own)
     #[arg(long)]
     pub why: Option<String>,
-}
-
-/// `Cmd::Session`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct SessionArgs {
-    #[command(subcommand)]
-    pub sub: SessionCmd,
-}
-
-/// `Cmd::Skills`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct SkillsArgs {
-    #[command(subcommand)]
-    pub sub: SkillsCmd,
 }
 
 /// `Cmd::SelfCmd`'s arguments (its own type: clap builds and reads them in a function of their own).
@@ -1009,19 +1006,6 @@ pub struct DeclAddArgs {
     pub line: String,
 }
 
-/// `LayoutCmd::Next`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct LayoutNextArgs {
-    /// show the first N
-    #[arg(short = 'n', default_value_t = 1)]
-    pub n: usize,
-    /// from this address on
-    #[arg(long)]
-    pub start: Option<String>,
-    #[arg(long)]
-    pub json: bool,
-}
-
 /// `LayoutCmd::Units`'s arguments (its own type: clap builds and reads them in a function of their own).
 #[derive(Args, Debug)]
 pub struct LayoutUnitsArgs {
@@ -1146,31 +1130,6 @@ pub struct UnitRenameArgs {
     /// the new name's origin (the start boundary's by=)
     #[arg(long, value_parser = ["leaked", "tag", "guess"])]
     pub by: Option<String>,
-}
-
-/// `SessionCmd::Start`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct SessionStartArgs {
-    /// the session's kind: the guidance after the gate (layout: the clock; match-base, match-deep: counted in
-    /// functions)
-    #[arg(long, value_parser = ["layout", "match-base", "match-deep"])]
-    pub kind: Option<String>,
-}
-
-/// `SessionCmd::Status`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct SessionStatusArgs {
-    /// the session length (default 30)
-    #[arg(long, default_value_t = 30)]
-    pub minutes: i64,
-}
-
-/// `SkillsCmd::Install`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct SkillsInstallArgs {
-    /// overwrite every skill file
-    #[arg(long)]
-    pub force: bool,
 }
 
 /// `Cmd::Answers`'s arguments (its own type: clap builds and reads them in a function of their own).

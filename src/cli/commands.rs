@@ -72,7 +72,6 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
             let l = crate::clicmd::rules_command(&p, verbose)?;
             Ok(io.report("rules", &l, None, 0))
         }
-        Cmd::Status(StatusArgs { json }) => status(io, sel, json),
         Cmd::Toolchain(ToolchainArgs { verbose, sub }) => match sub {
             None => {
                 let _ = verbose;
@@ -127,7 +126,7 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
                 return Ok(code);
             }
             if let Some(p) = rerun(io, sel, &p.target_name)? {
-                status_tail(io, &p)?;
+                obligation_tail(io, &p)?;
             }
             Ok(0)
         }
@@ -198,13 +197,33 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
             let (l, e, c) = crate::matchcmd::grade_command(&p, what, &lint)?;
             Ok(io.report("grade", &l, e.as_deref(), c))
         }
-        Cmd::Next(NextArgs { base, tier, deep, names, n, unit, shard, peek, nearest }) => {
-            let _ = base;
-            let (p, _) = build_target(io, sel, None, true, false)?;
-            current_lint(io, &p)?;
-            let which = if deep { "deep" } else if names { "names" } else { "base" };
-            let (l, e, c) = crate::matchcmd::next_command(&p, which, tier.as_deref(), shard, unit, n, peek, nearest)?;
-            Ok(io.report("next", &l, e.as_deref(), c))
+        Cmd::Functions(a) => {
+            let select = match select_of(a) {
+                Ok(x) => x,
+                Err(e) => return Ok(io.report("functions", &[], Some(&e), 2)),
+            };
+            let p = refreshed(io, sel, None)?;
+            let (l, e, c) = crate::query::functions_command(&p, &select)?;
+            Ok(io.report("functions", &l, e.as_deref(), c))
+        }
+        Cmd::Progress(ProgressArgs { units, all_targets, json }) => {
+            for (i, name) in target_names(sel, all_targets)?.iter().enumerate() {
+                if i > 0 && !json {
+                    io.say("");
+                }
+                let p = refreshed(io, sel, name.as_deref())?;
+                let l = crate::query::progress_command(&p, units, json)?;
+                io.report("progress", &l, None, 0);
+            }
+            Ok(0)
+        }
+        Cmd::Journal(JournalArgs { sub }) => {
+            let p = refreshed(io, sel, None)?;
+            let (l, e, c) = match sub {
+                JournalCmd::List(JournalListArgs { key, json }) => crate::journal::list_command(&p, key.as_deref(), json)?,
+                JournalCmd::Add(JournalAddArgs { key, text, attempt }) => crate::journal::add_command(&p, &key, &text, attempt)?,
+            };
+            Ok(io.report("journal", &l, e.as_deref(), c))
         }
         Cmd::Asmdiff(AsmdiffArgs { name, regs, all, symbols, plain, changed, at, context, side, lines }) => {
             let (p, _) = build_target(io, sel, None, true, false)?;
@@ -229,16 +248,9 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
             let (l, e, c) = crate::matchcmd::frame_command(&p, &name)?;
             Ok(io.report("frame", &l, e.as_deref(), c))
         }
-        Cmd::Escalate(EscalateArgs { name, why, clear, hard, size_explained, divergence_explained }) =>
-            level(io, sel, if hard { "hard" } else { "deep" }, &name, why, clear, size_explained, divergence_explained),
-        Cmd::Note(NoteArgs { name, text }) => {
-            let p = refreshed(io, sel, None)?;
-            let (lines, error, status) = crate::attempts::note_command(&p, &name, &text)?;
-            Ok(io.report("note", &lines, error.as_deref(), status))
-        }
         Cmd::Migrate(MigrateArgs { what: _ }) => {
             let p = refreshed(io, sel, None)?;
-            let lines = crate::attempts::migrate_stuck(&p)?;
+            let lines = crate::journal::migrate_command(&p)?;
             Ok(io.report("migrate", &lines, None, 0))
         }
         Cmd::Promote(PromoteArgs { accept_falls }) => promote(io, sel, accept_falls),
@@ -335,25 +347,27 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
             read(io, sel, "dump", "dump", &[("addr", Some(addr)), ("len", len), ("str", flag(str)), ("dword", flag(dword)), ("float", flag(float))])
         }
         Cmd::Refs(RefsArgs { what }) => read(io, sel, "refs", "refs", &[("what", Some(what))]),
-        Cmd::Draft(DraftArgs { addr, next, show, unit }) => {
+        Cmd::Draft(DraftArgs { addr, show, unit }) => {
             let p = refreshed(io, sel, None)?;
-            let (l, e, c) = crate::draft::draft_command(&p, addr, next, show, unit)?;
+            let (l, e, c) = crate::draft::draft_command(&p, addr, show, unit)?;
             Ok(draft_report(io, "draft", l, e, c))
         }
         Cmd::Rename(RenameArgs { pairs, from_file, why }) => rename(io, sel, pairs, from_file, why),
-        Cmd::Session(SessionArgs { sub }) => session(io, sel, sub),
-        Cmd::Skills(SkillsArgs { sub: SkillsCmd::Install(SkillsInstallArgs { force }) }) => {
-            let p = glue::config(sel, None)?;
-            let written = crate::init::skills_install(&p.root.to_string_lossy(), force)?;
-            io.say(&rec(&[("skills", Tok::I(written.len() as i64)), ("into", s(".claude/skills"))]));
-            for w in &written {
-                io.say(&format!("  wrote {w}"));
-            }
-            Ok(0)
-        }
         Cmd::Run(a) => run(io, sel, a),
         Cmd::SelfCmd(SelfCmdArgs { sub: SelfSub::Install }) => Ok(crate::selfinstall::install(io)),
     }
+}
+
+/// `dcp functions`'s options as the query's selection; the message of a malformed one.
+fn select_of(a: FunctionsArgs) -> std::result::Result<crate::query::Select, String> {
+    let range = a.range.filter(|r| !r.is_empty()).map(|r| crate::clicmd::parse_range(&r)).transpose()?;
+    let attempts = a.attempts.map(|x| crate::query::parse_count_range(&x)).transpose()?;
+    let shard = a.shard.map(|x| crate::grades::parse_shard(&x)).transpose()?.flatten();
+    Ok(crate::query::Select {
+        unit: a.unit, range, code: a.code, below: a.below, readable: if a.readable { Some(true) } else if a.unreadable { Some(false) } else { None },
+        failing: a.failing, source: a.source.map(|x| x == "written"), risk: a.risk, attempts, noted: a.noted, shard, sort: a.sort, desc: a.desc,
+        n: a.n, count: a.count, json: a.json,
+    })
 }
 
 fn flag(b: bool) -> Option<String> {
@@ -397,7 +411,7 @@ fn setup(io: &mut Io, sel: &Sel, verbose: bool, force: bool, all_targets: bool, 
         }
         let l = crate::clicmd::report_command(&p, verbose)?;
         io.report("setup", &l, None, 0);
-        status_tail(io, &p)?;
+        obligation_tail(io, &p)?;
     }
     Ok(failed as i32)
 }
@@ -405,7 +419,7 @@ fn setup(io: &mut Io, sel: &Sel, verbose: bool, force: bool, all_targets: bool, 
 fn check(io: &mut Io, sel: &Sel, strict: bool, against: Option<String>) -> Result<i32> {
     let p0 = glue::config(sel, None)?;
     let mut failed = false;
-    let base = against.as_ref().map(|rev| crate::queues::grades_baseline_at(&p0.root.to_string_lossy(), rev));
+    let base = against.as_ref().map(|rev| crate::grades::grades_baseline_at(&p0.root.to_string_lossy(), rev));
     for name in every_target(sel)? {
         let (p, rep) = build_target(io, sel, Some(&name), true, false)?;
         // the grade changes of the compile this check made (an edit not built yet): a fall is named as it happens
@@ -432,7 +446,7 @@ fn check(io: &mut Io, sel: &Sel, strict: bool, against: Option<String>) -> Resul
             reasons.insert(0, format!("obligations={}", open_.len()));
         }
         if let (Some(rev), Some(base)) = (&against, &base) {
-            let falls = crate::queues::grades_regressions(&p.target_name, &p.store_path(), base)?;
+            let falls = crate::grades::grades_regressions(&p.target_name, &p.store_path(), base)?;
             io.say(&rec(&[("against", s(rev.clone())), ("target", s(name.clone())), ("falls", Tok::I(falls.len() as i64))]));
             let fell: Vec<String> = falls.iter().map(|l| format!("  fell: {l}")).collect();
             io.report("check", &fell, None, 0);
@@ -450,43 +464,28 @@ fn check(io: &mut Io, sel: &Sel, strict: bool, against: Option<String>) -> Resul
     Ok(failed as i32)
 }
 
-// ------------------------------------------------------------------------------------------------ status / decisions
+// ------------------------------------------------------------------------------------------------ decisions
 
-/// The status of one target (decide.rs); `shown`: the project-wide obligations already printed, returned extended.
-fn print_status(io: &mut Io, p: &Project, shown: Vec<String>, work: bool, json: bool) -> Result<Vec<String>> {
-    let (lines, shown) = crate::decide::decide_status(p, shown, work, json)?;
-    for l in &lines {
-        io.say(l);
+/// The open obligations of a target as findings (the tail of setup and of a declaration): an empty line, then one
+/// line each, or nothing when none is open.
+fn obligation_tail(io: &mut Io, p: &Project) -> Result<()> {
+    let (lines, _, _) = crate::clicmd::findings_command(p, Some(crate::registry::Category::Obligation), None, false, None)?;
+    if lines.len() > 1 {
+        io.say("");
+        for l in &lines {
+            io.say(l);
+        }
     }
-    Ok(shown)
-}
-
-/// The tail other commands print (setup, session start).
-fn status_tail(io: &mut Io, p: &Project) -> Result<()> {
-    io.say("");
-    print_status(io, p, vec![], true, false)?;
     Ok(())
 }
 
-fn status(io: &mut Io, sel: &Sel, json: bool) -> Result<i32> {
-    let mut shown = vec![];
-    for (i, name) in every_target(sel)?.iter().enumerate() {
-        if i > 0 {
-            io.say("");
-        }
-        let p = refreshed(io, sel, Some(name))?;
-        shown = print_status(io, &p, shown, true, json)?;
-    }
-    Ok(0)
-}
-
-/// The rules again after a declaration, so the next obligation shows at once: the project, or None before the first
+/// The rules again after a declaration, so the open obligations show at once: the project, or None before the first
 /// `dcp setup` of the target (no store yet: setup runs the rules the first time, a declaration made before it only
 /// writes).
 fn rerun(io: &mut Io, sel: &Sel, target: &str) -> Result<Option<Project>> {
     let p = glue::config(sel, Some(target))?;
     if !std::path::Path::new(&p.store_path()).exists() {
-        io.say("rules: not run yet (no store): `dcp setup` runs them and prints the next obligations");
+        io.say("rules: not run yet (no store): `dcp setup` runs them and prints the open obligations");
         return Ok(None);
     }
     Ok(Some(refreshed(io, sel, Some(target))?))
@@ -517,15 +516,6 @@ fn current_lint(io: &mut Io, p: &Project) -> Result<String> {
     Ok(note)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn level(io: &mut Io, sel: &Sel, lvl: &str, name: &str, why: Option<String>, clear: bool, size_explained: Option<String>,
-         divergence_explained: Option<String>) -> Result<i32> {
-    let p = refreshed(io, sel, None)?;
-    let (lines, error, status) = crate::queues::level_command(&p, lvl, name, clear, why, size_explained, divergence_explained)?;
-    let label = if error.as_deref().is_some_and(|e| e.starts_with("refused")) { "escalate" } else { lvl };
-    Ok(io.report(label, &lines, error.as_deref(), status))
-}
-
 fn promote(io: &mut Io, sel: &Sel, accept_falls: bool) -> Result<i32> {
     let p0 = Project::find(sel.root.as_deref(), None)?;
     let mut projects = vec![];
@@ -554,8 +544,8 @@ fn build(io: &mut Io, sel: &Sel, all_targets: bool, force: bool, units: bool, va
         if i > 0 {
             io.say("");
         }
-        let before = crate::queues::grade_snapshot(&open(sel, name.as_deref())?.store_path());
-        let (mut p, rep) = build_target(io, sel, name.as_deref(), false, force)?;
+        let before = crate::grades::grade_snapshot(&open(sel, name.as_deref())?.store_path());
+        let (p, rep) = build_target(io, sel, name.as_deref(), false, force)?;
         let compile = (rep.units, rep.compiled, rep.removed, rep.ms);
         let (mut lines, bad) = crate::clicmd::build_summary(&p, compile, units)?;
         failed = failed || bad;
@@ -572,19 +562,12 @@ fn build(io: &mut Io, sel: &Sel, all_targets: bool, force: bool, units: bool, va
         if !probed.is_empty() && !bad {
             refresh(io, &p, false, false)?;
         }
-        let cleared = crate::queues::grades_auto_clear(&p)?;
-        let cl: Vec<String> = cleared.iter().map(|l| format!("  {l}")).collect();
-        io.report("build", &cl, None, 0);
         let mut changes = rep.changes;
-        if !cleared.is_empty() {
-            p = build_target(io, sel, name.as_deref(), true, force)?.0;
-            lines = crate::clicmd::build_summary(&p, compile, units)?.0;
+        if !probed.is_empty() && !bad {
+            changes = crate::grades::grade_changes(&before, &crate::grades::grade_snapshot(&p.store_path()), glue::RAISED_SHOWN);
         }
-        if !cleared.is_empty() || !probed.is_empty() && !bad {
-            changes = crate::queues::grade_changes(&before, &crate::queues::grade_snapshot(&p.store_path()), glue::RAISED_SHOWN);
-        }
-        // the summary last, after the refresh of a tag clear (its totals count the cleared tags), with the grade
-        // changes since the grades the build found before its `grades:` totals, the target's last line
+        // the summary last, with the grade changes since the grades the build found before its `grades:` totals, the
+        // target's last line
         let at = lines.iter().rposition(|l| l.starts_with("  grades: ")).unwrap_or(lines.len());
         lines.splice(at..at, changes.iter().map(|c| format!("  {c}")));
         io.report("build", &lines, None, 0);
@@ -601,11 +584,6 @@ fn build(io: &mut Io, sel: &Sel, all_targets: bool, force: bool, units: bool, va
 
 fn layout(io: &mut Io, sel: &Sel, sub: LayoutCmd) -> Result<i32> {
     match sub {
-        LayoutCmd::Next(LayoutNextArgs { n, start, json }) => {
-            let p = refreshed(io, sel, None)?;
-            let l = crate::clicmd::layout_next(&p, n, start, json)?;
-            Ok(io.report("layout next", &l, None, 0))
-        }
         LayoutCmd::Units(LayoutUnitsArgs { verbose, json }) => {
             let p = refreshed(io, sel, None)?;
             let l = crate::clicmd::layout_units(&p, verbose, json)?;
@@ -666,7 +644,6 @@ fn unit(io: &mut Io, sel: &Sel, sub: UnitCmd) -> Result<i32> {
             for l in crate::units::unit_create(&p.root.to_string_lossy(), &name, &range, Some(by), &why)? {
                 io.say(&l);
             }
-            io.say("next: dcp draft --next  (the unit's functions in address order)");
             Ok(0)
         }
         UnitCmd::Join(UnitJoinArgs { a, b, why }) => {
@@ -742,116 +719,6 @@ fn rename(io: &mut Io, sel: &Sel, words: Vec<String>, from_file: Option<String>,
         io.warn(m);
     }
     Ok(status)
-}
-
-// ------------------------------------------------------------------------------------------------ session
-
-const MINUTES: i64 = 30;
-
-/// The line after `gate: ok`: what bounds the session of this kind.
-pub(crate) fn guidance(kind: Option<&str>) -> String {
-    let clock = format!("the session clock runs ({MINUTES} minutes): `dcp session status`, and the first line of `dcp layout next`; wrap up once it says over=yes");
-    let functions = "a match-base session is counted in functions (the skill's count), not minutes: `dcp next` for the first item";
-    match kind {
-        Some("layout") => format!("gate: ok. The {clock}."),
-        Some("match-base") => format!("gate: ok. This is {functions}."),
-        Some("match-deep") => "gate: ok. A match-deep session is counted in items (the skill's count), not minutes; an item ends byte + readable or fixed: \
-                               `dcp next --deep` for the first item".to_string(),
-        _ => format!("gate: ok. A layout session: {clock}. A match-base session: counted in functions, not minutes (`dcp next`)."),
-    }
-}
-
-/// No open toolchain or libs obligation; then build, check and link every target: (ok, [(target, project, link ok,
-/// undrafted)], {target: state}).
-#[allow(clippy::type_complexity)]
-fn gate(io: &mut Io, sel: &Sel) -> Result<(bool, Vec<(String, Project, Option<bool>, Option<usize>)>, serde_json::Value)> {
-    let p0 = Project::find(sel.root.as_deref(), None)?;
-    let (mut ok, mut out, mut states) = (true, vec![], serde_json::Map::new());
-    for t in &p0.targets {
-        let (p, rep) = build_target(io, sel, Some(&t.name), true, false)?;
-        let (lines, good, link_ok, undrafted) = crate::clicmd::gate_target(&p, rep.units, false)?;
-        for l in &lines {
-            io.say(l);
-        }
-        ok = ok && good;
-        states.insert(t.name.clone(), crate::session::session_state(&p)?);
-        out.push((t.name.clone(), p, link_ok, undrafted));
-    }
-    Ok((ok, out, serde_json::Value::Object(states)))
-}
-
-fn session(io: &mut Io, sel: &Sel, sub: SessionCmd) -> Result<i32> {
-    let p0 = Project::find(sel.root.as_deref(), None)?;
-    let root = p0.root.to_string_lossy().into_owned();
-    match sub {
-        SessionCmd::Start(SessionStartArgs { kind }) => {
-            let head = crate::session::session_head(&root);
-            if head.is_empty() {
-                io.warn("dcp session start: no commit yet: commit the project first (git add -A && git commit)");
-                return Ok(1);
-            }
-            let d = crate::session::session_dirty(&root);
-            io.say(&rec(&[("session", s("start")), ("base", s(head.chars().take(8).collect::<String>())),
-                          ("clean", Tok::B(d.is_empty()))]));
-            for l in d.iter().take(10) {
-                io.say(&format!("  dirty {l}"));
-            }
-            let (ok, targets, states) = gate(io, sel)?;
-            if !(ok && d.is_empty()) {
-                io.say("gate: FAIL (resolve the obligations above (dcp status), commit or revert the working tree, fix the errors above, then start again)");
-                return Ok(1);
-            }
-            for (_, p, _, _) in &targets {
-                for l in crate::session::session_overview(p, crate::analyzers::NAME)? {
-                    io.say(&l);
-                }
-                status_tail(io, p)?;
-            }
-            // the item of a match-deep session that ended without its wrap (attempts.rs)
-            for l in crate::attempts::close_item(&targets[0].1, false)? {
-                io.say(&l);
-            }
-            crate::session::session_save(&root, &head, &states, kind.as_deref())?;
-            io.say(&guidance(kind.as_deref()));
-            Ok(0)
-        }
-        SessionCmd::Status(SessionStatusArgs { minutes }) => match crate::session::session_clock(&root, minutes) {
-            None => {
-                io.warn("dcp session status: no session started (dcp session start)");
-                Ok(1)
-            }
-            Some((line, _)) => {
-                io.say(&line);
-                Ok(0)
-            }
-        },
-        SessionCmd::Wrap => {
-            let (base, started) = crate::session::session_record(&root);
-            let base = base.filter(|b| !b.is_empty()).unwrap_or_else(|| crate::session::session_head(&root));
-            io.say(&rec(&[("session", s("wrap")), ("base", s(base.chars().take(8).collect::<String>())),
-                          ("started", started.map(Tok::S).unwrap_or(Tok::No))]));
-            let (mut ok, targets, states) = gate(io, sel)?;
-            for l in crate::attempts::close_item(&targets[0].1, true)? {
-                io.say(&l);
-            }
-            let (mut promoted, mut refused) = (None, false);
-            if ok {
-                // the gate passed M1, so promote finds no fall; it still checks
-                let mut buf: Vec<u8> = vec![];
-                let code = {
-                    let mut cap = Io { out: &mut buf, err: &mut *io.err };
-                    promote(&mut cap, sel, false)?
-                };
-                refused = code != 0;
-                promoted = Some(String::from_utf8_lossy(&buf).trim().to_string());
-                ok = ok && !refused;
-            }
-            let links: Vec<(String, &Project, Option<bool>, Option<usize>)> = targets.iter().map(|(n, p, l, u)| (n.clone(), p, *l, *u)).collect();
-            let report = crate::session::session_report(&root, &base, links, &states, promoted, refused, ok)?;
-            let _ = write!(io.out, "{report}");
-            Ok(if ok { 0 } else { 1 })
-        }
-    }
 }
 
 // ------------------------------------------------------------------------------------------------ run

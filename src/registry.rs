@@ -20,10 +20,12 @@ pub enum Category {
     Stale,
     /// a regression of an experiment (a baseline fall): allowed only as declared debt with its witness
     Debt,
+    /// a decision of the setup not made yet (decide.rs): a toolchain, library or analyzer declaration, check id `O.<id>`
+    Obligation,
 }
 
 impl Category {
-    pub const ALL: [Category; 5] = [Category::Contradiction, Category::IllFormed, Category::Gap, Category::Stale, Category::Debt];
+    pub const ALL: [Category; 6] = [Category::Contradiction, Category::IllFormed, Category::Gap, Category::Stale, Category::Debt, Category::Obligation];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -32,6 +34,7 @@ impl Category {
             Category::Gap => "gap",
             Category::Stale => "stale",
             Category::Debt => "debt",
+            Category::Obligation => "obligation",
         }
     }
 
@@ -94,7 +97,6 @@ pub static CHECKS: &[(&str, Category)] = &[
     ("C.name.alias", Category::IllFormed),       // φ many-to-one without a reason the toolchain gives
     ("M.gen", Category::IllFormed),
     ("M.compile", Category::IllFormed),
-    ("M2", Category::IllFormed),
     ("M5", Category::IllFormed),
     ("M6", Category::IllFormed),
     ("D7", Category::IllFormed),
@@ -112,7 +114,6 @@ pub static CHECKS: &[(&str, Category)] = &[
     ("M.compile.stale", Category::Stale),
     ("M.lint.stale", Category::Stale),
     ("S.extent.overrun", Category::Stale),       // a declared overrun (an exception) whose instruction proves no extent
-    ("M2.stale", Category::Stale),               // a byte + readable function's @deep tag, a shape + readable one's @hard (the build clears it)
     // regressions
     ("M1", Category::Debt),
     ("M1.debt", Category::Debt),
@@ -122,6 +123,9 @@ pub static CHECKS: &[(&str, Category)] = &[
 
 /// The category of a finding's check id.
 pub fn category(check: &str) -> Category {
+    if check.starts_with("O.") {
+        return Category::Obligation;
+    }
     CHECKS.iter().find(|c| c.0 == check).map(|c| c.1).unwrap_or(Category::Contradiction)
 }
 
@@ -142,7 +146,7 @@ mod tests {
     #[test]
     fn ill_formed_is_an_error() {
         assert_eq!((floor("C.name.alias", "warn"), floor("L.src", "info"), floor("M.gen", "bug")), ("error", "error", "bug"));
-        assert_eq!((floor("S5", "warn"), floor("M2.stale", "warn")), ("warn", "warn"));
+        assert_eq!((floor("S5", "warn"), floor("M.lint.stale", "warn")), ("warn", "warn"));
     }
 
     /// Every check id the core reports has its category, once: the ids of the sources' `finding(` calls with a
@@ -262,14 +266,14 @@ function's experiment). Reported at the address\nof the function whose span hold
         id: "G.grade", version: "21", max_support: REPRODUCED, phase: "G", loader: false,
         needs: &["L.src", "M.match", "L.unit.extent", "L.src.extent", "S.sections", "S.relocs", "S.codewalk", "S.crt.code", "S.thunk", "S.exports", "S.entry",
                  "L.decl", "S.imports", "S.lib.data", "S.crt.refs", "S.crt.data", "S.entry.user", "M.tiebreak"], outputs: &["experiment", "readability"], inputs: &["objects", "src", "lint"],
-        doc: "The grades of every sourced function of the current target and of every unit (the rules B1..B3, Q1..Q8\nand the unit grades of grade.rs), as `grade` facts: a function's at its address\n{of: function, name, unit, file, code, readability, level (deep / hard from the address comment's tag, ''\nfor base), failing (the failing rules with evidence), dist (differing instructions, differing bytes, our\nsize, the original's code size without its switch tables, the extent and the slot the diff read: a report,\nnot a gate; `dcp asmdiff` / `dcp diffclass` read the same extent and slot), hunks, open}; a unit's over its extent {of: unit, code,\nreadability, functions, named_by}. A function's grade fact is proven when its code is byte, else declared (its\naddress comment is the premise).\nThe object experiment tests the bytes and the targets of the references: the\nreference check (refcheck.rs) takes each relocation of ours whose instruction lines up with the original's (a\nbyte match, M.match: every one at its offset; else the listings' alignment: the equal lines, the same-mnemonic\nlines of a hunk of equal length) and compares the address the original's field refers to with φ(our symbol)\n(the name claims of names::NAME_RULES, all needed; a placeholder name's spelled address when φ has none), a\nstring literal or a floating constant by its bytes (at an address φ gives one of our data objects, no\nplaceholder: open, the datum or the literal, two declarations contradict; it binds only in read-only data). Equal: the reference is reproduced; different: a\nconcrete difference naming both targets (M8 another object, M9 a string, M10 a constant; a pair by position\nagrees when the original's side of the hunk refers to the target: reordered code); φ undefined: open, listed\n(open), not failing. Byte: the bytes match (M.match) and no reference differs. Shape: the shape classes, a\nproof or a byte match explain the code and no literal differs; a named reference that differs only with a\nproof (the prover, equiv.rs, binds every reference through φ, learning only literals and open symbols from the\naligned sites: the fields cross, the effects are the same). Else draft: B1 / B2 name each difference first (at\nmost 8), B3 the meaning difference or the unexplained hunks. A byte match with a difference left is an M8 / M9 /\nM10 error at the site (the findings view: equal bytes at this layout only). Containment: a reference of ours
+        doc: "The grades of every sourced function of the current target and of every unit (the rules B1..B3, Q1..Q8\nand the unit grades of grade.rs), as `grade` facts: a function's at its address\n{of: function, name, unit, file, code, readability, failing (the failing rules with evidence), dist (differing instructions, differing bytes, our\nsize, the original's code size without its switch tables, the extent and the slot the diff read: a report,\nnot a gate; `dcp asmdiff` / `dcp diffclass` read the same extent and slot), hunks, open}; a unit's over its extent {of: unit, code,\nreadability, functions, named_by}. A function's grade fact is proven when its code is byte, else declared (its\naddress comment is the premise).\nThe object experiment tests the bytes and the targets of the references: the\nreference check (refcheck.rs) takes each relocation of ours whose instruction lines up with the original's (a\nbyte match, M.match: every one at its offset; else the listings' alignment: the equal lines, the same-mnemonic\nlines of a hunk of equal length) and compares the address the original's field refers to with φ(our symbol)\n(the name claims of names::NAME_RULES, all needed; a placeholder name's spelled address when φ has none), a\nstring literal or a floating constant by its bytes (at an address φ gives one of our data objects, no\nplaceholder: open, the datum or the literal, two declarations contradict; it binds only in read-only data). Equal: the reference is reproduced; different: a\nconcrete difference naming both targets (M8 another object, M9 a string, M10 a constant; a pair by position\nagrees when the original's side of the hunk refers to the target: reordered code); φ undefined: open, listed\n(open), not failing. Byte: the bytes match (M.match) and no reference differs. Shape: the shape classes, a\nproof or a byte match explain the code and no literal differs; a named reference that differs only with a\nproof (the prover, equiv.rs, binds every reference through φ, learning only literals and open symbols from the\naligned sites: the fields cross, the effects are the same). Else draft: B1 / B2 name each difference first (at\nmost 8), B3 the meaning difference or the unexplained hunks. A byte match with a difference left is an M8 / M9 /\nM10 error at the site (the findings view: equal bytes at this layout only). Containment: a reference of ours
 at sym + N outside sym's declared size (sizeof, the front end's, on φ's name claim; one past the end is inside),
 in an absolute memory operand without a register or an immediate more than one object size past either\nend (the compiler's loop pointers reach one element past), is an M.contain error at the site whatever
-the bytes compare: no address of sym (a constant spelled `&sym + N`), it moves with sym when relinked. dcp asmdiff / dcp diffclass / dcp\nescalate read the same check, and diffclass's verdict is this grade.
+the bytes compare: no address of sym (a constant spelled `&sym + N`), it moves with sym when relinked. dcp asmdiff / dcp diffclass\nread the same check, and diffclass's verdict is this grade.
 The declaration-set sweep (M.tiebreak, tiebreak.rs): a function's fresh sweep record is its experiment's `tiebreak`;
 a sensitive one whose best grade under a swept declaration set is above its built grade has `proven` (the source-proven
-grade: the queues' code grade), never an M2.stale (its tag stays), and its unit a G.tiebreak gap, a warning: the
-unit's declaration set is not yet the original's. A @stuck tag (no longer a level) is an M2 error naming `dcp migrate stuck`. Q7 is evaluated only for the units whose\ntext the last `dcp lint` parsed (the store meta `lint`). Native: src/grade.rs (refcheck.rs, diffclass.rs,\nequiv.rs, readability.rs, x86.rs).
+grade: the code grade `dcp functions` shows), and its unit a G.tiebreak gap, a warning: the
+unit's declaration set is not yet the original's. Q7 is evaluated only for the units whose\ntext the last `dcp lint` parsed (the store meta `lint`). Native: src/grade.rs (refcheck.rs, diffclass.rs,\nequiv.rs, readability.rs, x86.rs).
 The reference census, no byte match only: over the prover's binding, a named object one side
 refers to and the other never refers into (its declared extent; a call: its start), a `census:` line and a warning M.census;
 an M8 line of a function without one says `(crossed: both sides refer to both)`. An address used as a number:
@@ -314,7 +318,7 @@ set: `tie-break: N functions moved (HEADERS)`); `dcp build` sweeps every fallen 
     RuleDef {
         id: "L.src", version: "8", max_support: DECLARED, phase: "L", loader: true,
         needs: &[], outputs: &["source", "name", "start"], inputs: &["scan", "targets"],
-        doc: "The address comments of the sources, for the current target: every function\nwith an address gives a `source` fact {file, line, comment (the address comment's line), end (the\ndefinition's last line), unit, symbol, what: func, deep / hard / rough tags (a stray @stuck too: G.grade's M2)}, a `name` fact (origin source)\nand a `start` fact (how source); every data definition with an address a `source` fact (what: data) and a\n`name`; every extern with an address a `name`. Producer src:<file>:<line>, reason = the comment's\ndescription. Errors: a parse error of the scan (L.src: a function without its address comment directly\nabove its definition, a function outside a unit file, a stray file, a unit file with code
+        doc: "The address comments of the sources, for the current target: every function\nwith an address gives a `source` fact {file, line, comment (the address comment's line), end (the\ndefinition's last line), unit, symbol, what: func, rough}, a `name` fact (origin source)\nand a `start` fact (how source); every data definition with an address a `source` fact (what: data) and a\n`name`; every extern with an address a `name`. Producer src:<file>:<line>, reason = the comment's\ndescription. Errors: a parse error of the scan (L.src: a function without its address comment directly\nabove its definition, a function outside a unit file, a stray file, a unit file with code
 but no addressed function: no unit, still compiled so its build shows why), L16 (a function listed for a target\nwhose compile does not hold it: its `#if`; one a compile holds without an address of that target is not\nlinked into it), an unknown target prefix, an\naddress outside the image, a function address outside a code section, two definitions at one address\n(L.src; not when every one is a tentative definition of one name and type size, no initialiser, not static,\nnot GAPDATA: one common, LINK merges them), one name at two addresses (N2; a `static` name is compared within its unit only, two units may each\nkeep their own), L15 (a view's address is not its container's plus its offset, or its container has no data\ndeclaration with an address; a view gives a `name` fact {view: container}). Errors of the text itself (the\nscan's, an unknown target prefix) are reported in the default target's store; errors about an address in the\nstore of its target.\nA function or datum whose comment lists another target's address only is no fact of this target. Native:\nnative/dcp_core/src/layout.rs.",
     },
     RuleDef {

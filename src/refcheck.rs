@@ -12,7 +12,7 @@
 //! must refer to the same bytes. Where φ gives that address one of our data objects, the two declarations
 //! contradict each other (our literal, or the datum the original loads: VC6 pools its literals, and a layout may
 //! have named one as a datum): open, listed, and the literal binds only in read-only data. G.grade, `dcp asmdiff`, `dcp
-//! diffclass`, `dcp escalate` and the prover's binding (equiv::bind) all read this one check; M8 / M9 / M10 are
+//! diffclass` and the prover's binding (equiv::bind) all read this one check; M8 / M9 / M10 are
 //! its findings.
 
 use crate::coff::{Obj, FunctionCode, Reloc};
@@ -650,8 +650,8 @@ fn same_symbol(a: &str, b: &str) -> bool {
     !x.is_empty() && x == y
 }
 
-/// The note of a difference the alignment made: the queues read it (queues::risk), a line without it is a meaning
-/// difference.
+/// The note of a difference the alignment made: the difference class reads it (grades::risk), a line without it is a
+/// meaning difference.
 pub const CROSSED: &str = " (crossed: both sides refer to both)";
 
 /// An address with the names φ gives it.

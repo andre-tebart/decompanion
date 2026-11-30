@@ -24,9 +24,6 @@ impl Error {
     pub fn value(m: impl fmt::Display) -> Error {
         Error::Value(m.to_string())
     }
-    pub fn os(m: impl fmt::Display) -> Error {
-        Error::Os(m.to_string())
-    }
     pub fn config(m: impl fmt::Display) -> Error {
         Error::Config(m.to_string())
     }

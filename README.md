@@ -19,7 +19,11 @@ What it does:
   its readability; `asmdiff`, `diffclass` and `frame` show why a function differs, `try` compiles variants.
 - **The gate**: `dcp check` builds, links the whole program and fails on errors and on any grade that fell below
   the baseline (`ledger/grades.tsv`); regressions you want are declared as debt.
-- **Agents**: ships skills for Claude Code (`dcp skills install`) that run layout and matching sessions with it.
+- **Queries**: `dcp functions` lists every function with its grade, distance, failing rules, source state and
+  journal, filtered and sorted as you ask; `dcp progress` sums it all up. dcp prescribes no order of work: you (or
+  your scripts and agents) choose what to tackle next from these.
+- **The journal**: `dcp journal add` records per function what was tried and counts the attempts
+  (`ledger/journal.tsv`), so a query can find what was attempted often or never.
 
 Every command answers from a store the project's daemon keeps current; reads take a few milliseconds.
 
@@ -63,20 +67,40 @@ dcp self install      # later: rebuild this checkout and replace the installed d
 dcp init mygame "C:/Games/Game/Game.exe"   # a git repository around the binary; it declares nothing
 cd mygame
 dcp setup                                   # runs every rule, the analyzer's export, prints the open obligations
-dcp status                                  # the next decision, with its evidence and the command that makes it
+dcp findings --category obligation          # the open decisions again, each with its evidence
+dcp progress                                # how far the project is
 ```
 
-Every decision (compiler, linker, flags, library archives, analyzer) is an obligation `dcp status` names when it is
-due, with the evidence for it; you make it with a reason:
+Every decision (compiler, linker, flags, library archives, analyzer) is an obligation, a finding of the category
+`obligation` with the evidence for it; you make it with a reason:
 
 ```
 dcp toolchain declare compiler="cl 12.00.9044" linker="link 6.00.8447" cflags="/O2 /Gy" root=C:/Tools/MSVC600 --why "the Rich header: ..."
 dcp libs declare LIBC.LIB --why "no MSVCRT import; LIBC places 157 members"
 ```
 
-Then the work is layout (`dcp layout`, `dcp unit new`, `dcp draft --next`) and matching (`dcp next`, `dcp build`,
-`dcp grade`, `dcp asmdiff NAME`), with `dcp check` as the gate before each commit. `dcp <command> -h` describes
-each command.
+Then the work is layout (`dcp layout units`, `dcp unit new`, `dcp draft ADDR`) and matching (`dcp build`,
+`dcp grade`, `dcp asmdiff NAME`, `dcp try`), with `dcp check` as the gate before each commit. `dcp <command> -h`
+describes each command.
+
+## Queries
+
+`dcp functions` has one row per function of the target; its options combine:
+
+```
+dcp functions --source none --unit net             # the functions of unit net without a source yet
+dcp functions --below byte --sort dist -n 10       # the ten closest functions that are not byte yet
+dcp functions --code shape --readable --json       # every shape + readable function, one json object per line
+dcp functions --failing M8 --sort size --desc      # the largest functions with a reference difference
+dcp functions --attempts 3.. --sort attempts       # the functions tried at least three times
+dcp functions --below byte --shard 1/4 --count     # how many of the work shard 1 of 4 holds (a stable split)
+dcp progress --units                               # the totals, and one row per unit
+dcp journal add NAME "the loop is a do/while; the frame still differs" --attempt
+dcp journal list NAME
+```
+
+A project made with an earlier dcp moves its `@deep` / `@hard` / `@stuck` notes and `ledger/attempts.tsv` into
+the journal with `dcp migrate journal`.
 
 ## Configuration
 
@@ -126,9 +150,9 @@ path = "{game}/server/server.dll"
 ...                                # its own compiler, linker, cflags, archives, each with its reason
 ```
 
-- `dcp --target NAME <command>` works on that target; without it a command works on the default one. `dcp status`,
-  `dcp toolchain`, `dcp check`, `dcp promote` and the session gate cover every target; `setup`, `build`, `report`,
-  `link` and `lint` take `--all-targets`.
+- `dcp --target NAME <command>` works on that target; without it a command works on the default one. `dcp toolchain`,
+  `dcp check` and `dcp promote` cover every target; `setup`, `build`, `report`, `link`, `lint` and `progress` take
+  `--all-targets`.
 - Each target has its own store (`build/<name>.sqlite`) and its own grades (the ledgers' first column).
 - An address of another target than the default one carries its name, in the sources and in `decl/*.dcl`:
 

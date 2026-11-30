@@ -1,7 +1,7 @@
 //! The match phase on the synthetic dll: the translation units of the scan, Q6's documentation, the unit targets; with
 //! VC6 installed: compile and byte match, the literal check, asmdiff --symbols, rename against the tree's errors,
-//! escalate, headers --trial, promote / accept, the include-set cache, lint (libclang), Q4, auto-clear and the data
-//! order.
+//! the declaration-set sweep, headers --trial, promote / accept, the include-set cache, lint (libclang), Q4 and the
+//! data order.
 
 use super::*;
 use crate::store::REPRODUCED;
@@ -44,7 +44,7 @@ fn unit_file_order_and_fn() {
     let u = units(&t, &sc, "tiny");
     assert_eq!(u["net"], [(Some(0x10001030), "log3".to_string()), (Some(0x10001020), "get".to_string()), (None, "spare".to_string())]); // the text's order
     let get = sc.functions().find(|f| f.0 .3 == "get").unwrap();
-    assert_eq!((get.1 .3, get.0 .1, get.1 .5), (8, 9, 12));
+    assert_eq!((get.1 .1, get.0 .1, get.1 .3), (8, 9, 12));
     let (code, out) = dcp(&t, &["fn", "0x10001020"]);
     assert!(code == 0 && out.contains("at=src/net.c:8-12") && out.ends_with("/* 0x10001020, reads */\nint get(void)\n{\n    return counter;\n}\n"), "{out}");
     // a definition without its address comment directly above it
@@ -225,7 +225,7 @@ fn references_and_views_stay_inside_their_object() {
 }
 
 /// A function that falls in a unit whose only change since its last compile was a dcp write (edit::write: try
-/// --apply, note, escalate, unit split ...) is said loudly by the next build (written.rs), once; a fall after a
+/// --apply, unit split ...) is said loudly by the next build (written.rs), once; a fall after a
 /// change of anyone else is no such warning.
 #[test]
 #[ignore = "e2e: VC6"]
@@ -258,7 +258,7 @@ fn a_fall_after_a_dcp_write_is_loud() {
     assert!(dcp(&t, &["build"]).1.contains("grades: byte+readable=1"));
     unit(&t, "net", &[head, &f("return counter + 2;")]);
     let text = crate::edit::read(&path.to_string_lossy());
-    crate::edit::write(&path.to_string_lossy(), &text.replace("/* 0x10001020, reads the counter */", "/* 0x10001020, reads the counter @deep x */")).unwrap();
+    crate::edit::write(&path.to_string_lossy(), &text.replace("/* 0x10001020, reads the counter */", "/* 0x10001020, reads the counter, x */")).unwrap();
     let (_, out, err) = dcp3(&t, &["build"]);
     assert!(!err.contains("WARNING") && !out.contains("byte+readable=1") && out.contains("  fell: 0x10001020 get byte+readable -> "), "{out} {err}");
     assert!(!dcp(&t, &["build"]).1.contains("fell:"), "a build with nothing changed names nothing");
@@ -298,7 +298,7 @@ fn rename_counts_the_errors_of_the_tree_as_from_before() {
 
 #[test]
 #[ignore = "e2e: VC6"]
-fn escalate_refuses_an_unexplained_size() {
+fn headers_sweep_names_the_text() {
     if !has_vc6() {
         return;
     }
@@ -308,17 +308,10 @@ fn escalate_refuses_an_unexplained_size() {
     let body: String = (3..9).map(|k| format!("    n = n * {k} + *(int *)\"\\x34\\x12\";\n")).collect();
     unit(&t, "net", &[&format!("/* 0x10001020, reads the counter */\nint get(int n)\n{{\n{body}    return n;\n}}\n")]);
     assert_eq!(dcp(&t, &["build"]).0, 0);
-    let (code, out) = dcp(&t, &["escalate", "get", "register choice after the spell pass"]);
-    assert!(code == 1 && !read(&t, "src/net.c").contains("@deep"), "{out}");
-    let (code, out) = dcp(&t, &["escalate", "get", "register choice", "--size-explained", "the original keeps n in a register"]);
-    // the declaration-set note (tiebreak.rs) comes before the size note
-    let flat = read(&t, "src/net.c").split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(code == 0 && flat.contains("@deep register choice (declaration set: ") && flat.contains("(size: 15 vs 2 instructions, explained: "), "{out} {flat}");
-    assert!(flat.contains("explained: the original keeps n in a register)"));
     // the sweep (a short one: shifts 0..2 at both places, 5 compiles): the text's verdict in plain words, never
     // "sensitive"
     let (code, out) = dcp(&t, &["headers", "sweep", "get", "--max", "3", "--dry-run"]);
-    assert!(code == 0 && out.contains("compiled=5") && out.contains("the difference is in the text, go on") && !out.contains("sensitive"), "{out}");
+    assert!(code == 0 && out.contains("compiled=5") && out.contains("the difference is in the text") && !out.contains("sensitive"), "{out}");
 }
 
 #[test]
@@ -364,7 +357,7 @@ fn promote_raises_only_and_accept() {
     let (code, out) = dcp(&t, &["promote"]);
     assert!(code == 0 && out.contains("functions=1") && out.contains("debt=0"), "{out}");
     let tsv = || read(&t, "ledger/grades.tsv");
-    assert_eq!(tsv(), "target\taddress\tname\tunit\tcode\treadability\tlevel\taccepted\ntiny\t0x10001020\tget\tnet\tbyte\treadable\t\t\n");
+    assert_eq!(tsv(), "target\taddress\tname\tunit\tcode\treadability\taccepted\ntiny\t0x10001020\tget\tnet\tbyte\treadable\t\n");
     unit(&t, "net", &[&bad]);
     let before = tsv();
     let (code, out) = dcp(&t, &["promote"]);
@@ -375,7 +368,7 @@ fn promote_raises_only_and_accept() {
     let (code, out) = dcp(&t, &["debt", "add", "0x10001020", "--to", "draft", "--why", "a declaration-set tie-break", "--waits-for", "the net header"]);
     assert!(code == 0 && out.contains("debt=0x10001020  name=get") && out.contains("was=byte+readable  now=draft+readable"), "{out}");
     let line = tsv().lines().nth(1).unwrap().to_string();
-    assert!(line.starts_with("tiny\t0x10001020\tget\tnet\tdraft\treadable\t\tbyte+readable -> draft+readable at ") && line.ends_with(": a declaration-set tie-break [waits for: the net header]"), "{line}");
+    assert!(line.starts_with("tiny\t0x10001020\tget\tnet\tdraft\treadable\tbyte+readable -> draft+readable at ") && line.ends_with(": a declaration-set tie-break [waits for: the net header]"), "{line}");
     let out = dcp(&t, &["findings"]).1; // no fall: one debt item
     assert!(!out.contains("  M1  ") && out.contains("warn  debt  M1.debt") && out.contains("waits for the net header"), "{out}");
     let out = dcp(&t, &["debt", "list"]).1;
@@ -388,7 +381,7 @@ fn promote_raises_only_and_accept() {
     unit(&t, "net", &[&bad]);
     let (code, out) = dcp(&t, &["promote", "--accept-falls"]);
     assert!(code == 0 && out.contains("fell (accepted): 0x10001020 get") && out.contains("debt=1"), "{out}");
-    assert!(tsv().contains("\tdraft\treadable\t\tbyte+readable -> draft+readable at ") && tsv().trim_end().ends_with(": promote --accept-falls"));
+    assert!(tsv().contains("\tdraft\treadable\tbyte+readable -> draft+readable at ") && tsv().trim_end().ends_with(": promote --accept-falls"));
 }
 
 #[test]
@@ -545,17 +538,15 @@ fn q4_view_forms() {
 
 #[test]
 #[ignore = "e2e: VC6"]
-fn auto_clear_and_data_order() {
+fn data_order() {
     if !has_vc6() {
         return;
     }
     let t = tiny();
     with_vc6(&t);
     unit(&t, "net", &["int pad = 7;  /* 0x10002004 */\nint counter = 0x1234;  /* 0x10002000 */\n",
-                      "/* 0x10001020, reads the counter @deep register choice after the spell pass */\nint get(void)\n{\n    return counter;\n}\n"]);
-    let (_, out) = dcp(&t, &["build"]);
-    assert!(out.contains("auto-clear src/net.c: get is byte + readable, @deep removed"), "{out}");
-    assert!(read(&t, "src/net.c").contains("\n/* 0x10001020, reads the counter */\nint get(void)\n"));
+                      "/* 0x10001020, reads the counter */\nint get(void)\n{\n    return counter;\n}\n"]);
+    assert_eq!(dcp(&t, &["build"]).0, 0);
     let (_, out) = dcp(&t, &["findings"]);
     assert!(out.contains("D4") && out.contains("counter (0x10002000) is defined after pad (0x10002004)"), "{out}");
     let syms: std::collections::HashMap<i64, String> = facts(&t, "symbol", None).iter().filter(|f| f.rule.starts_with("M.data"))

@@ -17,7 +17,7 @@
 //!   S6  `dcp rename` of every --rename name (comma-separated) in a row, and back
 //!   S7  one `dcp rename` of every --rename name (all pairs in one call), and back
 //!
-//! After each scenario's edit: build, diffclass FN, asmdiff FN, grade FN, next, dump FN 4, why FN, draft FN --show,
+//! After each scenario's edit: build, diffclass FN, asmdiff FN, grade FN, functions, progress, dump FN 4, why FN, draft FN --show,
 //! -h; after the revert: build. The table (median / min / max wall seconds per scenario and command) goes to stdout,
 //! the raw runs to <root>/build/bench/<date>-<rev>-<label>.json.
 //!
@@ -148,7 +148,8 @@ impl Bench {
         self.step(s, "diffclass", &["diffclass", &f]);
         self.step(s, "asmdiff", &["asmdiff", &f]);
         self.step(s, "grade", &["grade", &f]);
-        self.step(s, "next", &["next"]);
+        self.step(s, "functions", &["functions", "--below", "byte", "--sort", "dist", "-n", "10"]);
+        self.step(s, "progress", &["progress"]);
         self.step(s, "dump", &["dump", &f, "4"]);
         self.step(s, "why", &["why", &f]);
         self.step(s, "draft", &["draft", &f, "--show"]);

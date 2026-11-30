@@ -286,7 +286,7 @@ impl Ctx<'_> {
     fn spans(&self) -> Spans {
         let default = self.p.targets[0].name.clone();
         let mut by: HashMap<String, Vec<(i64, i64, i64)>> = HashMap::new();
-        for ((file, _, _, _, addrs, _, _), (_, _, _, comment_line, _, end_line, ..)) in self.scan.functions() {
+        for ((file, _, _, _, addrs, _, _), (_, comment_line, _, end_line, ..)) in self.scan.functions() {
             if let Some((_, a)) = addrs.iter().find(|(t, _)| t.as_deref().unwrap_or(&default) == self.p.target_name) {
                 by.entry(file.clone()).or_default().push((*comment_line, *end_line, *a as i64));
             }
@@ -898,7 +898,7 @@ fn analyse(x: &Ctx, unit: &str, headers: &[String], at: Option<i64>) -> Result<R
         });
     }
     // duplicates: names of the head region the headers declare too, without a diagnostic
-    let end = x.scan.functions().filter(|f| f.0 .0 == head).map(|f| f.1 .3).min().unwrap_or(1 << 30);
+    let end = x.scan.functions().filter(|f| f.0 .0 == head).map(|f| f.1 .1).min().unwrap_or(1 << 30);
     let mut mine = x.declared_names(&head, &old_lines.join("\n"));
     mine.sort_by_key(|m| m.1);
     for (n, ln) in mine {
@@ -1113,10 +1113,10 @@ fn trial_grades(p: &Project, unit: &crate::plan::Tu, text: &str) -> Result<Resul
     };
     let index = o.function_index();
     let bench = crate::tiebreak::Bench::of(p)?;
-    let base: HashMap<i64, String> = crate::queues::parse_baseline(&crate::fsmemo::read_text(&native_path(&format!("{root}/ledger/grades.tsv"))).unwrap_or_default())
+    let base: HashMap<i64, String> = crate::grades::parse_baseline(&crate::fsmemo::read_text(&native_path(&format!("{root}/ledger/grades.tsv"))).unwrap_or_default())
         .into_iter().filter(|x| x.0 .0 == p.target_name).map(|x| (x.0 .1, x.1.code)).collect();
     let mut out = vec![];
-    for r in crate::queues::function_grades(&db)?.iter().filter(|r| r["unit"].as_str() == Some(unit.unit.as_str())) {
+    for r in crate::grades::function_grades(&db)?.iter().filter(|r| r["unit"].as_str() == Some(unit.unit.as_str())) {
         let (a, name) = (r["addr"].as_i64().unwrap_or(0), r["name"].as_str().unwrap_or("").to_string());
         let now = r["code"].as_str().unwrap_or("").to_string();
         let baseline = base.get(&a).cloned();

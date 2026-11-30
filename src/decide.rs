@@ -1,10 +1,10 @@
-//! The guided decisions: every human decision of a decompilation is an **obligation** the tool names when it
-//! becomes due, with the evidence it has, the command that resolves it and the check that verifies it afterwards.
+//! The decisions: every human decision of a decompilation setup is an **obligation** the tool names when it
+//! becomes due, with the evidence it has, the command that declares it and the check that verifies it afterwards.
 //! `dcp init` declares nothing; the obligations are computed here from the configuration and the store on every
-//! call (never stored, never written by hand), and `dcp status` prints them in order. A declaration (`dcp toolchain
-//! declare`, `dcp libs declare`, `dcp analyzer declare`) always carries a reason and is always level declared; the
-//! rules raise it (C.toolchain checks the builds against the Rich header, S.crt.code places the archives' members,
-//! M.flags.probe proves flags).
+//! call (never stored, never written by hand), and `dcp findings` lists them as findings of the category
+//! `obligation` (check id `O.<id>`). A declaration (`dcp toolchain declare`, `dcp libs declare`, `dcp analyzer
+//! declare`) always carries a reason and is always level declared; the rules raise it (C.toolchain checks the
+//! builds against the Rich header, S.crt.code places the archives' members, M.flags.probe proves flags).
 //!
 //! The obligations, in order (the ids are stable; Project.waiting names the ones a rule input waits on):
 //!   toolchain.compiler   the compiler build of the user's objects       dcp toolchain declare compiler=...
@@ -15,11 +15,9 @@
 //!                        declared; open again while the last link has unresolved names an undeclared archive defines:
 //!                        link class `library`)
 //!   analyzer             the third-party analyzer for the drafts        dcp analyzer declare ghidra|none
-//!   layout               functions without a source, open units       dcp session start, dcp layout next
-//!   match                the grade queue                                dcp next
 //! An obligation is open while its value is missing or declared without a reason. The toolchain and libs obligations
-//! are the gate of `dcp session start` and `dcp check`; the analyzer is due before the first draft is wanted; layout
-//! and match are the work itself.
+//! are the gate of `dcp check` (findings of severity error); the analyzer is due before the first draft is wanted (a
+//! warning).
 //!
 //! The commands here return their output lines; the CLI prints them and reruns the rules between a
 //! declaration and its verdict (the engine's refresh).
@@ -34,12 +32,9 @@ use crate::with_db;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::LazyLock;
 
 const GATE: [&str; 2] = ["toolchain.", "libs."];
 const CANDIDATES_META: &str = "libs.candidates"; // the last `dcp libs candidates` summary (libcand.rs)
-const DETAIL: &str = "    "; // a step's detail lines start here
-const WRAP: usize = 100; // the width of a status line
 pub const TOOLCHAIN_DECL_KEYS: [&str; 4] = ["compiler", "linker", "root", "cflags"];
 const TARGET_COVERED: [&str; 4] = ["compiler", "linker", "cflags", "archives"];
 
@@ -75,7 +70,7 @@ impl Obligation {
         Obligation { id: id.into(), target: target.map(|t| t.to_string()), missing, evidence, resolve: resolve.into(), waits: waits.into() }
     }
 
-    /// Open, it fails `dcp session start` and `dcp check`.
+    /// Open, it fails `dcp check`.
     pub fn gate(&self) -> bool {
         GATE.iter().any(|g| self.id.starts_with(g))
     }
@@ -99,34 +94,22 @@ impl Obligation {
         record(&kv)
     }
 
-    fn json(&self) -> String {
-        json_line(&self.fields().into_iter().map(|(k, v)| (k, v.map(J::S).unwrap_or(J::Null))).collect::<Vec<_>>())
-    }
-}
-
-enum J {
-    S(String),
-    I(i64),
-    Null,
-}
-
-/// One object as json.dumps writes it (", " and ": ", ensure_ascii).
-fn json_line(kv: &[(&str, J)]) -> String {
-    let mut out = String::from("{");
-    for (i, (k, v)) in kv.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
+    /// As a finding: (severity, check id, message). A gate obligation is an error, a waiting one and the analyzer's
+    /// a warning.
+    pub fn finding(&self) -> (String, String, String) {
+        let sev = if self.gate() && self.waits.is_empty() { "error" } else { "warn" };
+        let mut msg = self.missing.clone();
+        if let Some(t) = &self.target {
+            msg = format!("target {t}: {msg}");
         }
-        crate::put_str(&mut out, k);
-        out.push_str(": ");
-        match v {
-            J::S(x) => crate::put_str(&mut out, x),
-            J::I(n) => out.push_str(&n.to_string()),
-            J::Null => out.push_str("null"),
+        if !self.waits.is_empty() {
+            msg.push_str(&format!("; waits on {}", self.waits));
+        } else if !self.evidence.is_empty() {
+            msg.push_str(&format!("; seen: {}", self.evidence));
         }
+        msg.push_str(&format!("; declared by: {}", self.resolve));
+        (sev.into(), format!("O.{}", self.id), msg)
     }
-    out.push('}');
-    out
 }
 
 /// What a project needs for its obligations: the store, the image, the toolchain.
@@ -395,237 +378,23 @@ fn analyzer_obligation(c: &Ctx) -> Result<Option<Obligation>> {
                             format!("[analyzer] {origin} ({found}); drafts={n}"), "dcp analyzer declare [root=DIR] [java_home=DIR] --why \"...\"", "")))
 }
 
-/// The layout and match obligations of the current target: the first open function and the counts; the first item
-/// of the grade queue.
-fn work_obligations(c: &Ctx) -> Result<Vec<Obligation>> {
-    let p = c.p;
-    let t = Some(p.target_name.as_str());
-    let mut out = vec![];
-    let v = crate::session::view_of(p)?;
-    let (glo, ghi, _) = v.game;
-    let funcs: Vec<i64> = v.funcs.iter().map(|f| f.lo).filter(|&a| glo <= a && a < ghi).collect();
-    let without = funcs.iter().filter(|a| !v.sources.contains_key(a)).count();
-    let rows = crate::session::unit_rows(&v);
-    let count = |st: &str| rows.iter().filter(|r| r.status == st).count();
-    let nxt = v.first_open_item();
-    if nxt.is_some() || count("open") > 0 {
-        let ev = match nxt {
-            Some((a, kind, size)) => {
-                let unit = v.unit_index(a).map(|i| v.units[i].tu.clone()).unwrap_or_else(|| "-".into());
-                format!("next={a:#010x} kind={kind} size={size} unit={unit} start={} analyzed={} (dcp layout next: the evidence)",
-                        v.start_hows(a), if v.drafted.contains(&a) { "yes" } else { "no" })
-            }
-            None => String::new(),
-        };
-        out.push(Obligation::new("layout", t, format!("{without} of {} functions of the game code without a source; units open={} separated={}",
-                                                      funcs.len(), count("open"), count("separated")),
-                                 ev, "dcp session start; dcp layout next; dcp draft --next", ""));
-    }
-    let grades = crate::queues::function_grades(&c.db)?;
-    if !grades.is_empty() {
-        let g = |r: &serde_json::Map<String, Value>, k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let below = grades.iter().filter(|r| g(r, "code") != "byte" || g(r, "readability") != "readable").count();
-        if below > 0 {
-            let q = crate::queues::queue(&c.db, "base", None, None)?;
-            let ev = match q.first() {
-                Some(r) => format!("next={:#010x} {} {}+{}", r.get("addr").and_then(|v| v.as_i64()).unwrap_or(0), g(r, "name"), g(r, "code"), g(r, "readability")),
-                None => "base queue empty: dcp next --deep".into(),
-            };
-            out.push(Obligation::new("match", t, format!("{below} of {} functions below byte + readable", grades.len()), ev, "dcp next", ""));
-        }
-    }
-    Ok(out)
-}
-
-/// Every open obligation of the current target, in order (the project-wide ones included).
-fn compute(c: &Ctx, work: bool) -> Result<Vec<Obligation>> {
-    let mut out = setup_obligations(c)?;
-    if work {
-        out.extend(work_obligations(c)?);
-    }
-    Ok(out)
-}
-
-fn phase(obls: &[Obligation]) -> &'static str {
-    if obls.iter().any(|o| o.gate()) {
-        "setup"
-    } else if obls.iter().any(|o| o.id == "layout") {
-        "layout"
-    } else if obls.iter().any(|o| o.id == "match") {
-        "match"
-    } else {
-        "done"
-    }
-}
-
-// ------------------------------------------------------------------------------------------------ status
-
-static WORDSEP: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
-    // textwrap.TextWrapper.wordsep_re (break_on_hyphens): whitespace, an em-dash between words, a word possibly
-    // hyphenated
-    let (wp, lt) = (r#"[\w!"'&.,?]"#, r"[^\d\W]");
-    fancy_regex::Regex::new(&format!(
-        r"( +|(?<={wp})-{{2,}}(?=\w)|[^ ]+?(?:-(?:(?<={lt}{lt}-)|(?<={lt}-{lt}-))(?={lt}-?{lt})|(?= |$)|(?<={wp})(?=-{{2,}}\w)))"
-    )).unwrap()
-});
-
-/// textwrap.fill(text, width, initial_indent=first, subsequent_indent=spaces as wide): the lines.
-pub fn fill(text: &str, width: usize, first: &str) -> Vec<String> {
-    let text: String = text.chars().map(|c| if matches!(c, '\t' | '\n' | '\x0b' | '\x0c' | '\r') { ' ' } else { c }).collect();
-    let mut chunks: Vec<String> = vec![];
-    let mut at = 0;
-    for m in WORDSEP.find_iter(&text).flatten() {
-        if m.start() > at {
-            chunks.push(text[at..m.start()].to_string());
-        }
-        if !m.as_str().is_empty() {
-            chunks.push(m.as_str().to_string());
-        }
-        at = m.end();
-    }
-    if at < text.len() {
-        chunks.push(text[at..].to_string());
-    }
-    let len = |s: &str| s.chars().count();
-    let rest = " ".repeat(len(first));
-    chunks.reverse();
-    let mut lines: Vec<String> = vec![];
-    while !chunks.is_empty() {
-        let mut cur: Vec<String> = vec![];
-        let mut cur_len = 0;
-        let indent = if lines.is_empty() { first } else { rest.as_str() };
-        let w = width.saturating_sub(len(indent));
-        if chunks.last().is_some_and(|c| c.trim().is_empty()) && !lines.is_empty() {
-            chunks.pop();
-        }
-        while let Some(c) = chunks.last() {
-            let l = len(c);
-            if cur_len + l > w {
-                break;
-            }
-            cur_len += l;
-            cur.push(chunks.pop().unwrap());
-        }
-        if chunks.last().is_some_and(|c| len(c) > w) {
-            // _handle_long_word: break it, after the last hyphen that fits when there is one
-            let space_left = if w < 1 { 1 } else { w - cur_len };
-            let chunk: Vec<char> = chunks.last().unwrap().chars().collect();
-            let mut end = space_left;
-            if chunk.len() > space_left {
-                if let Some(h) = chunk[..space_left.min(chunk.len())].iter().rposition(|&c| c == '-') {
-                    if h > 0 && chunk[..h].iter().any(|&c| c != '-') {
-                        end = h + 1;
-                    }
-                }
-            }
-            let end = end.min(chunk.len());
-            cur.push(chunk[..end].iter().collect());
-            *chunks.last_mut().unwrap() = chunk[end..].iter().collect();
-            if chunks.last().is_some_and(|c| c.is_empty()) {
-                chunks.pop();
-            }
-        }
-        if cur.last().is_some_and(|c| c.trim().is_empty()) {
-            cur.pop();
-        }
-        if !cur.is_empty() {
-            lines.push(format!("{indent}{}", cur.concat()));
-        }
-    }
-    lines
-}
-
-/// One labelled detail line of a step, wrapped under its own column (`need`, `seen`, `run`, ...).
-fn detail(out: &mut Vec<String>, label: &str, text: &str) {
-    out.extend(fill(text, WRAP, &format!("{DETAIL}{label:<6}")));
-}
-
-/// The status of one target. Human output: the phase, whether the gate is blocked, then one numbered step per open
-/// obligation (target, what is missing, the evidence, the command that resolves it), and a `next:` line for the
-/// first one to do. `shown`: ids of project-wide obligations already printed (multi-target output prints them
-/// once), extended. `as_json`: the records of the output contract instead.
-fn status(c: &Ctx, shown: &mut Vec<String>, work: bool, as_json: bool) -> Result<Vec<String>> {
-    let p = c.p;
-    let obls = compute(c, work)?;
-    let was_shown = shown.clone();
-    let rows: Vec<&Obligation> = obls.iter().filter(|o| !(o.target.is_none() && was_shown.contains(&o.id))).collect();
-    let mut out = vec![];
-    if as_json {
-        out.push(json_line(&[("status", J::S(p.target_name.clone())), ("phase", J::S(phase(&obls).into())), ("open", J::I(obls.len() as i64))]));
-        for o in &rows {
-            out.push(o.json());
-            if o.target.is_none() {
-                shown.push(o.id.clone());
-            }
-        }
-        return Ok(out);
-    }
-    let waiting = obls.iter().filter(|o| !o.waits.is_empty()).count();
-    let gates = obls.iter().filter(|o| o.gate()).count();
-    out.push(format!("dcp status: {}", p.target_name));
-    out.push(format!("  phase  {}", phase(&obls)));
-    out.push(format!("  open   {}{}", obls.len(),
-                     if waiting > 0 { format!(" ({} to do now, {waiting} waiting)", obls.len() - waiting) } else { String::new() }));
-    out.push(format!("  gate   {}", if gates > 0 {
-        format!("blocked by {gates} open obligation{} (dcp session start and dcp check fail)", if gates != 1 { "s" } else { "" })
-    } else {
-        "clear".to_string()
-    }));
-    let hidden: Vec<&str> = obls.iter().filter(|o| o.target.is_none() && was_shown.contains(&o.id)).map(|o| o.id.as_str()).collect();
-    if !hidden.is_empty() {
-        out.push(format!("  also   {} (project-wide, printed above)", hidden.join(", ")));
-    }
-    if obls.is_empty() {
-        out.push(String::new());
-        out.push("nothing open: every decision is declared and every function is byte + readable".into());
-        return Ok(out);
-    }
-    out.push(String::new());
-    for (i, o) in rows.iter().enumerate() {
-        let tgt = match &o.target {
-            None => "every target".to_string(),
-            Some(t) => format!("target {t}"),
-        };
-        out.push(format!("{:>2}. {:<18} {tgt}", i + 1, o.id));
-        detail(&mut out, "need", &o.missing);
-        if !o.waits.is_empty() {
-            detail(&mut out, "wait", &format!("on {}: declare that first", o.waits));
-        } else {
-            if !o.evidence.is_empty() {
-                detail(&mut out, "seen", &o.evidence);
-            }
-            let cmds: Vec<&str> = o.resolve.split("; ").collect();
-            detail(&mut out, "run", cmds[0]);
-            for cmd in &cmds[1..] {
-                detail(&mut out, "then", cmd);
-            }
-        }
-        out.push(String::new());
-        if o.target.is_none() {
-            shown.push(o.id.clone());
-        }
-    }
-    if let Some(n) = rows.iter().find(|o| o.waits.is_empty()) {
-        out.push(format!("next: {}", n.resolve.split("; ").next().unwrap_or("")));
-    } else if !rows.is_empty() {
-        let w: std::collections::BTreeSet<&str> = rows.iter().map(|o| o.waits.as_str()).collect();
-        out.push(format!("next: waiting for {}", w.into_iter().collect::<Vec<_>>().join(", ")));
-    } else {
-        out.push("next: see the project-wide obligations above".into());
-    }
-    Ok(out)
-}
-
-/// The status lines of one target (`dcp status`; other commands print them as their tail after an empty line) and
-/// the project-wide obligation ids shown so far (`shown` extended).
-pub fn decide_status(p: &crate::project::Project, shown: Vec<String>, work: bool, as_json: bool) -> Result<(Vec<String>, Vec<String>)> {
+/// The open obligations of the current target (the project-wide ones included) as findings: (severity, check id,
+/// message).
+pub fn obligation_findings(p: &Project) -> Result<Vec<(String, String, String)>> {
     let c = Ctx::new(p)?;
-    let mut shown = shown;
-    let lines = status(&c, &mut shown, work, as_json)?;
-    Ok((lines, shown))
+    Ok(setup_obligations(&c)?.iter().map(Obligation::finding).collect())
 }
 
-/// The open toolchain and libs obligations of the current target (the session and check gate), as records.
+/// The obligations still open after a declaration: a count line, then one finding line each (as `dcp findings`
+/// prints them).
+fn open_lines(c: &Ctx) -> Result<Vec<String>> {
+    let fs: Vec<(String, String, String)> = setup_obligations(c)?.iter().map(Obligation::finding).collect();
+    let mut out = vec![format!("obligations open={}", fs.len())];
+    out.extend(fs.iter().map(|(sev, check, msg)| format!("  {sev}  obligation  {check}  {msg}")));
+    Ok(out)
+}
+
+/// The open toolchain and libs obligations of the current target (the check gate), as records.
 pub fn decide_gate(p: &crate::project::Project) -> Result<Vec<String>> {
     gate_records(p)
 }
@@ -886,8 +655,7 @@ pub fn decide_toolchain_after(p: &crate::project::Project, root: Option<String>)
         out.push(format!("C.toolchain: {}", if bad.is_empty() { "ok".into() } else { format!("{} error(s)", bad.len()) }));
         out.extend(bad.iter().map(|m| format!("  {m}")));
     }
-    out.push(String::new());
-    out.extend(status(&c, &mut vec![], true, false)?);
+    out.extend(open_lines(&c)?);
     Ok((out, if bad.is_empty() { 0 } else { 1 }))
 }
 
@@ -927,8 +695,8 @@ pub fn decide_libs_after(p: &crate::project::Project) -> Result<Vec<String>> {
         *per.entry(lib.as_str()).or_default() += 1;
     }
     let placed: Vec<String> = per.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    let mut out = vec![format!("  placed: {}  (S.crt.code)", if placed.is_empty() { "nothing".into() } else { placed.join("  ") }), String::new()];
-    out.extend(status(&c, &mut vec![], true, false)?);
+    let mut out = vec![format!("  placed: {}  (S.crt.code)", if placed.is_empty() { "nothing".into() } else { placed.join("  ") })];
+    out.extend(open_lines(&c)?);
     Ok(out)
 }
 
@@ -969,25 +737,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wraps_like_textwrap() {
-        let first = "    seen  ";
-        let text = "installs found: C:/VC/Studio-6.0 (cl 12.00.8804 c2 12.00.9782 link 6.00.8447; makes a Rich linker (8447)); \
-                    C:/VC/Studio-6.0-SP5PP (cl 12.00.8804 c2 13.00.9044 link 6.00.8447; makes a Rich compiler (9044) and a Rich linker (8447))";
-        assert_eq!(fill(text, 100, first), [
-            "    seen  installs found: C:/VC/Studio-6.0 (cl 12.00.8804 c2 12.00.9782 link 6.00.8447; makes a Rich",
-            "          linker (8447)); C:/VC/Studio-6.0-SP5PP (cl 12.00.8804 c2 13.00.9044 link 6.00.8447; makes",
-            "          a Rich compiler (9044) and a Rich linker (8447))",
-        ]);
-        // hyphenated words break after a hyphen between letters; a word longer than the line breaks anywhere
-        assert_eq!(fill("aaaa bbbb-cccc", 12, ""), ["aaaa bbbb-", "cccc"]);
-        assert_eq!(fill("abcdefghij", 4, ""), ["abcd", "efgh", "ij"]);
-        assert_eq!(fill("ab-cdefgh", 5, ""), ["ab-cd", "efgh"]);
-        assert_eq!(fill("x  y -- z --w a--b see-saw-it", 6, ""), ["x  y", "-- z", "--w a", "--b", "see-", "saw-it"]);
-        assert_eq!(fill("one two", 3, ""), ["one", "two"]);
-        assert!(fill("", 10, "x").is_empty());
-    }
-
-    #[test]
     fn pieces() {
         assert_eq!(utc_date(0x3f7a8411), "2003-10-01");
         assert_eq!(utc_date(0), "1970-01-01");
@@ -997,6 +746,5 @@ mod tests {
         assert_eq!(parse_pairs(&["a=1".into(), "b = 2".into(), "a=3".into()], &["a", "b"]).unwrap(), [("a".to_string(), "3".to_string()), ("b".into(), "2".into())]);
         assert_eq!(parse_pairs(&["x".into()], &["a"]).unwrap_err(), "'x' is not KEY=VALUE (keys: a)");
         assert_eq!(parse_pairs(&["c=1".into()], &["a", "b"]).unwrap_err(), "unknown key 'c' (keys: a, b)");
-        assert_eq!(json_line(&[("a", J::S("é\"".into())), ("b", J::I(3)), ("c", J::Null)]), r#"{"a": "\u00e9\"", "b": 3, "c": null}"#);
     }
 }

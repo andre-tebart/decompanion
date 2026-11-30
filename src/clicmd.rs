@@ -1,6 +1,6 @@
 //! The read side of the commands (the CLI refreshes the rules first, then prints these lines): the
-//! setup report, why, facts, conflicts, rules, map, the build summary, fn, target list, decl add, layout next /
-//! units / unit propose. One record per line, key=value tokens, addresses 0x%08x, intervals lo..hi (hi
+//! setup report, why, facts, conflicts, rules, map, the build summary, fn, target list, decl add, layout units /
+//! unit propose. One record per line, key=value tokens, addresses 0x%08x, intervals lo..hi (hi
 //! exclusive), sorted by address, counts before lists; --json gives the same records as JSON lines.
 
 use crate::error::{Error, Result};
@@ -62,7 +62,7 @@ pub fn parse_addr(s: &str) -> Result<i64, String> {
     Ok(if neg { -v } else { v })
 }
 
-fn parse_range(s: &str) -> Result<(i64, i64), String> {
+pub(crate) fn parse_range(s: &str) -> Result<(i64, i64), String> {
     match s.split_once("..") {
         Some((a, b)) => Ok((parse_addr(a)?, parse_addr(b)?)),
         None => parse_addr(s).map(|a| (a, a + 1)),
@@ -131,7 +131,9 @@ type FindingRow = (String, String, i64, i64, String, String, String);
 
 /// One finding: severity, category, check, range, message, the producers of its two sides.
 pub fn finding_line(c: &FindingRow) -> String {
-    let mut out = format!("{}  {}  {}  {}  {}", c.0, crate::registry::category(&c.1), c.1, fmt_range(c.2, c.3), c.4);
+    // an obligation has no address: `-`
+    let at = if c.2 == 0 && c.3 == 0 { "-".to_string() } else { fmt_range(c.2, c.3) };
+    let mut out = format!("{}  {}  {}  {at}  {}", c.0, crate::registry::category(&c.1), c.1, c.4);
     if !c.5.is_empty() {
         out += &format!("  a={}", c.5);
     }
@@ -344,7 +346,7 @@ fn get(r: &[(String, J)], k: &str) -> J {
 /// analyzer has (and where they lie), the game-code starts only we have, L9 (an analyzer's function spanning one of
 /// our starts).
 fn analyzer_lines(p: &Project, db: &str, verbose: bool, out: &mut Vec<String>) -> Result<()> {
-    let v = crate::session::view_of(p)?;
+    let v = crate::layoutview::view_of(p)?;
     let mut ents: BTreeMap<i64, Value> = BTreeMap::new();
     for e in with_db(db, |c| crate::names::draft_values(c))? {
         if let Some(a) = e.get("start").and_then(|x| x.as_i64()) {
@@ -782,7 +784,15 @@ pub fn role_name(kind: &str) -> &'static str {
 pub fn findings_command(p: &crate::project::Project, category: Option<crate::registry::Category>, severity: Option<String>, json: bool,
                         function: Option<&str>) -> Result<(Vec<String>, Option<String>, i32)> {
     let db = opened(p)?;
-    let all = findings(&db, severity)?;
+    let mut all = findings(&db, severity.clone())?;
+    // the open setup decisions (decide.rs), computed on every call: the category obligation
+    if category.is_none_or(|c| c == crate::registry::Category::Obligation) && function.is_none() {
+        for (sev, check, msg) in crate::decide::obligation_findings(p)? {
+            if severity.as_ref().is_none_or(|s| *s == sev) {
+                all.push((sev, check, 0, 0, msg, String::new(), String::new()));
+            }
+        }
+    }
     // one function's: the findings inside its code (its slot) and the ones whose message names it
     let only = match function {
         None => None,
@@ -872,7 +882,7 @@ pub fn rules_command(p: &crate::project::Project, verbose: bool) -> Result<Vec<S
                          if needs.is_empty() { "-".into() } else { needs }, if r.inputs.is_empty() { "-".into() } else { r.inputs.join(",") },
                          if r.loader { "  loader" } else { "" }));
         if !waits.is_empty() {
-            out.push(format!("    waiting: {}  (dcp status)", waits.join(", ")));
+            out.push(format!("    waiting: {}  (dcp findings --category obligation)", waits.join(", ")));
         }
         if verbose {
             out.extend(r.doc.split('\n').map(|l| format!("    {l}")));
@@ -926,7 +936,7 @@ pub fn build_summary(p: &crate::project::Project, compile: (i64, i64, i64, i64),
             out.push(format!("    .. and {} more", errs.len() - ERRORS_SHOWN));
         }
     }
-    let rows = crate::queues::function_grades(&db)?;
+    let rows = crate::grades::function_grades(&db)?;
     if !rows.is_empty() {
         let mut c: BTreeMap<(String, String), usize> = BTreeMap::new();
         for r in rows.iter() {
@@ -960,31 +970,6 @@ pub fn check_findings(p: &crate::project::Project, strict: bool) -> Result<(Vec<
     Ok((out, reasons))
 }
 
-/// The session gate of one target after its build (`dcp session start` / `wrap`): no open toolchain or libs
-/// obligation, no failed unit, no bug / error conflict, and (built, the toolchain installed) the full link resolves.
-/// (lines unless `quiet`, good, the link's ok (None: skipped), its undrafted externals).
-pub fn gate_target(p: &crate::project::Project, units: i64, quiet: bool) -> Result<(Vec<String>, bool, Option<bool>, Option<usize>)> {
-    let db = opened(p)?;
-    let obls = crate::decide::gate_records(p)?;
-    let builds = all(&db, "build")?;
-    let bad: Vec<String> = builds.iter().filter(|f| !f.value.get("ok").and_then(|x| x.as_bool()).unwrap_or(false)).map(|f| value_str(&f.value["tu"])).collect();
-    let errors: Vec<FindingRow> = findings(&db, None)?.into_iter().filter(|c| c.0 == "bug" || c.0 == "error").collect();
-    let link = if !builds.is_empty() && p.toolchain_available() { Some(crate::matchcmd::link_lines(p)?) } else { None };
-    let good = obls.is_empty() && bad.is_empty() && errors.is_empty() && link.as_ref().is_none_or(|l| l.1);
-    let mut out = vec![];
-    if !quiet {
-        out.push(format!("  {}", record(&[("target", s(p.target_name.clone())), ("built", Tok::I(units)), ("failed", os(Some(bad.join(",")).filter(|x| !x.is_empty()))),
-                                          ("errors", Tok::I(errors.len() as i64)),
-                                          ("link", s(match &link { None => "skipped", Some(l) if l.1 => "ok", Some(_) => "failed" })),
-                                          ("undrafted", link.as_ref().map(|l| Tok::I(l.3 as i64)).unwrap_or(Tok::No)),
-                                          ("obligations", if obls.is_empty() { Tok::No } else { Tok::I(obls.len() as i64) }), ("gate", s(if good { "ok" } else { "FAIL" }))])));
-        out.extend(obls.iter().map(|o| format!("    {o}")));
-        out.extend(errors.iter().take(10).map(|c| format!("    {}", finding_line(c))));
-        out.extend(link.iter().flat_map(|l| l.4.iter().cloned()));
-    }
-    Ok((out, good, link.as_ref().map(|l| l.1), link.as_ref().map(|l| l.3)))
-}
-
 /// The scan's L.src messages of the unit files that yield no unit (a file the scan cannot read as a unit: its
 /// functions are not where grade and fn look for them).
 pub fn no_unit_files(p: &crate::project::Project) -> Result<Vec<String>> {
@@ -1015,7 +1000,7 @@ pub fn fn_command(p: &crate::project::Project, key: &str) -> Result<Out> {
         return Ok((vec![], Some(not_found(p, format!("no function {key} in the sources (target {})", p.target_name))?), 1));
     }
     let mut out = vec![];
-    for ((file, _, unit, name, addrs, ..), (_, _, _, comment_line, _, end_line, ..)) in hits {
+    for ((file, _, unit, name, addrs, ..), (_, comment_line, _, end_line, ..)) in hits {
         let text = crate::fsmemo::read_text(&native_path(&format!("{root}/{file}"))).map_err(err)?;
         let lines: Vec<&str> = text.split('\n').collect();
         let last = if *end_line > 0 { *end_line as usize } else { lines.len() };
@@ -1106,28 +1091,9 @@ pub fn decl_conflicts(p: &crate::project::Project, by: &str) -> Result<(Vec<Stri
 
 // ------------------------------------------------------------------------------------------------ layout
 
-/// The first `count` open items of the game code from `start` (layoutview.rs next_records), as ordered records.
-fn next_records(v: &crate::layoutview::View, count: usize, start: Option<i64>) -> Result<Vec<Vec<(String, J)>>> {
-    Ok(v.next_items(count, start)?.into_iter().map(|r| {
-        let mut rec = o(vec![("addr", J::I(r.addr)), ("kind", J::S(r.kind.into())), ("size", J::I(r.size)), ("next_start", J::I(r.next_start)),
-                             ("unit", r.unit.map(J::S).unwrap_or(J::Null)), ("unit_status", r.unit_status.map(J::S).unwrap_or(J::Null)),
-                             ("analyzed", J::B(r.analyzed))]);
-        if let Some((lo, hi)) = r.extent {
-            rec.push(("extent".into(), J::R(lo, hi)));
-        }
-        let lines: Vec<J> = r.lines.into_iter().map(|(what, kv)| {
-            J::L(vec![J::S(what.into()), J::O(kv.into_iter().map(|(k, x)| (k.to_string(), lv(x))).collect())])
-        }).collect();
-        rec.push(("lines".into(), J::L(lines)));
-        rec
-    }).collect())
-}
-
 fn lv(x: crate::layoutview::LVal) -> J {
     use crate::layoutview::LVal;
     match x {
-        LVal::Null => J::Null,
-        LVal::B(b) => J::B(b),
         LVal::I(i) => J::I(i),
         LVal::S(s) => J::S(s),
         LVal::R(a, b) => J::R(a, b),
@@ -1136,46 +1102,10 @@ fn lv(x: crate::layoutview::LVal) -> J {
     }
 }
 
-/// `dcp layout next [-n N] [--start ADDR] [--json]`.
-pub fn layout_next(p: &crate::project::Project, n: usize, start: Option<String>, json: bool) -> Result<Vec<String>> {
-    opened(p)?;
-    let v = crate::session::view_of(p)?;
-    let start = start.filter(|x| !x.is_empty()).map(|x| parse_addr(&x)).transpose().map_err(value_err)?;
-    let recs = next_records(&v, n, start)?;
-    if json {
-        return Ok(recs.into_iter().map(|r| J::O(r).json()).collect());
-    }
-    let mut out = vec![];
-    if let Some((line, over)) = crate::session::session_clock(&p.root.to_string_lossy(), crate::session::MINUTES) {
-        out.push(line + if over { "  (session over: finish or revert the function in progress, then wrap up)" } else { "" });
-    }
-    let und = v.undrafted_items();
-    out.push(record(&[("target", s(p.target_name.clone())), ("game", Tok::R(v.game.0, v.game.1)), ("units", Tok::I(v.units.len() as i64)),
-                      ("undrafted_in_units", Tok::I(und.len() as i64)), ("shown", Tok::I(recs.len() as i64))]));
-    if recs.is_empty() {
-        out.push("nothing open: every function of the game code has a source".into());
-        return Ok(out);
-    }
-    for r in &recs {
-        out.push(rec_line(&["addr", "kind", "size", "next_start", "unit", "unit_status", "analyzed"].iter()
-            .map(|k| ((if *k == "addr" { "next" } else { k }).to_string(), get(r, k))).collect::<Vec<_>>()));
-        if let J::L(lines) = get(r, "lines") {
-            for l in lines {
-                if let J::L(pair) = l {
-                    if let (J::S(what), J::O(kv)) = (&pair[0], &pair[1]) {
-                        out.push(format!("  {what}  {}", rec_line(kv)));
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// `dcp layout units [-v] [--json]`: the unit table.
 pub fn layout_units(p: &crate::project::Project, verbose: bool, json: bool) -> Result<Vec<String>> {
     let db = opened(p)?;
-    let v = crate::session::view_of(p)?;
+    let v = crate::layoutview::view_of(p)?;
     let rows: Vec<Vec<(String, J)>> = v.unit_table().into_iter().map(|r| r.into_iter().map(|(k, x)| (k.to_string(), lv(x))).collect()).collect();
     if json {
         return Ok(rows.into_iter().map(|r| J::O(r).json()).collect());
@@ -1216,7 +1146,7 @@ pub fn layout_units(p: &crate::project::Project, verbose: bool, json: bool) -> R
         let mine: Vec<i64> = und.iter().copied().filter(|a| lo <= *a && *a < hi).collect();
         out.extend(mine.iter().take(8).map(|a| format!("  {}  (L2)", record(&[("undrafted", Tok::I(*a))]))));
         if mine.len() > 8 {
-            out.push(format!("  ... {} more undrafted (L2): dcp layout next --start {:#010x} -n N", mine.len() - 8, mine[8]));
+            out.push(format!("  ... {} more undrafted (L2): dcp functions --source none --range {:#010x}..{hi:#010x}", mine.len() - 8, mine[8]));
         }
         out.extend(conf.iter().filter(|c| matches!(c.1.as_str(), "L10" | "C.walk" | "M.bytes.declared") && lo <= c.2 && c.2 < hi)
             .map(|c| format!("  {}", finding_line(c))));
@@ -1252,7 +1182,7 @@ pub fn propose_command(p: &crate::project::Project, range: &str, name: &str, why
     if !UNIT.is_match(name) {
         return Ok((vec![], Some(format!("{} is not a unit name", crate::decl::quote_str(name))), 1, false));
     }
-    let v = crate::session::view_of(p)?;
+    let v = crate::layoutview::view_of(p)?;
     if let Some(b) = v.bounds.iter().find(|b| b.2 == name && b.1 == "start") {
         return Ok((vec![], Some(format!("unit {name} already starts at {:#x} ({})", b.0, b.3)), 1, false));
     }

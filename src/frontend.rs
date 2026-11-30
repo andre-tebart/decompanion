@@ -391,7 +391,7 @@ fn address_for(addrs: &[(Option<String>, u64)], target: &str, default: &str) -> 
 /// no address for is not linked into that target (plan.rs).
 fn guards(functions: &[&srcscan::FnRow], targets: &[String]) -> Vec<srcscan::ErrRow> {
     let mut out = vec![];
-    for ((file, line, _, name, addrs, unlinked, _), (_, _, _, _, _, _, ts, _)) in functions.iter().map(|f| (&f.0, &f.1)) {
+    for ((file, line, _, name, addrs, unlinked, _), (_, _, _, _, ts)) in functions.iter().map(|f| (&f.0, &f.1)) {
         if *unlinked || ts.is_empty() || addrs.iter().any(|(t, _)| t.as_ref().is_some_and(|t| !targets.contains(t))) {
             continue;
         }
@@ -602,12 +602,13 @@ mod tests {
         assert_eq!(names, ["NetOpen", "helper", "unused"]); // an __inline helper is no function
         let open = fns["NetOpen"];
         assert_eq!((open.0 .4.clone(), open.0 .2.as_str()), (vec![(None, 0x10001000)], "net"));
-        assert_eq!((open.1 .3, open.0 .1, open.1 .5), (13, 14, 17));
-        assert_eq!((open.0 .6.as_str(), open.1 .0.as_deref()), ("opens the socket", Some("the jump table differs")));
+        assert_eq!((open.1 .1, open.0 .1, open.1 .3), (13, 14, 17));
+        // an old @deep tag is no part of the description
+        assert_eq!(open.0 .6.as_str(), "opens the socket");
         let helper = fns["helper"];
         assert_eq!(helper.0 .4, vec![(Some("tiny".to_string()), 0x10001020), (Some("other".to_string()), 0x10001120)]);
-        assert!(helper.1 .2 && helper.0 .6 == "a helper on two lines" && helper.1 .3 == 24);
-        assert!(fns["unused"].0 .5 && fns["unused"].0 .4.is_empty() && !fns["unused"].1 .4 && !open.1 .4);
+        assert!(helper.1 .0 && helper.0 .6 == "a helper on two lines" && helper.1 .1 == 24);
+        assert!(fns["unused"].0 .5 && fns["unused"].0 .4.is_empty() && !fns["unused"].1 .2 && !open.1 .2);
         let data: HashMap<(&str, &str), &srcscan::DataRow> = sc.parts.iter().flat_map(|p| p.data.iter()).map(|d| ((d.3.as_str(), d.4.as_str()), d)).collect();
         assert_eq!(data[&("counter", "def")].5, vec![(None, 0x10002000)]);
         assert_eq!((data[&("a", "extern")].5.clone(), data[&("b", "extern")].5.clone()), (vec![(None, 0x10002004)], vec![(None, 0x10002008)]));

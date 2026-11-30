@@ -1,25 +1,23 @@
 //! `dcp init DIR TARGET`: create a project around one binary; `dcp target add`: another binary of the same source
-//! tree; `dcp skills install`.
+//! tree.
 //!
 //! The project is a git repository of its own; the `dcp` on PATH works on it. It holds the typed state (sources,
 //! decl/, decompanion.toml, names.log, claims.log, ledger/grades.tsv) and nothing derived (build/ is ignored). The
 //! original binary is referenced by path and pinned by sha256; it is never copied into the repository (a PE32
 //! image of an x86 machine). Init declares nothing: the toolchain, the library archives and the analyzer are
-//! obligations (decide.rs) that `dcp status` names with their evidence once `dcp setup` ran, resolved by `dcp
-//! toolchain declare`, `dcp libs declare` and `dcp analyzer declare`, each with a reason. The [analyzer] table holds
-//! the Ghidra installation this machine has until it is confirmed. The decompanion skills
-//! (skills/ of the decompanion repository) are installed into .claude/skills/ (`dcp skills install` updates them in
-//! an existing project).
+//! obligations (decide.rs): findings of the category `obligation` with their evidence once `dcp setup` ran, resolved
+//! by `dcp toolchain declare`, `dcp libs declare` and `dcp analyzer declare`, each with a reason. The [analyzer]
+//! table holds the Ghidra installation this machine has until it is confirmed.
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::project::{is_identifier, CONFIG_NAME};
 use std::path::{Path, PathBuf};
 
 const CONFIG: &str = r#"# decompanion project: {name}
 # Everything here is typed state; `dcp` derives the rest into build/ (ignored).
 #
-# Init declares nothing. Every decision of the decompilation is an obligation `dcp status` names when it is due,
-# with the evidence and the command that resolves it: `dcp toolchain declare compiler=... linker=... root=...
+# Init declares nothing. Every decision of the setup is an obligation `dcp findings --category obligation` names
+# when it is due, with the evidence and the command that declares it: `dcp toolchain declare compiler=... linker=... root=...
 # cflags=... --why "..."`, `dcp libs declare ARCHIVE... --why "..."`, `dcp analyzer declare ... --why "..."`.
 # The declarations land here with their reasons (reason.<key> = "...").
 
@@ -46,6 +44,7 @@ const GITATTRIBUTES: &str = "# LF and UTF-8 (no BOM) everywhere: the store hashe
 # append-only logs: keep both sides' additions
 names.log merge=union
 claims.log merge=union
+ledger/journal.tsv merge=union
 # the grade baseline is promoted on main only
 ledger/grades.tsv merge=ours
 ";
@@ -104,28 +103,6 @@ fn analyzer_lines() -> Vec<String> {
     out
 }
 
-mod shipped {
-    include!(concat!(env!("OUT_DIR"), "/skills.rs"));
-}
-
-/// Copy the shipped skills (skills/<name>/... of the decompanion repository, built into the core: build.rs) into
-/// <root>/.claude/skills/; the paths written (relative, posix). An unchanged file is not written again unless
-/// `force`.
-pub fn install_skills(root: &Path, force: bool) -> std::io::Result<Vec<String>> {
-    let mut out = vec![];
-    for (rel, data) in shipped::SKILLS {
-        let to = format!(".claude/skills/{rel}");
-        let dst = root.join(&to);
-        if !force && std::fs::read(&dst).is_ok_and(|old| old == *data) {
-            continue;
-        }
-        std::fs::create_dir_all(dst.parent().unwrap())?;
-        std::fs::write(&dst, data)?;
-        out.push(to);
-    }
-    Ok(out)
-}
-
 fn io(e: std::io::Error) -> String {
     e.to_string()
 }
@@ -138,7 +115,7 @@ fn init(dir: &str, target: &str, name: Option<String>) -> Result<Vec<String>, St
     }
     let name = name.unwrap_or_else(|| dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     let sha = open_target(&target)?;
-    for sub in ["decl", "src", "include", "ledger", "notes", ".claude/skills"] {
+    for sub in ["decl", "src", "include", "ledger", "notes"] {
         std::fs::create_dir_all(dir.join(sub)).map_err(io)?;
     }
     let dir = resolve(&dir);
@@ -156,7 +133,7 @@ fn init(dir: &str, target: &str, name: Option<String>) -> Result<Vec<String>, St
         ("names.log", String::new()),
         ("claims.log", String::new()),
         ("ledger/grades.tsv", String::new()),
-        ("README.md", format!("# {name}\n\nA decompanion target project for `{target_file}`. Run `dcp setup`, then follow `dcp status`.\n")),
+        ("README.md", format!("# {name}\n\nA decompanion target project for `{target_file}`. Run `dcp setup`; `dcp findings --category obligation` names the open declarations, `dcp progress` the state.\n")),
     ];
     for (rel, text) in &files {
         let p = dir.join(rel);
@@ -170,17 +147,11 @@ fn init(dir: &str, target: &str, name: Option<String>) -> Result<Vec<String>, St
             return Err(format!("git init failed in {}", dir.display()));
         }
     }
-    let skills = install_skills(&dir, false).map_err(io)?;
-    let mut out = vec![
+    let out = vec![
         format!("initialised {} for {target_file} (sha256 {})", dir.display(), &sha[..16]),
-        "  declared: nothing (toolchain, libraries, analyzer: the obligations of dcp status)".to_string(),
+        "  declared: nothing (toolchain, libraries, analyzer: the obligation findings of dcp setup)".to_string(),
         format!("  analyzer (to confirm): {}", analyzer.iter().filter(|l| !l.starts_with('#')).cloned().collect::<Vec<_>>().join("  ")),
     ];
-    if !skills.is_empty() {
-        let names: std::collections::BTreeSet<&str> = skills.iter().filter_map(|x| x.split('/').nth(2)).collect();
-        out.push(format!("  skills: {} in .claude/skills/ (dcp skills install updates them)", names.into_iter().collect::<Vec<_>>().join(", ")));
-    }
-    out.push("next: cd there, dcp setup (it prints the open obligations; dcp status repeats them)".into());
     Ok(out)
 }
 
@@ -192,7 +163,6 @@ pub fn init_project(dir: &str, target: &str, name: Option<String>) -> (Vec<Strin
     }
 }
 
-/// `dcp skills install`: the paths written.
 fn add(root: &str, name: &str, path: &str) -> Result<Vec<String>, String> {
     let cfg_path = Path::new(root).join(CONFIG_NAME);
     let text = crate::fsmemo::read_text(&cfg_path.to_string_lossy()).map_err(io)?;
@@ -256,10 +226,6 @@ pub fn target_add(root: &str, name: &str, path: &str) -> (Vec<String>, Option<St
         Ok(lines) => (lines, None),
         Err(e) => (vec![], Some(e)),
     }
-}
-
-pub fn skills_install(root: &str, force: bool) -> Result<Vec<String>> {
-    install_skills(Path::new(root), force).map_err(|e| Error::os(e.to_string()))
 }
 
 #[cfg(test)]

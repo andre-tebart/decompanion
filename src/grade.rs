@@ -524,13 +524,10 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
                                  (at least half the original's size)"));
             }
         }
-        let has = |k: &str| v.get(k).is_some_and(|x| !x.is_null());
-        // a stray @stuck (no longer a tag: dcp migrate stuck) is read as the @deep it becomes, and is an M2 error below
-        let tag = if has("deep") || has("stuck") { "deep" } else if has("hard") { "hard" } else { "" };
         // the experiment: its outcome, what failed (B1..B3), the distance; the calls the consistency convention
         // (M7) finds without a declaration belong to it, not to readability
         let mut e = json!({"of": "function", "name": v["symbol"], "unit": v["unit"], "file": v["file"], "comment": comment,
-                           "outcome": r.code, "tag": tag, "failing": r.why, "dist": r.dist});
+                           "outcome": r.code, "failing": r.why, "dist": r.dist});
         if r.hunks.as_object().is_some_and(|h| !h.is_empty()) {
             e["hunks"] = r.hunks.clone();
         }
@@ -550,20 +547,6 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
                 e["proven"] = json!(best);
                 raised.entry(unit.clone()).or_default().push((s.lo, name.to_string(), r.code.clone(), best.to_string()));
             }
-        }
-        let levels: Vec<&str> = ["deep", "hard"].into_iter().filter(|k| has(k)).collect();
-        if has("stuck") {
-            out.finding("error", "M2", s.lo, s.lo + 1, format!("{name}: carries a @stuck tag, which is no longer a level (a deep item is worked until it \
-                                                                 is byte): `dcp migrate stuck` turns it into @deep, its reason kept"), &s.by);
-        } else if levels.len() > 1 {
-            out.finding("error", "M2", s.lo, s.lo + 1, format!("{name}: carries more than one level tag (@{})", levels.join(", @")), &s.by);
-        } else if sensitive {
-            // a byte reached through the declaration set proves nothing about the source: the tag stays
-        } else if !tag.is_empty() && r.code == "byte" && q == "readable" {
-            out.finding("warn", "M2.stale", s.lo, s.lo + 1, format!("{name}: byte + readable, its @{tag} tag is stale (dcp build clears it)"), &s.by);
-        } else if tag == "hard" && r.code != "draft" && q == "readable" {
-            // @hard is base work for a stronger worker: shape + readable ends it
-            out.finding("warn", "M2.stale", s.lo, s.lo + 1, format!("{name}: {} + readable, its @hard tag is stale (dcp build clears it)", r.code), &s.by);
         }
         // a passing byte experiment reproduces; anything less rests on the address comment
         out.claim(s.lo, s.lo + 1, "experiment", e, if r.code == "byte" { REPRODUCED } else { DECLARED });

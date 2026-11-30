@@ -316,7 +316,7 @@ fn leading_directives(t: &str) -> (Vec<&str>, &str) {
     }
 }
 
-/// A whole-function variant with the function's own address comment (its description and @deep note) in place of
+/// A whole-function variant with the function's own address comment (its description and notes) in place of
 /// the variant's first comment, or before the variant when it has none: the comment is not what `dcp try` compiles,
 /// and a function without its address comment leaves the grades. The white space between the comment and the
 /// function stays as the source has it (a blank line, or none). Preprocessor lines the variant has before its
@@ -409,7 +409,7 @@ pub(crate) fn short_hash(key: &(Vec<u8>, Vec<(u32, String)>)) -> String {
 /// `--apply`: the variant written into the unit's file in place of the function's lines comment..end (from 1), every
 /// other byte of the file as it was (edit::read_src / edit::write: a Latin-1 byte of another function's string once
 /// came back as U+FFFD, and that function fell). A whole-function variant's first comment only marks its text as the
-/// whole function: the function keeps its own address comment (its description and its @deep note). (the function's
+/// whole function: the function keeps its own address comment (its description and its notes). (the function's
 /// text, its new text)
 pub(crate) fn apply_to_file(path: &str, comment: i64, end: i64, edit: &Edit) -> std::result::Result<(String, String), String> {
     let text = crate::edit::read_src(path).map_err(|e| format!("{path}: {e}"))?;
@@ -440,7 +440,7 @@ pub fn try_command(p: &Project, name: &str, file: Option<&str>, move_line: Optio
     let fail = |e: String| -> Result<(Vec<String>, i32)> { Ok((vec![record(&[("name", s(name)), ("error", s(&e))])], 1)) };
     let root = p.root.to_string_lossy().into_owned();
     let db = p.store_path();
-    let rows = crate::queues::function_grades(&db)?;
+    let rows = crate::grades::function_grades(&db)?;
     let Some(row) = rows.iter().find(|r| r["name"].as_str() == Some(name)) else { return fail(format!("no graded function {name} (dcp build first)")) };
     let (a, unit, built) = (row["addr"].as_i64().unwrap_or(0), row["unit"].as_str().unwrap_or("").to_string(), row["code"].as_str().unwrap_or("").to_string());
     let plan = crate::plan::plan(p).map_err(err)?;
@@ -656,7 +656,7 @@ mod tests {
         assert!(parse("junk\n### a\nx\n").is_err());
         assert!(parse("### a\n\n### b\nx\n").is_err());
         assert!(parse("### a\n<<<\nx\n>>>\n").is_err());
-        // --apply of a whole function keeps the function's address comment (its description and @deep note)
+        // --apply of a whole function keeps the function's address comment (its description and notes)
         let own = "/* 0x1, adds @deep round 3: shape\n   prior: round 1 */\nint f(void) { return 1; }";
         assert_eq!(keep_comment(own, "/* 0x1 */\nint f(void) { return 2; }"), "/* 0x1, adds @deep round 3: shape\n   prior: round 1 */\nint f(void) { return 2; }");
         // a variant without a comment: the function's own comment stays before it

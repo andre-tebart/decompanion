@@ -9,7 +9,7 @@
 pub(crate) const CORE_HASH: &str = env!("DCP_CORE_HASH");
 
 mod analyzers;
-mod attempts;
+mod journal;
 mod cause;
 mod answers;
 mod asmcmd;
@@ -66,14 +66,14 @@ mod plan;
 mod probe;
 mod project;
 mod storedb;
-mod queues;
+mod grades;
+mod query;
 mod readability;
 mod registry;
 mod rename;
 mod rules;
 mod run;
 mod debugger;
-mod session;
 mod setup;
 mod srcscan;
 mod store;

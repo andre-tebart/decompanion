@@ -75,7 +75,7 @@ pub fn units(root: &str, scan: &frontend::Scan, target: &str, default: &str, nam
         // is in the list without an address: not linked into this target
         let fns: Vec<(Option<i64>, String)> = fs.iter().filter_map(|f| {
             let a = address_for(&f.0 .4, target, default);
-            let held = f.1 .6.is_empty() || f.1 .6.iter().any(|t| t == target);
+            let held = f.1 .4.is_empty() || f.1 .4.iter().any(|t| t == target);
             (a.is_some() || f.0 .5 || (!f.0 .4.is_empty() && held)).then(|| (a, f.0 .3.clone()))
         }).collect();
         let addressed_anywhere = fs.iter().any(|f| !f.0 .4.is_empty());

@@ -300,7 +300,7 @@ fn view_units(p: &crate::project::Project) -> Result<Vec<String>> {
 
 /// ({function address: code grade}, the number of bug / error conflicts).
 fn byte_state(db: &str) -> Result<(BTreeMap<i64, Option<String>>, usize)> {
-    let grades = crate::queues::function_grades(db)?.iter().cloned()
+    let grades = crate::grades::function_grades(db)?.iter().cloned()
         .filter_map(|r| Some((r.get("addr")?.as_i64()?, r.get("code").and_then(|c| c.as_str()).map(|c| c.to_string())))).collect();
     let errors = crate::storedb::st_findings(db, None, None)?.iter().filter(|c| c.0 == "bug" || c.0 == "error").count();
     Ok((grades, errors))
@@ -586,11 +586,11 @@ fn plan_split(root: &str, unit: &str, at: i64, new: &str, target: &str, lead: &s
     let mut fns: Vec<Chunk> = vec![];
     for f in sc.functions().filter(|f| f.0 .0 == rel) {
         let addr = f.0 .4.iter().find(|(t, _)| t.as_deref().is_none_or(|t| t == target)).map(|x| x.1 as i64);
-        let (c, e) = (f.1 .3, f.1 .5);
+        let (c, e) = (f.1 .1, f.1 .3);
         if e <= 0 || c <= 0 {
             return Err(format!("{rel}:{}: function {} has no end in the file", f.0 .1, f.0 .3));
         }
-        fns.push(Chunk { addr, name: f.0 .3.clone(), lo: (c - 1) as usize, hi: (e as usize).min(lines.len()), def_line: f.0 .1, stat: f.1 .4 });
+        fns.push(Chunk { addr, name: f.0 .3.clone(), lo: (c - 1) as usize, hi: (e as usize).min(lines.len()), def_line: f.0 .1, stat: f.1 .2 });
     }
     fns.sort_by_key(|c| c.lo);
     let (moved, kept): (Vec<&Chunk>, Vec<&Chunk>) = fns.iter().partition(|c| c.addr.is_some_and(|a| (a >= at) != front));

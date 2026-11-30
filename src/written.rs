@@ -1,4 +1,4 @@
-//! The unit files dcp itself rewrote (edit::write: dcp try --apply, dcp note, dcp escalate, dcp unit split / move,
+//! The unit files dcp itself rewrote (edit::write: dcp try --apply, dcp migrate journal, dcp unit split / move,
 //! dcp rename, dcp headers --write ...), so that a build which sees a function of such a unit fall says so loudly: a
 //! dcp writer must change only what it names, and a fall elsewhere in the unit is a dcp bug (a lossy read once made
 //! a Latin-1 byte of another function's string U+FFFD, and the function fell shape -> draft with nothing but the
@@ -76,7 +76,7 @@ fn unit_of(db: &str, rel: &str) -> Option<(String, String)> {
 
 /// {addr: [name, code, readability]} of a unit's functions in a store.
 fn grades(db: &str, unit: &str) -> Map<String, Value> {
-    let rows = crate::queues::function_grades(db).map(|r| r.to_vec()).unwrap_or_default();
+    let rows = crate::grades::function_grades(db).map(|r| r.to_vec()).unwrap_or_default();
     let s = |r: &Map<String, Value>, k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     rows.iter().filter(|r| s(r, "unit") == unit)
         .map(|r| (format!("{:#010x}", r["addr"].as_i64().unwrap_or(0)), json!([s(r, "name"), s(r, "code"), s(r, "readability")]))).collect()
@@ -155,7 +155,7 @@ pub fn falls(root: &Path, target: &str, db: &str) -> Vec<String> {
                 Some(a) => (a[1].as_str().unwrap_or("").to_string(), a[2].as_str().unwrap_or("").to_string()),
                 None => ("none".to_string(), "none".to_string()),
             };
-            if crate::queues::at_least(&ncode, &nrd, &format!("{code}+{rd}")) {
+            if crate::grades::at_least(&ncode, &nrd, &format!("{code}+{rd}")) {
                 continue;
             }
             out.push(format!("WARNING: {addr} {name} fell {code}+{rd} -> {ncode}+{nrd} in {rel}, whose only change since its last compile was \

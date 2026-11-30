@@ -1,13 +1,13 @@
-//! The guided decisions (decide.rs): `dcp init` declares nothing, `dcp setup` and `dcp status` name the open
-//! obligations in order, the declarations refuse a missing reason, the rules waiting on a declaration run once it is
-//! made, and an open toolchain or libs obligation fails `dcp session start`.
+//! The decisions (decide.rs): `dcp init` declares nothing, `dcp setup` and `dcp findings --category obligation` name
+//! the open obligations in order, the declarations refuse a missing reason, the rules waiting on a declaration run
+//! once it is made, and an open toolchain or libs obligation fails `dcp check`.
 
 use super::*;
 use serde_json::{json, Value};
 
-/// The ids of the numbered steps of the guided status view.
+/// The ids of the obligation findings an output lists, in order.
 fn obligations(out: &str) -> Vec<String> {
-    let re = regex::Regex::new(r"^\s*\d+\.\s+(\S+)").unwrap();
+    let re = regex::Regex::new(r"\bobligation\s+O\.(\S+)").unwrap();
     out.lines().filter_map(|l| re.captures(l).map(|c| c[1].to_string())).collect()
 }
 
@@ -42,38 +42,39 @@ fn init_writes_no_decision() {
 }
 
 #[test]
-fn status_after_setup_lists_the_toolchain_obligations() {
+fn setup_lists_the_toolchain_obligations() {
     let f = fresh();
     let (code, out) = dcp(&f, &["setup", "--no-analyzer"]);
     assert_eq!(code, 0, "{out}");
-    let tail = &out[out.find("dcp status: t").unwrap()..];
-    assert!(tail.contains("phase  setup") && tail.contains("open   7 (6 to do now, 1 waiting)"), "{tail}");
-    assert_eq!(obligations(tail), ["toolchain.compiler", "toolchain.linker", "toolchain.root", "toolchain.cflags", "libs.archives", "analyzer", "layout"]);
-    assert!(flat(tail).contains("Rich compilers cl 12.00.8047 x5, cl 12.00.9044 x3; built"), "{tail}");
-    assert!(tail.contains("5. libs.archives      target t") && tail.contains("wait  on toolchain.root: declare that first"), "{tail}");
-    assert!(tail.contains("next: dcp toolchain declare compiler="), "{tail}");
-    let (code, again) = dcp(&f, &["status"]);
-    assert!(code == 0 && obligations(&again) == obligations(tail));
+    assert_eq!(obligations(&out), ["toolchain.compiler", "toolchain.linker", "toolchain.root", "toolchain.cflags", "libs.archives", "analyzer"]);
+    assert!(flat(&out).contains("Rich compilers cl 12.00.8047 x5, cl 12.00.9044 x3; built"), "{out}");
+    assert!(out.contains("warn  obligation  O.libs.archives  -  target t: the static libraries linked into the image (missing); waits on toolchain.root"), "{out}");
+    assert!(out.contains("declared by: dcp toolchain declare compiler="), "{out}");
+    let (code, again) = dcp(&f, &["findings", "--category", "obligation"]);
+    assert!(code == 0 && obligations(&again) == obligations(&out), "{again}");
     let (_, rules) = dcp(&f, &["rules", "-v"]);
     for r in ["S.crt.code", "S.crt.refs", "S.crt.data", "S4.import.libs"] {
         assert!(rules.lines().any(|l| l.starts_with(&format!("{r} ")) && l.contains(" waiting ")), "{r}");
     }
-    assert!(rules.contains("    waiting: libs.archives  (dcp status)") && rules.contains("    waiting: toolchain.compiler, toolchain.linker  (dcp status)"), "{rules}");
+    assert!(rules.contains("    waiting: libs.archives  (dcp findings --category obligation)")
+            && rules.contains("    waiting: toolchain.compiler, toolchain.linker  (dcp findings --category obligation)"), "{rules}");
 }
 
-/// --json is the output contract (one record per line) for scripts; the guided view is the default.
+/// --json gives the obligations as findings records, for scripts.
 #[test]
-fn status_json_keeps_the_records() {
+fn obligation_findings_as_json() {
     let f = fresh();
     assert_eq!(dcp(&f, &["setup", "--no-analyzer"]).0, 0);
-    let (code, out) = dcp(&f, &["status", "--json"]);
+    let (code, out) = dcp(&f, &["findings", "--category", "obligation", "--json"]);
     assert_eq!(code, 0);
     let rows: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(rows[0], json!({"status": "t", "phase": "setup", "open": 7}));
-    let ids: Vec<String> = rows[1..].iter().map(|r| r["obligation"].as_str().unwrap().to_string()).collect();
-    assert_eq!(ids, obligations(&dcp(&f, &["status"]).1));
-    assert_eq!(rows[1]["resolve"], "dcp toolchain declare compiler=\"<one of the Rich compilers>\" --why \"...\"");
-    assert!(rows[5].get("waits").is_some() && rows[5]["obligation"] == "libs.archives");
+    let ids: Vec<String> = rows.iter().map(|r| r["check"].as_str().unwrap().trim_start_matches("O.").to_string()).collect();
+    assert_eq!(ids, obligations(&dcp(&f, &["findings", "--category", "obligation"]).1));
+    assert!(rows.iter().all(|r| r["category"] == "obligation"));
+    assert_eq!((rows[0]["severity"].as_str(), rows[4]["severity"].as_str()), (Some("error"), Some("warn")));
+    assert!(rows[0]["message"].as_str().unwrap().ends_with("declared by: dcp toolchain declare compiler=\"<one of the Rich compilers>\" --why \"...\""), "{out}");
+    let (_, errors) = dcp(&f, &["findings", "--category", "obligation", "--severity", "error"]);
+    assert_eq!(obligations(&errors), ["toolchain.compiler", "toolchain.linker", "toolchain.root", "toolchain.cflags"]);
 }
 
 #[test]
@@ -97,7 +98,7 @@ fn declarations_end_the_waits() {
     let (code, out) = dcp(&f, &["toolchain", "declare", "compiler=cl 12.00.9044", "linker=link 6.00.8447", &root, "cflags=/O2 /Gy", "--why",
                                 "the Rich builds of the user's objects"]);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("C.toolchain: ok") && obligations(&out) == ["libs.archives", "analyzer", "layout"], "{out}");
+    assert!(out.contains("C.toolchain: ok") && obligations(&out) == ["libs.archives", "analyzer"], "{out}");
     assert!(out.contains("flags  '/O2' '/Gy'"), "{out}"); // the flags as stored, one token each
     let d = project(&f, None).toolchain_decl().unwrap();
     let why = "the Rich builds of the user's objects";
@@ -106,7 +107,7 @@ fn declarations_end_the_waits() {
     let lib = build_lib(&f.parent().unwrap().join("crt.lib"), &[(0x0a, 8047), (0x0a, 8047)]);
     let (code, out) = dcp(&f, &["libs", "declare", &posix(&lib), "--why", "the CRT objects of the Rich header"]);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(obligations(&out), ["analyzer", "layout"]);
+    assert_eq!(obligations(&out), ["analyzer"]);
     assert!(read(&f, "decompanion.toml").contains(&format!("archives = [\"{}\"]\nreason.archives = \"the CRT objects of the Rich header\"", posix(&lib))));
     let (_, rules) = dcp(&f, &["rules"]);
     assert!(!rules.split_once('\n').unwrap().1.contains("waiting") || rules.contains("waiting=0"), "{rules}");
@@ -115,7 +116,7 @@ fn declarations_end_the_waits() {
     let rich = tc["compilers"].as_array().unwrap().iter().find(|c| c["build"] == 8047).unwrap().clone();
     assert_eq!(rich["archive_objects"], 2); // S.rich reads the declared archives now
     let (code, out) = dcp(&f, &["analyzer", "declare", "--why", "no drafts in a unit test"]);
-    assert!(code == 0 && obligations(&out) == ["layout"], "{out}");
+    assert!(code == 0 && obligations(&out).is_empty(), "{out}");
     assert_eq!(dcp(&f, &["check"]).0, 0);
 }
 
@@ -130,19 +131,8 @@ fn declare_prints_each_cflag_it_stored() {
 }
 
 #[test]
-#[ignore = "e2e: starts git"]
-fn session_start_fails_on_an_open_obligation() {
+fn check_fails_on_an_open_obligation() {
     let f = fresh();
-    let git = |a: &[&str]| {
-        let o = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(a).current_dir(&f).output().unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    };
-    git(&["init", "-q", "-b", "main"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-q", "-m", "init"]);
-    let (code, out) = dcp(&f, &["session", "start"]);
-    assert!(code == 1 && out.contains("gate: FAIL"), "{out}");
-    assert!(out.contains("obligations=5  gate=FAIL") && out.contains("    obligation=toolchain.compiler  target=t"), "{out}");
     let (code, out) = dcp(&f, &["check"]);
-    assert!(code == 1 && out.contains("obligation=toolchain.root"), "{out}");
+    assert!(code == 1 && out.contains("obligation=toolchain.root") && out.contains("gate=FAIL"), "{out}");
 }

@@ -34,18 +34,11 @@ static LEAD_ADDRS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"\A\s*({ADDR_ITEM})((?:\s*[,/]\s*{ADDR_ITEM})*)")).unwrap());
 static ONE_ADDR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:([A-Za-z][A-Za-z0-9_-]*):)?(0x[0-9a-fA-F]+)").unwrap());
 pub(crate) static UNLINKED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)\A\s*unlinked\b\s*,?\s*(.*)").unwrap());
-// a level tag's reason runs to the next tag, a blank line or a line that starts with a tag (reason_end), else the
-// comment's end, over line breaks (dcp escalate wraps a long one onto lines of its own: queues.rs wrap_tag); its
-// white space runs read as one space
-static DEEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)@deep\b\s*(.*?)\s*(?:\*/|@stuck\b|@hard\b|@rough\b|\z)").unwrap());
-static STUCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)@stuck\b\s*(.*?)\s*(?:\*/|@deep\b|@hard\b|@rough\b|\z)").unwrap());
-static HARD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)@hard\b\s*(.*?)\s*(?:\*/|@deep\b|@stuck\b|@rough\b|\z)").unwrap());
 static ROUGH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@rough\b").unwrap());
 
-/// Where a level tag's reason ends in a comment body (`from`: past the tag): before the first blank line after it, or
+/// Where a tag's reason ends in a comment body (`from`: past the tag): before the first blank line after it, or
 /// before a line that starts with a tag of its own (`@original ...`), else at the body's end. What follows is no part
-/// of the reason: notes of their own, which a new reason (dcp escalate, dcp note) or the build's clearing of the tag
-/// keeps (a note written into the tag's paragraph was lost with it: a match-deep report).
+/// of the reason but notes of their own (`dcp migrate journal` moves the old level tags' reasons and keeps them).
 pub fn reason_end(body: &str, from: usize) -> usize {
     static AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A[ \t]*@[A-Za-z]").unwrap());
     let mut at = from;
@@ -121,7 +114,8 @@ fn literal_value(s: &str) -> Option<u64> {
     }
 }
 
-/// text before the first @deep / @stuck / @hard / @rough
+/// text before the first @deep / @stuck / @hard / @rough (the first three: tags of an older dcp, `dcp migrate journal`
+/// moves them into the journal)
 fn before_tags(s: &str) -> &str {
     TAGS.find(s).map(|m| &s[..m.start()]).unwrap_or(s)
 }
@@ -315,7 +309,7 @@ impl<'a> Src<'a> {
     }
 }
 
-// (file, line, unit, name, addrs, unlinked, what), (deep, stuck, rough, comment line, static, end line, targets, hard)
+// (file, line, unit, name, addrs, unlinked, what), (rough, comment line, static, end line, targets)
 /// The function definitions with a body of a file's model: name -> start line, column, end line, column (the last
 /// one with a body; G.grade's readability).
 pub(crate) type Defs = HashMap<String, (i64, i64, Option<i64>, Option<i64>)>;
@@ -404,7 +398,7 @@ pub(crate) fn defs(r: &ScanRef) -> Result<HashMap<String, Defs>> {
     Ok(pieces(&r.pieces)?.iter().map(|p| (p.rel.clone(), p.defs.clone())).collect())
 }
 
-pub(crate) type FnRow = ((String, i64, String, String, Addrs, bool, String), (Option<String>, Option<String>, bool, i64, bool, i64, Vec<String>, Option<String>));
+pub(crate) type FnRow = ((String, i64, String, String, Addrs, bool, String), (bool, i64, bool, i64, Vec<String>));
 pub(crate) type DataRow = (String, i64, String, String, String, Addrs, bool, bool, i64, bool); // .., static, the type's size (0: unknown), tentative
 pub(crate) type ViewRow = (String, i64, String, String, String, u64, Addrs, bool);
 pub(crate) type ErrRow = (String, i64, String, String);
@@ -496,16 +490,9 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(O
         };
         let what = trim_space(trim_space(what).trim_start_matches(','));
         let what = trim_space(&SPACES.replace_all(before_tags(what), " ")).to_string();
-        let reason = |c: regex::Captures| {
-            let g = c.get(1).unwrap();
-            SPACES.replace_all(trim_space(&body[g.start()..reason_end(body, g.start()).min(g.end())]), " ").into_owned()
-        };
-        let deep = DEEP.captures(body).map(reason);
-        let stuck = STUCK.captures(body).map(reason);
-        let hard = HARD.captures(body).map(reason);
         let unlinked = um.is_some() && addrs.is_empty();
         functions.push(((rel.to_string(), line, unit.clone(), fname, addrs, unlinked, what),
-                        (deep, stuck, ROUGH.is_match(body), sf.line_of(sf.comments[k].0), fstatic, end.map(|e| e.0).unwrap_or(0), ts, hard)));
+                        (ROUGH.is_match(body), sf.line_of(sf.comments[k].0), fstatic, end.map(|e| e.0).unwrap_or(0), ts)));
     }
     // the addresses the file's comments describe (Q6): a unit file's only by its definitions' address comments (a
     // declaration in a unit file is a copy), any other file's by every comment (frontend::context keeps a header's
@@ -659,13 +646,13 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(O
         }
     }
     let view = ScanView {
-        functions: functions.iter().filter(|(a, _)| !a.4.is_empty()).map(|(a, b)| (a.0.clone(), b.3, b.5, ad(&a.4))).collect(),
+        functions: functions.iter().filter(|(a, _)| !a.4.is_empty()).map(|(a, b)| (a.0.clone(), b.1, b.3, ad(&a.4))).collect(),
         placeholders: placeholders.iter().map(|x| (x.0.clone(), x.1, x.2.clone(), format!("{:x}", x.3))).collect(),
         spelled,
         ptrcasts: ptrcasts.iter().map(|x| (x.0.clone(), x.1, x.2.clone(), format!("{:x}", x.3))).collect(),
         data: data.iter().map(|d| (d.0.clone(), d.1, d.4.clone(), d.3.clone(), ad(&d.5))).collect(),
         items: crate::layout::ScanItems {
-            fns: functions.iter().map(|(a, b)| (a.0.clone(), a.1, b.3, b.5, a.2.clone(), a.3.clone(), b.4, ad(&a.4), (b.0.clone(), b.1.clone(), b.7.clone()), b.2, a.6.clone())).collect(),
+            fns: functions.iter().map(|(a, b)| (a.0.clone(), a.1, b.1, b.3, a.2.clone(), a.3.clone(), b.2, ad(&a.4), b.0, a.6.clone())).collect(),
             datas: data.iter().map(|d| (d.0.clone(), d.1, d.2.clone(), d.3.clone(), d.4.clone(), d.7, ad(&d.5), d.8, d.9)).collect(),
             views: vrows.iter().map(|v| (v.0.clone(), v.1, v.2.clone(), v.3.clone(), v.4.clone(), v.5 as i64, v.7, ad(&v.6))).collect(),
             errors: errors.iter().map(|e| (e.2.clone(), e.0.clone(), e.1, e.3.clone())).collect(),

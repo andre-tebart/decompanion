@@ -54,10 +54,11 @@ fn units_from_decl_and_sources() {
     let (_, out) = dcp(&t, &["layout", "units"]);
     let line = line_with(&out, "unit=net");
     assert!(line.contains("range=0x10001020..0x10001050") && line.contains("status=separated") && line.contains("undrafted=1"), "{line}");
-    let (_, out) = dcp(&t, &["layout", "next"]);
-    assert!(out.contains("next=0x10001000"), "{out}");
-    let (_, out) = dcp(&t, &["layout", "next", "--start", "0x10001020", "-n", "3"]);
-    assert!(out.contains("next=0x10001030") && out.contains("literal") && out.contains("leak") && out.contains("next=0x10001050"), "{out}");
+    let (_, out) = dcp(&t, &["functions", "--source", "none"]);
+    assert!(out.contains("fn=0x10001000") && out.contains("fn=0x10001030") && out.contains("fn=0x10001050") && !out.contains("fn=0x10001020"), "{out}");
+    let (_, out) = dcp(&t, &["functions", "--source", "none", "--range", "0x10001020..0x10001050", "--json"]);
+    let rows: Vec<serde_json::Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(rows.len() == 1 && rows[0]["addr"] == 0x10001030 && rows[0]["unit"] == "net" && rows[0]["code"] == "none", "{out}");
 }
 
 #[test]
@@ -128,8 +129,8 @@ fn ghidra_analyzer() {
     assert!(code == 0 && !out.contains("exported="), "{out}"); // the same image, script and starts: nothing runs
     let (code, out) = dcp(&t, &["draft", "0x10001052", "--show"]);
     assert!(code == 0 && out.contains("int FUN_10001050(void)") && out.starts_with("/* ghidra draft of 0x10001050"), "{out}");
-    let (_, out) = dcp(&t, &["layout", "next", "--start", "0x10001050"]);
-    assert!(out.contains("analyzed=yes"), "{out}");
+    let (_, out) = dcp(&t, &["functions", "--range", "0x10001050..0x10001060", "--json"]);
+    assert!(out.contains("\"analyzed\":true"), "{out}");
     j["normalized_result"]["items"][0]["procedure"]["name"] = json!("Answer");
     std::fs::write(&f, j.to_string()).unwrap();
     let (_, out) = dcp(&t, &["setup", "--analyzer-force"]);

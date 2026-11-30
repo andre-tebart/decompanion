@@ -107,7 +107,7 @@ pub fn line_map(part: &[String]) -> Vec<(u32, u32)> {
 /// The listing of one function as the build compiles its unit now: (the unit's file, the part), or why there is
 /// none.
 pub fn of_function(p: &Project, name: &str) -> Result<std::result::Result<(String, Vec<String>), String>> {
-    let rows = crate::queues::function_grades(&p.store_path())?;
+    let rows = crate::grades::function_grades(&p.store_path())?;
     let Some(row) = rows.iter().find(|r| r["name"].as_str() == Some(name)) else { return Ok(Err(format!("no graded function {name} (dcp build first)"))) };
     let unit = row["unit"].as_str().unwrap_or("").to_string();
     let plan = crate::plan::plan(p).map_err(err)?;

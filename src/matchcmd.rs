@@ -1,14 +1,13 @@
 //! The match-phase commands' output (the CLI builds and refreshes first, then prints these lines): grade,
-//! next, asmdiff, diffclass, promote, accept, link, toolchain probe, lint. One record per line, key=value tokens,
+//! asmdiff, diffclass, promote, accept, link, toolchain probe, lint. One record per line, key=value tokens,
 //! addresses 0x%08x, counts before lists.
 
 use crate::error::{Error, Result};
 use crate::cliread::{fmt_addr, record, Tok};
 use crate::project::{native_path, Project};
-use crate::queues::{self, Entry};
+use crate::grades::{self, Entry};
 use crate::shape::Shape;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
 use std::path::Path;
 
 /// (lines, error for stderr as `dcp CMD: error`, exit code).
@@ -67,25 +66,9 @@ fn failing(r: &Row) -> Vec<String> {
     r.get("failing").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|x| x.to_string())).collect()).unwrap_or_default()
 }
 
-/// The gates (B* / Q*) among the failing rules, once each.
-fn gates(r: &Row) -> Vec<String> {
-    let mut out: Vec<String> = vec![];
-    for x in failing(r) {
-        let k = x.split(' ').next().unwrap_or("").to_string();
-        if !out.contains(&k) && (k.starts_with('B') || k.starts_with('Q')) {
-            out.push(k);
-        }
-    }
-    out
-}
-
 fn function_lines(out: &mut Vec<String>, r: &Row, verbose: bool) {
-    let level = match r.get("level") {
-        Some(Value::String(l)) if !l.is_empty() => l.clone(),
-        _ => "-".into(),
-    };
     out.push(record(&[("fn", Tok::I(int(r, "addr"))), ("name", vt(r.get("name"))), ("unit", vt(r.get("unit"))), ("experiment", vt(r.get("code"))),
-                      ("readability", vt(r.get("readability"))), ("tag", s(level)), ("dist", s(dist_text(r.get("dist")))), ("file", vt(r.get("file")))]));
+                      ("readability", vt(r.get("readability"))), ("dist", s(dist_text(r.get("dist")))), ("file", vt(r.get("file")))]));
     if verbose {
         out.extend(failing(r).iter().map(|x| format!("  {x}")));
         // the references φ cannot decide: not checked (the reference check, refcheck.rs)
@@ -106,8 +89,8 @@ fn function_lines(out: &mut Vec<String>, r: &Row, verbose: bool) {
 /// consistency calls (M7) come from.
 pub fn grade_command(p: &crate::project::Project, what: Option<String>, lint: &str) -> Result<Out> {
     let db = opened(p)?;
-    let rows = queues::function_grades(&db)?;
-    let units = queues::unit_grades(&db)?;
+    let rows = grades::function_grades(&db)?;
+    let units = grades::unit_grades(&db)?;
     let mut out = vec![];
     let Some(what) = what.filter(|w| !w.is_empty()) else {
         out.push(format!("{}  ({lint})", record(&[("target", s(p.target_name.clone())), ("functions", Tok::I(rows.len() as i64)),
@@ -176,70 +159,8 @@ pub fn tiebreak_line(t: Option<&Value>, code: &str, _name: &str) -> Option<Strin
             Some(format!("declaration set: {}", crate::tiebreak::verdict(best, code, &set, crate::tiebreak::complete(&rec))))
         }
         None if crate::tiebreak::close(code, None) => Some("declaration set: not swept yet (dcp build or dcp grade NAME sweeps it)".into()),
-        None => Some("declaration set: not swept (a draft beyond a few instructions): the difference is in the text, go on".into()),
+        None => Some("declaration set: not swept (a draft beyond a few instructions): the difference is in the text".into()),
     }
-}
-
-/// `dcp next`: the next functions of a queue (base, deep, names), of a shard (`--shard k/N`, else .dcp/shard).
-#[allow(clippy::too_many_arguments)]
-pub fn next_command(p: &crate::project::Project, which: &str, tier: Option<&str>, shard: Option<String>, unit: Option<String>, n: usize, peek: bool,
-                    nearest: bool) -> Result<Out> {
-    let db = opened(p)?;
-    let text = match shard.filter(|x| !x.is_empty()) {
-        Some(x) => Some(x),
-        None => std::fs::read_to_string(p.root.join(".dcp").join("shard")).ok(),
-    };
-    let shard = match text.map(|t| queues::parse_shard(&t)).transpose() {
-        Ok(x) => x.flatten(),
-        Err(e) => return Ok((vec![], Some(e), 2)),
-    };
-    let all = queues::queue(&db, which, shard, unit.as_deref())?;
-    let t = p.tiers();
-    let tiered: Vec<(&Row, &str)> = all.iter().map(|r| (r, if which == "base" { queues::tier(r, &t) } else { "hard" })).collect();
-    let easy = tiered.iter().filter(|x| x.1 == "easy").count() as i64;
-    let mut items: Vec<(&Row, &str)> = tiered.into_iter().filter(|x| tier.is_none_or(|w| w == x.1)).collect();
-    // the deep queue: the fewest unfinished match-deep attempts first, a match-deep session's own item before all
-    // (attempts.rs)
-    let root = p.root.to_string_lossy().into_owned();
-    let attempts = if which == "deep" { crate::attempts::counts(&root, &p.target_name) } else { HashMap::new() };
-    if which == "deep" {
-        let mut keyed: Vec<(i64, (&Row, &str))> = items.iter().map(|x| (int(x.0, "addr"), *x)).collect();
-        // --nearest: the nearest first among equal attempts (the distance dist prints: ins, then bytes)
-        let near: Option<HashMap<i64, (i64, i64)>> = nearest.then(|| keyed.iter().filter_map(|(a, x)| {
-            let d = x.0.get("dist")?;
-            Some((*a, (d.get("ins")?.as_i64()?, d.get("bytes").and_then(|v| v.as_i64()).unwrap_or(i64::MAX))))
-        }).collect());
-        crate::attempts::order_by(&mut keyed, &attempts, near.as_ref(), None);
-        let names: HashMap<i64, String> = keyed.iter().map(|(a, x)| (*a, x.0.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string())).collect();
-        // a queue narrowed to one unit chooses no item (a worker could pick its item so)
-        let first = if unit.is_some() { None } else { crate::attempts::hand_out(p, &keyed.iter().map(|x| x.0).collect::<Vec<_>>(), &names, peek)? };
-        crate::attempts::order_by(&mut keyed, &attempts, near.as_ref(), first);
-        items = keyed.into_iter().map(|x| x.1).collect();
-    }
-    let sh = shard.map(|(k, n)| format!("{k}/{n}"));
-    let mut out = vec![record(&[("target", s(p.target_name.clone())), ("queue", s(which)), ("tier", os(tier.map(str::to_string))),
-                                ("items", Tok::I(items.len() as i64)), ("easy", Tok::I(easy)), ("hard", Tok::I(all.len() as i64 - easy)),
-                                ("shard", os(sh.clone())), ("unit", os(unit))])];
-    for (r, tr) in items.iter().take(n) {
-        let g = gates(r).join(",");
-        // why a deep item is there: its tag (the reason and the
-        // earlier workers' notes are in it), or `untagged` (below byte in a unit whose base work is done: no notes)
-        let why = (which == "deep").then(|| match r.get("level").and_then(|v| v.as_str()).filter(|l| !l.is_empty()) {
-            Some(l) => format!("@{l}"),
-            None => "untagged".to_string(),
-        });
-        out.push(record(&[("next", Tok::I(int(r, "addr"))), ("name", vt(r.get("name"))), ("unit", vt(r.get("queue_unit"))), ("section", vt(r.get("section"))),
-                          ("tier", s(*tr)), ("why", os(why)),
-                          ("attempts", if which == "deep" { Tok::I(attempts.get(&int(r, "addr")).copied().unwrap_or(0)) } else { Tok::No }),
-                          ("experiment", vt(r.get("code"))), ("readability", vt(r.get("readability"))),
-                          ("gates", os(Some(g).filter(|g| !g.is_empty()))), ("risk", os(r.get("risk").and_then(|v| v.as_str()).map(str::to_string))),
-                          ("dist", s(dist_text(r.get("dist")))), ("file", vt(r.get("file")))]));
-    }
-    if items.is_empty() {
-        let of = tier.map(|w| format!("{w} tier of the ")).unwrap_or_default();
-        out.push(format!("nothing in the {of}{which} queue{}", sh.map(|x| format!(" of shard {x}")).unwrap_or_default()));
-    }
-    Ok((out, None, 0))
 }
 
 // ------------------------------------------------------------------------------------------------ asmdiff / diffclass
@@ -720,7 +641,7 @@ pub fn diffclass_command(p: &crate::project::Project, name: &str, all: bool) -> 
     out.push(format!("  proof: {}{}", proof.summary(base),
                      if *unbound > 0 { format!("; {unbound} of our relocations without a site that lines up") } else { String::new() }));
     if let Some(w) = &r.witness {
-        out.push(format!("  differs: {w} (a meaning difference: dcp escalate refuses it)"));
+        out.push(format!("  differs: {w} (a meaning difference)"));
     }
     Ok((out, None, 0))
 }
@@ -749,7 +670,7 @@ fn write_baseline(root: &str, text: &str) -> Result<()> {
 /// source (src/, include/, decl/) has uncommitted changes, and when a grade fell against it unless `accept_falls`.
 pub fn promote_command(root: &str, projects: &[Project], accept_falls: bool) -> Result<Out> {
     // a witness is a commit: grades of uncommitted source are in no history
-    let dirty = crate::session::source_dirty(root);
+    let dirty = source_dirty(root);
     if !dirty.is_empty() {
         let mut out = vec![record(&[("promote", s("refused")), ("dirty", Tok::I(dirty.len() as i64))])
             + "  (the source is not committed: commit or revert src/, include/ and decl/ first, then promote)"];
@@ -766,7 +687,7 @@ pub fn promote_command(root: &str, projects: &[Project], accept_falls: bool) -> 
     let mut unbuilt = vec![];
     for p in projects {
         let db = opened(p)?;
-        unbuilt.extend(queues::not_run(&db)?.into_iter().map(|(u, n)| format!("  unbuilt: {} unit {u}: {n} function(s) not run", p.target_name)));
+        unbuilt.extend(grades::not_run(&db)?.into_iter().map(|(u, n)| format!("  unbuilt: {} unit {u}: {n} function(s) not run", p.target_name)));
     }
     if !unbuilt.is_empty() {
         let mut out = vec![record(&[("promote", s("refused")), ("unbuilt", Tok::I(unbuilt.len() as i64))])
@@ -776,7 +697,7 @@ pub fn promote_command(root: &str, projects: &[Project], accept_falls: bool) -> 
     }
     for p in projects {
         let db = opened(p)?;
-        falls.extend(queues::regressions(Some(root), &p.target_name, &db, &old)?);
+        falls.extend(grades::regressions(Some(root), &p.target_name, &db, &old)?);
         targets.push((p.target_name.clone(), db));
     }
     if !falls.is_empty() && !accept_falls {
@@ -785,8 +706,8 @@ pub fn promote_command(root: &str, projects: &[Project], accept_falls: bool) -> 
         out.extend(falls.iter().map(|f| format!("  fell: {f}")));
         return Ok((out, None, 1));
     }
-    let text = queues::baseline_text(&targets, &old, accept_falls, &queues::grades_commit_of(root))?;
-    let accepted = queues::parse_baseline(&text).iter().filter(|x| !x.1.accepted.is_empty()).count();
+    let text = grades::baseline_text(&targets, &old, accept_falls, &grades::grades_commit_of(root))?;
+    let accepted = grades::parse_baseline(&text).iter().filter(|x| !x.1.accepted.is_empty()).count();
     write_baseline(root, &text)?;
     let n = text.matches('\n').count() as i64 - 1;
     let mut out = vec![record(&[("promoted", s("ledger/grades.tsv")), ("functions", Tok::I(n)), ("targets", Tok::I(projects.len() as i64)),
@@ -823,19 +744,19 @@ pub fn debt_add_command(project: Option<&Project>, name: &str, to: Option<String
         return refuse(format!("no graded function {name} (dcp build first)"));
     };
     let addr = int(&r, "addr");
-    let Some((_, o)) = queues::parse_baseline(&old).into_iter().find(|x| x.0 .0 == p.target_name && x.0 .1 == addr) else {
+    let Some((_, o)) = grades::parse_baseline(&old).into_iter().find(|x| x.0 .0 == p.target_name && x.0 .1 == addr) else {
         return refuse(format!("{} is not in the baseline ledger/grades.tsv: it cannot fall", st(&r, "name")));
     };
     let o: Entry = o;
     let mut to_code = to.filter(|x| !x.is_empty()).unwrap_or_else(|| o.code.clone());
     let to_rd = readability.filter(|x| !x.is_empty()).unwrap_or_else(|| o.readability.clone());
     let grade_o = format!("{}+{}", o.code, o.readability);
-    if queues::at_least(&to_code, &to_rd, &grade_o) {
+    if grades::at_least(&to_code, &to_rd, &grade_o) {
         return refuse(format!("{to_code}+{to_rd} is no fall from the baseline's {grade_o}"));
     }
     let grade_to = format!("{to_code}+{to_rd}");
     let grade_r = format!("{}+{}", st(&r, "code"), st(&r, "readability"));
-    if !queues::at_least(st(&r, "code"), st(&r, "readability"), &grade_to) {
+    if !grades::at_least(st(&r, "code"), st(&r, "readability"), &grade_to) {
         return refuse(format!("{} is {grade_r} now, below {grade_to}: accept the grade it has (or fix it)", st(&r, "name")));
     }
     let rank = |c: &str| CODE.iter().position(|x| *x == c);
@@ -844,9 +765,9 @@ pub fn debt_add_command(project: Option<&Project>, name: &str, to: Option<String
         to_code = o.code.clone();
     }
     let grade_to = format!("{to_code}+{to_rd}");
-    let commit = queues::grades_commit_of(&root);
-    let note = queues::debt_note(&queues::note_from(&o.accepted).unwrap_or(grade_o.clone()), &grade_to, &commit, &why, waits_for.as_deref().unwrap_or(""));
-    write_baseline(&root, &queues::grades_accept(&old, &p.target_name, addr, &to_code, &to_rd, &note))?;
+    let commit = grades::grades_commit_of(&root);
+    let note = grades::debt_note(&grades::note_from(&o.accepted).unwrap_or(grade_o.clone()), &grade_to, &commit, &why, waits_for.as_deref().unwrap_or(""));
+    write_baseline(&root, &grades::grades_accept(&old, &p.target_name, addr, &to_code, &to_rd, &note))?;
     Ok((vec![record(&[("debt", s(fmt_addr(addr))), ("name", vt(r.get("name"))), ("target", s(p.target_name.clone())), ("was", s(grade_o)),
                       ("now", s(grade_to)), ("witness", s(commit)), ("waits_for", os(waits_for.filter(|w| !w.trim().is_empty())))])
              + "  (commit ledger/grades.tsv with the change; dcp check holds it at the declared grade and lists it as debt)"], None, 0))
@@ -855,7 +776,7 @@ pub fn debt_add_command(project: Option<&Project>, name: &str, to: Option<String
 /// `dcp debt list`: every debt item of the baseline, per target, with the gate's bound.
 pub fn debt_list_command(p: &Project) -> Vec<String> {
     let root = p.root.to_string_lossy().into_owned();
-    let items = queues::debts(&read_baseline(&root));
+    let items = grades::debts(&read_baseline(&root));
     let mut out = vec![record(&[("debt", Tok::I(items.len() as i64)), ("max_debt", if p.max_debt() < 0 { s("none") } else { Tok::I(p.max_debt()) })])];
     for d in &items {
         out.push(format!("  {}", record(&[("target", s(d.target.clone())), ("fn", s(fmt_addr(d.addr))), ("name", s(d.name.clone())), ("was", s(d.was.clone())),
@@ -987,7 +908,7 @@ pub fn probe_report(p: &crate::project::Project, result: &Value) -> Result<Vec<S
 
 // ------------------------------------------------------------------------------------------------ lint
 
-/// What `dcp grade` / `dcp next` do about the consistency calls (M7) before they read the grades: ("lint", note) when a unit changed
+/// What `dcp grade` does about the consistency calls (M7) before they read the grades: ("lint", note) when a unit changed
 /// since the last lint and libclang is there (the caller lints and refreshes, then prints the note), else ("", note).
 pub fn lint_plan(p: &crate::project::Project) -> Result<(String, String)> {
     let Some(stale) = crate::lintrun::stale(p).map_err(err)? else {
@@ -1028,6 +949,21 @@ pub fn lint_command(p: &crate::project::Project) -> Result<(Vec<String>, bool)> 
     Ok((out, !errors.is_empty() || !cross.is_empty()))
 }
 
+
+/// The changed or untracked paths of our source (src/, include/, decl/) in the working tree. A grade promoted from
+/// them has a witness in no history: promote refuses.
+pub fn source_dirty(root: &str) -> Vec<String> {
+    let out = match std::process::Command::new("git").args(["status", "--porcelain", "--untracked-files=all"]).current_dir(root).output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        _ => String::new(),
+    };
+    out.lines().filter(|l| {
+        let path = l.get(3..).unwrap_or("").trim().trim_matches('"');
+        // a rename `old -> new`: either side under the source counts
+        path.split(" -> ").any(|p| ["src/", "include/", "decl/"].iter().any(|d| p.trim_matches('"').starts_with(d)))
+    }).map(|l| l.trim_end().to_string()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,7 +978,7 @@ mod tests {
         crate::testkit::write(&d, "ledger/grades.tsv", "target\taddress\n");
         git(&["init", "-q"]);
         crate::testkit::write(&d, "notes.md", "x");
-        assert!(crate::session::source_dirty(&root).is_empty()); // the ledger, a note: not our source
+        assert!(source_dirty(&root).is_empty()); // the ledger, a note: not our source
         crate::testkit::write(&d, "include/net.h", "int f(void);\n");
         let (out, _, code) = promote_command(&root, &[], false).unwrap();
         assert!(code == 1 && out[0].starts_with("promote=refused  dirty=1") && out[1] == "  dirty ?? include/net.h", "{out:?}");

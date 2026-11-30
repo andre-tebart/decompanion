@@ -293,7 +293,7 @@ fn draft(x: &Ctx, a: i64, unit: Option<&str>) -> Result<Result<Draft, String>> {
     d.uses = uses.len();
     let block = if target != default { format!("#if defined({})\n{block}#endif\n", crate::frontend::target_macro(&target)) } else { block };
     let next = scan.functions().filter(|f| f.0 .0 == rel)
-        .filter_map(|f| f.0 .4.iter().find(|(t, _)| t.as_deref().unwrap_or(&default) == target).map(|(_, x)| (*x as i64, f.1 .3)))
+        .filter_map(|f| f.0 .4.iter().find(|(t, _)| t.as_deref().unwrap_or(&default) == target).map(|(_, x)| (*x as i64, f.1 .1)))
         .filter(|(x, _)| *x > a).min().map(|m| m.1);
     E::insert_function(&head, &block, next).map_err(err)?;
     let end = E::head_end(root, &rel).map_err(err)?;
@@ -424,14 +424,13 @@ fn open<'a>(p: &'a Project) -> Result<Ctx<'a>> {
     Ok(Ctx { p, root: p.root.to_string_lossy().into_owned(), v, names, tc, entries, labels })
 }
 
-/// `dcp draft [ADDR|--next] [--unit U]` and `--show`: (the lines, the error for stderr, the exit status).
+/// `dcp draft ADDR [--unit U]` and `--show`: (the lines, the error for stderr, the exit status).
 #[allow(clippy::too_many_arguments)]
-pub fn draft_command(p: &crate::project::Project, addr: Option<String>, next: bool, show: bool, unit: Option<String>)
+pub fn draft_command(p: &crate::project::Project, addr: String, show: bool, unit: Option<String>)
     -> Result<(Vec<String>, Option<String>, i32)> {
     let x = open(p)?;
     let resolve = |s: &str| crate::cliread::resolve_key(p, s);
     if show {
-        let Some(addr) = addr else { return Ok((vec![], Some("--show needs ADDR".into()), 1)) };
         let Some(a) = resolve(&addr)? else { return Ok((vec![], Some(format!("{addr}: no such address or name")), 1)) };
         let mut e = x.entries.get(&a);
         if e.is_none() {
@@ -448,21 +447,8 @@ pub fn draft_command(p: &crate::project::Project, addr: Option<String>, next: bo
         out.extend(e.body.strip_suffix('\n').unwrap_or(&e.body).split('\n').map(|l| l.to_string()));
         return Ok((out, None, 0));
     }
-    let a = if next {
-        match x.v.first_open_item() {
-            None => return Ok((vec!["nothing to draft: every function of the game code has a source".into()], None, 0)),
-            Some((a, "unknown", size)) => {
-                return Ok((vec![], Some(format!("the next open item {a:#x} is unknown code ({size} bytes) no start explains: declare a start \
-                                                 (`dcp decl add \"{a:#x} start -- why\"`) or dead bytes (`..END bytes dead -- why`)")), 1));
-            }
-            Some((a, _, _)) => a,
-        }
-    } else {
-        let Some(addr) = addr else { return Ok((vec![], Some("ADDR or --next".into()), 1)) };
-        match resolve(&addr)? {
-            Some(a) => a,
-            None => return Ok((vec![], Some(format!("{addr}: no such address or name")), 1)),
-        }
+    let Some(a) = resolve(&addr)? else {
+        return Ok((vec![], Some(format!("{addr}: no such address or name")), 1));
     };
     let d = match draft(&x, a, unit.as_deref())? {
         Ok(d) => d,
@@ -481,7 +467,6 @@ pub fn draft_command(p: &crate::project::Project, addr: Option<String>, next: bo
     for s in &d.declared {
         out.push(format!("  {s}"));
     }
-    out.push(format!("next: dcp build, dcp grade {}", d.unit));
     Ok((out, None, 0))
 }
 

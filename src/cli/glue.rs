@@ -102,7 +102,7 @@ pub struct Compiled {
     pub compiled: i64,
     pub removed: i64,
     pub ms: i64,
-    pub changes: Vec<String>, // the grade changes the compile made (queues::grade_changes), falls first
+    pub changes: Vec<String>, // the grade changes the compile made (grades::grade_changes), falls first
 }
 
 /// Bring the objects of the target up to date (compile.rs); the inputs the compile changed are forgotten. `log`:
@@ -136,11 +136,11 @@ pub const RAISED_SHOWN: usize = 20;
 /// against the store's grades before it).
 pub fn build_target(io: &mut Io, sel: &Sel, target: Option<&str>, quiet: bool, force: bool) -> Result<(Project, Compiled)> {
     let p = open(sel, target)?;
-    let before = crate::queues::grade_snapshot(&p.store_path());
+    let before = crate::grades::grade_snapshot(&p.store_path());
     let mut rep = ensure(io, &p, !quiet, force)?;
     lint_built(&p)?;
     refresh(io, &p, false, false)?;
-    rep.changes = crate::queues::grade_changes(&before, &crate::queues::grade_snapshot(&p.store_path()), RAISED_SHOWN);
+    rep.changes = crate::grades::grade_changes(&before, &crate::grades::grade_snapshot(&p.store_path()), RAISED_SHOWN);
     Ok((p, rep))
 }
 

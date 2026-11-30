@@ -28,12 +28,10 @@
 //! whose function's text is still the same into a derived `tiebreak` claim; a changed text leaves the record stale.
 //!
 //! Who reads them: G.grade (the experiment's `tiebreak` and `proven`: a best grade above the built one is the
-//! source-proven grade; no M2.stale for a sensitive function; the unit's G.tiebreak gap: its declaration set is not
-//! yet the original's while a function reaches a better grade under a swept set than as built), M1, the session
-//! wrap and promote (a function whose own text is the same since the baseline and whose record under the unit's
-//! current inputs still reaches the grade it had is no fall: declaration_move), the queues (the proven grade is the
-//! code grade of the work: a proven byte leaves the base and the deep queue) and the build's auto-clear (no tag is
-//! cleared on a sensitive function).
+//! source-proven grade; the unit's G.tiebreak gap: its declaration set is not yet the original's while a function
+//! reaches a better grade under a swept set than as built), M1 and promote (a function whose own text is the same
+//! since the baseline and whose record under the unit's current inputs still reaches the grade it had is no fall:
+//! declaration_move) and `dcp functions` (the proven grade is the function's code grade, the built one beside it).
 
 use crate::coff::{FunctionCode, Obj};
 use crate::error::{Error, Result};
@@ -627,9 +625,9 @@ pub fn build_sweeps(p: &Project, compiled: &[String]) -> Result<Vec<String>> {
         return Ok(vec![]);
     }
     let db = p.store_path();
-    let rows = crate::queues::function_grades(&db)?;
+    let rows = crate::grades::function_grades(&db)?;
     let base = crate::fsmemo::read_text(&native_path(&format!("{root}/ledger/grades.tsv"))).unwrap_or_default();
-    let base: HashMap<i64, String> = crate::queues::parse_baseline(&base).into_iter().filter(|x| x.0 .0 == p.target_name).map(|x| (x.0 .1, x.1.code)).collect();
+    let base: HashMap<i64, String> = crate::grades::parse_baseline(&base).into_iter().filter(|x| x.0 .0 == p.target_name).map(|x| (x.0 .1, x.1.code)).collect();
     let mut wants: Vec<Want> = vec![];
     let mut out = restore_reverted(p, compiled)?;
     for r in rows.iter() {
@@ -724,7 +722,7 @@ pub fn grade_sweep(p: &Project, name: &str) -> Result<Option<String>> {
     if !crate::vc6::Tools::of(p).available() {
         return Ok(None);
     }
-    let rows = crate::queues::function_grades(&p.store_path())?;
+    let rows = crate::grades::function_grades(&p.store_path())?;
     let Some(r) = rows.iter().find(|r| r["name"].as_str() == Some(name)) else { return Ok(None) };
     let code = r["code"].as_str().unwrap_or("");
     let ins = r.get("dist").and_then(|d| d.get("ins")).and_then(|v| v.as_i64());
@@ -745,7 +743,7 @@ pub fn probe_command(p: &Project, units: Vec<String>, dry: bool) -> Result<(Vec<
     let db = p.store_path();
     let plan = crate::plan::plan(p).map_err(err)?;
     let units = if units.is_empty() { plan.iter().map(|t| t.unit.clone()).collect() } else { units };
-    let rows = crate::queues::function_grades(&db)?;
+    let rows = crate::grades::function_grades(&db)?;
     let keys = crate::compile::tu_keys(&db)?;
     let bench = Bench::of(p)?;
     let loc = Locator::of(p)?;
@@ -1018,7 +1016,7 @@ pub(crate) struct Locator {
 impl Locator {
     pub(crate) fn of(p: &Project) -> Result<Locator> {
         let db = p.store_path();
-        let rows = crate::queues::function_grades(&db)?;
+        let rows = crate::grades::function_grades(&db)?;
         let by_name = rows.iter().enumerate().map(|(k, r)| (r["name"].as_str().unwrap_or("").to_string(), k)).collect();
         let spans = crate::with_db(&db, |c| store::claims_of(c, &db, "source", None, |f| &*f.rule == "L.src" && f.s("what") == Some("func")))?
             .iter().map(|f| (f.lo, (f.s("file").unwrap_or("").to_string(), f.value["comment"].as_i64().unwrap_or(0), f.value["end"].as_i64().unwrap_or(0))))
@@ -1081,9 +1079,9 @@ pub fn verdict(best: &str, built: &str, set: &str, complete: bool) -> String {
         }
     } else if complete {
         format!("no declaration set makes this text byte (every symbol-count shift 0..{} at the unit's start and before the function: best {best}): \
-                 the difference is in the text, go on", PERIOD - 1)
+                 the difference is in the text", PERIOD - 1)
     } else {
-        format!("not byte under the declaration sets tried (best {best}): the difference is in the text, go on")
+        format!("not byte under the declaration sets tried (best {best}): the difference is in the text")
     }
 }
 
@@ -1362,7 +1360,7 @@ pub struct Sampled {
 pub fn sample_function(p: &Project, name: &str, n: usize, seed: u64) -> Result<std::result::Result<Sampled, String>> {
     let root = p.root.to_string_lossy().into_owned();
     let db = p.store_path();
-    let rows = crate::queues::function_grades(&db)?;
+    let rows = crate::grades::function_grades(&db)?;
     let Some(row) = rows.iter().find(|r| r["name"].as_str() == Some(name)) else { return Ok(Err(format!("no graded function {name} (dcp build first)"))) };
     let (a, unit, built) = (row["addr"].as_i64().unwrap_or(0), row["unit"].as_str().unwrap_or("").to_string(), row["code"].as_str().unwrap_or("").to_string());
     let plan = crate::plan::plan(p).map_err(err)?;
@@ -1620,7 +1618,7 @@ mod tests {
         let v = verdict("byte", "shape", "5 unused typedefs before f", true);
         assert!(v.contains("byte under a declaration set (5 unused typedefs before f): done"), "{v}");
         let v = verdict("shape", "shape", "", true);
-        assert!(v.starts_with("no declaration set makes this text byte") && v.ends_with("the difference is in the text, go on"), "{v}");
+        assert!(v.starts_with("no declaration set makes this text byte") && v.ends_with("the difference is in the text"), "{v}");
         assert!(!verdict("shape", "draft", "", false).contains("sensitive"));
         // complete: a full sweep; one stopped at its goal or of the unit's start only is not
         let rec = |w: &str| Record { witness: w.into(), ..Record::default() };

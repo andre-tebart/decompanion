@@ -37,9 +37,6 @@ pub struct Reading {
     /// our references outside their object's declared size (refcheck::Outside, M.contain): (our field's address,
     /// its line)
     pub outside: Vec<(u32, String)>,
-    /// the reference census (refcheck::census): an object one side refers to and the
-    /// other never refers into, one line each
-    pub census: Vec<String>,
     /// our code (the function's bytes, relocated fields as compiled) and the original's at the function's address
     pub code: (Vec<u8>, Vec<u8>),
 }
@@ -281,7 +278,7 @@ fn int_auto(s: &str) -> Option<i64> {
 /// The function grade row named `key` (a function name or an address).
 pub fn find_function(db: &str, key: &str) -> Result<Option<Value>> {
     let a = if key.to_lowercase().starts_with("0x") { int_auto(key) } else { None };
-    Ok(crate::queues::function_grades(db)?.iter().cloned()
+    Ok(crate::grades::function_grades(db)?.iter().cloned()
         .find(|r| r.get("name").and_then(|v| v.as_str()) == Some(key) || (a.is_some() && r["addr"].as_i64() == a))
         .map(Value::Object))
 }
@@ -479,7 +476,7 @@ pub fn reading_of(p: &Project, row: Value, names: Option<&crate::names::Names>, 
         (crate::timing::phase("r.prove", || crate::equiv::prove(&ours, &data, a as u32)), unbound)
     }) })?;
     let code = (code.code().0.to_vec(), data.clone());
-    Ok(Ok(Reading { row, fc, named, values, proof, witness, calls, refs, ref_lines, open_lines, outside, census, code }))
+    Ok(Ok(Reading { row, fc, named, values, proof, witness, calls, refs, ref_lines, open_lines, outside, code }))
 }
 
 // ------------------------------------------------------------------------------------------------ entry points

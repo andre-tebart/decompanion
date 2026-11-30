@@ -67,7 +67,7 @@ fn toolchain_missing_reason_and_compiler() {
     assert!(out.contains("obligation=toolchain.compiler  target=tiny  missing=\"the compiler build that made the user's objects (missing)\""), "{out}");
     assert!(out.contains("obligation=toolchain.linker  target=tiny  missing='the linker build (declared without a reason)'"), "{out}");
     let (_, rules) = dcp(&t, &["rules"]);
-    assert!(rules.contains("C.toolchain        v2   reproduced waiting") && rules.contains("waiting: toolchain.compiler  (dcp status)"), "{rules}");
+    assert!(rules.contains("C.toolchain        v2   reproduced waiting") && rules.contains("waiting: toolchain.compiler  (dcp findings --category obligation)"), "{rules}");
     // other: its compiler with a reason; its linker and cflags have none -> C.toolchain errors
     let msgs: Vec<String> = findings_of(&t, Some("other"), "C.toolchain").into_iter().map(|c| c.4).collect();
     assert_eq!(msgs, ["target other: the cflags declaration has no reason", "target other: the linker declaration has no reason"]);
@@ -185,7 +185,7 @@ fn layout_per_target() {
     assert!(out.contains("target=other") && out.contains("unit=net") && out.contains("status=separated"), "{out}");
     let (_, out) = dcp(&t, &["layout", "units"]);
     assert!(out.contains("target=tiny") && out.contains("units=0"), "{out}");
-    let (_, out) = dcp(&t, &["--target", "other", "layout", "next", "--start", "0x10001020"]);
+    let (_, out) = dcp(&t, &["--target", "other", "functions", "--range", "0x10001020..0x10001050"]);
     assert!(out.contains("target=other") && out.contains("unit=net"), "{out}");
 }
 
