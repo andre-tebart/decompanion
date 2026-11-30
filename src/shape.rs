@@ -137,6 +137,40 @@ impl Shape {
         self.mn.starts_with('f')
     }
 
+    /// The general registers the line may read and the ones it writes whole without reading (liveness: what a
+    /// line reads is overestimated, what it kills underestimated). A call reads ecx and edx (a fastcall's arguments)
+    /// and leaves eax, ecx and edx dead; a return reads the result and the callee-saved registers.
+    pub fn uses_kills(&self) -> (u8, u8) {
+        let (mut uses, mut kills) = (0u8, 0u8);
+        for (k, o) in self.ops.iter().enumerate() {
+            match *o {
+                Opnd::Reg(r) => {
+                    if let Some(g) = dis::gpr(r) {
+                        if k == 0 && self.kill { kills |= 1 << g } else { uses |= 1 << g }
+                    }
+                }
+                Opnd::Mem { base, index, .. } => {
+                    for r in [base, index] {
+                        if let Some(g) = dis::gpr(r) {
+                            uses |= 1 << g;
+                        }
+                    }
+                }
+                Opnd::Imm(_) => {}
+            }
+        }
+        match self.mn {
+            "call" => (uses | 0b110, kills | 0b111),
+            "ret" => (uses | 0b1110_1111, kills),
+            // implicit operands: every register they might read
+            "cdq" | "cwde" | "cbw" | "cwd" | "mul" | "div" | "idiv" | "xchg" | "leave" | "enter" | "lahf" | "sahf" | "xlatb" => (0xff, 0),
+            "imul" if self.ops.len() == 1 => (0xff, 0),
+            _ if self.rep != 0 || matches!(self.mn, "movsb" | "movsd" | "movsw" | "stosb" | "stosd" | "stosw" | "lodsb" | "lodsd" | "lodsw"
+                                               | "scasb" | "scasd" | "scasw" | "cmpsb" | "cmpsd" | "cmpsw") => (0xff, 0),
+            _ => (uses, kills),
+        }
+    }
+
     fn map_ops(&self, f: impl Fn(&Opnd) -> Opnd) -> Shape {
         Shape { ops: self.ops.iter().map(f).collect(), ..self.clone() }
     }
@@ -797,6 +831,10 @@ enum Val {
     Scaled(Box<Val>, u8),
     Low(Box<Val>, u8),
     Set(Box<Val>, u8, Box<Val>),
+    /// an operation's value (the arithmetic dataflow): its mnemonic and operands, a commutative one's sorted
+    Op(&'static str, Vec<Val>),
+    /// a memory access after this many stores that may reach its address (the arithmetic dataflow's memory order)
+    Ver(u32, Box<Val>),
 }
 
 impl Val {
@@ -813,6 +851,8 @@ impl Val {
             Val::Scaled(v, s) => Val::Scaled(Box::new(v.renamed(m)), *s),
             Val::Low(v, p) => Val::Low(Box::new(v.renamed(m)), *p),
             Val::Set(v, p, x) => Val::Set(Box::new(v.renamed(m)), *p, Box::new(x.renamed(m))),
+            Val::Op(o, xs) => op_val(o, xs.iter().map(|x| x.renamed(m)).collect()),
+            Val::Ver(k, v) => Val::Ver(*k, Box::new(v.renamed(m))),
         }
     }
 
@@ -822,7 +862,8 @@ impl Val {
                 out.insert(*g);
             }
             Val::N(_) => {}
-            Val::Load(_, a) | Val::Scaled(a, _) | Val::Low(a, _) => a.inputs(out),
+            Val::Load(_, a) | Val::Scaled(a, _) | Val::Low(a, _) | Val::Ver(_, a) => a.inputs(out),
+            Val::Op(_, xs) => xs.iter().for_each(|x| x.inputs(out)),
             Val::Addr(_, t, _) => t.iter().for_each(|x| x.inputs(out)),
             Val::Set(v, _, x) => {
                 v.inputs(out);
@@ -900,17 +941,47 @@ fn dataflow_of(lines: &[Shape]) -> Option<(Vec<(Val, u8, Val)>, Vec<(&'static st
 /// that hold each value, and the order of the loads and stores, are the allocation's: one function seen stores three
 /// float constants through [esi+0x64] with the constants loaded into permuted registers in another order. A load reads a value of the address alone (the two sides read the same
 /// addresses; which store it follows is the order's).
-pub fn dataflow(pre_a: &[Shape], xa: &[Shape], pre_b: &[Shape], xb: &[Shape], context: &[Shape]) -> Option<(String, String)> {
-    let eligible = |s: &Shape| matches!(s.mn, "mov" | "cmp" | "test") && s.rep == 0;
+///
+/// Then the arithmetic dataflow (arith_of): the lines may also compute (add, sub, inc, lea, movsx, shifts, ..), a
+/// load reads the value the last store to its address left (another order of a load and a store that may reach it
+/// is another value), the stores keep their order where they may reach each other, and the flags the last
+/// flag-setting line leaves are compared: a counter spilled to its slot, loaded, incremented and stored back through
+/// other registers in another order is allocation.
+///
+/// `live`: the registers live after the hunk on each side (diffclass's liveness); the arithmetic class compares the
+/// registers live on either side by name (the code after the hunk reads them by name), the others not at all (a
+/// scratch register one side uses and the other leaves alone); without it, it is not tried.
+pub fn dataflow(pre_a: &[Shape], xa: &[Shape], pre_b: &[Shape], xb: &[Shape], context: &[Shape], live: Option<(u8, u8)>) -> Option<(String, String)> {
+    let moves = |s: &Shape| matches!(s.mn, "mov" | "cmp" | "test") && s.rep == 0;
+    flow_class(pre_a, xa, pre_b, xb, context, &moves, &dataflow_of, None)
+        .map(|how| ("order".into(), format!("the same stores of the same values, other registers and order (dataflow{how})")))
+        .or_else(|| {
+            let live = live?;
+            let private = private_frame(context);
+            flow_class(pre_a, xa, pre_b, xb, context, &|s: &Shape| ARITH.contains(&s.mn) && s.rep == 0, &|w| arith_of(w, private),
+                       Some(live.0 | live.1))
+                .map(|how| ("order".into(), format!("the same values computed and stored, other registers and order (dataflow{how})")))
+        })
+}
+
+/// What a window of lines does: the stores, the flag tests, the register file at its end (dataflow_of, arith_of).
+type FlowOf = (Vec<(Val, u8, Val)>, Vec<(&'static str, Vec<Val>)>, [Val; 8]);
+
+/// The renaming (`, where it starts ecx->edi ..`) under which both windows (the eligible run before each, as long on
+/// both sides, and the hunk) do the same; None when there is none.
+#[allow(clippy::type_complexity)]
+fn flow_class(pre_a: &[Shape], xa: &[Shape], pre_b: &[Shape], xb: &[Shape], context: &[Shape], eligible: &dyn Fn(&Shape) -> bool,
+              eval: &dyn Fn(&[Shape]) -> Option<FlowOf>, live: Option<u8>) -> Option<String> {
     if xa.is_empty() || xb.is_empty() || !xa.iter().chain(xb).all(eligible) || xa.len() + xb.len() > 64 {
         return None;
     }
     let run = |pre: &[Shape]| pre.iter().rev().take(16).take_while(|s| eligible(s)).count();
     let k = run(pre_a).min(run(pre_b));
     let window = |pre: &[Shape], x: &[Shape]| -> Vec<Shape> { pre[pre.len() - k..].iter().chain(x).cloned().collect() };
-    let (sa, ta, ra) = dataflow_of(&window(pre_a, xa))?;
-    let (sb, tb, rb) = dataflow_of(&window(pre_b, xb))?;
-    if sa.len() != sb.len() || ta.len() != tb.len() || (sa.is_empty() && ta.is_empty()) {
+    let (sa, ta, ra) = eval(&window(pre_a, xa))?;
+    let (sb, tb, rb) = eval(&window(pre_b, xb))?;
+    // nothing compared is no evidence (the arithmetic class compares the live registers at least)
+    if sa.len() != sb.len() || ta.len() != tb.len() || (sa.is_empty() && ta.is_empty() && live.is_none()) {
         return None;
     }
     let allowed = allowed_for(context);
@@ -922,7 +993,11 @@ pub fn dataflow(pre_a: &[Shape], xa: &[Shape], pre_b: &[Shape], xb: &[Shape], co
     for (_, vs) in &ta {
         vs.iter().for_each(|v| v.inputs(&mut ins));
     }
-    ra.iter().for_each(|v| v.inputs(&mut ins));
+    for (g, v) in ra.iter().enumerate() {
+        if live.is_none_or(|l| l & 1 << g != 0) {
+            v.inputs(&mut ins);
+        }
+    }
     // the renamed registers: the inputs a renaming may exchange; every other register keeps its name
     let free: Vec<u8> = ins.iter().copied().filter(|g| allowed & 1 << g != 0).collect();
     if free.len() > 7 {
@@ -938,11 +1013,15 @@ pub fn dataflow(pre_a: &[Shape], xa: &[Shape], pre_b: &[Shape], xb: &[Shape], co
     let fits = |m: &[u8; 8]| -> bool {
         sorted(sa.iter().map(|(a, s, v)| (a.renamed(m), *s, v.renamed(m))).collect()) == sb
             && ta.iter().zip(&tb).all(|(x, y)| x.0 == y.0 && x.1.iter().map(|v| v.renamed(m)).collect::<Vec<_>>() == y.1)
-            && {
-                // the register file at the end, as a multiset: which register holds a value is the allocation's
-                let mut r: Vec<Val> = ra.iter().map(|v| v.renamed(m)).collect();
-                r.sort();
-                r.iter().zip(&regs_b).all(|(x, y)| x == *y) && ra[ESP as usize].renamed(m) == rb[ESP as usize]
+            && match live {
+                // the registers the code after reads, by name
+                Some(l) => (0..8).all(|g| (l & 1 << g == 0 && g != ESP as usize) || ra[g].renamed(m) == rb[g]),
+                None => {
+                    // the register file at the end, as a multiset: which register holds a value is the allocation's
+                    let mut r: Vec<Val> = ra.iter().map(|v| v.renamed(m)).collect();
+                    r.sort();
+                    r.iter().zip(&regs_b).all(|(x, y)| x == *y) && ra[ESP as usize].renamed(m) == rb[ESP as usize]
+                }
             }
     };
     // a bijection of the free inputs onto the allowed registers, the identity first
@@ -972,8 +1051,200 @@ pub fn dataflow(pre_a: &[Shape], xa: &[Shape], pre_b: &[Shape], xb: &[Shape], co
         return None;
     }
     let renamed: Vec<String> = free.iter().filter(|&&g| m[g as usize] != g).map(|&g| format!("{}->{}", name(g), name(m[g as usize]))).collect();
-    let how = if renamed.is_empty() { String::new() } else { format!(", where it starts {}", renamed.join(" ")) };
-    Some(("order".into(), format!("the same stores of the same values, other registers and order (dataflow{how})")))
+    Some(if renamed.is_empty() { String::new() } else { format!(", where it starts {}", renamed.join(" ")) })
+}
+
+/// The instructions the arithmetic dataflow evaluates: no jump, no call, no push or pop (the stack's order is the
+/// calls' arguments), no reader of the carry or of other flags.
+const ARITH: [&str; 20] = ["mov", "movsx", "movzx", "lea", "add", "sub", "inc", "dec", "neg", "not", "and", "or", "xor", "shl", "shr", "sar",
+                           "imul", "cmp", "test", "nop"];
+
+/// An operation's value, a commutative one's operands sorted (`add ecx, eax` and `add eax, ecx` compute one value).
+fn op_val(o: &'static str, mut xs: Vec<Val>) -> Val {
+    if matches!(o, "add" | "and" | "or" | "xor" | "imul") {
+        xs.sort();
+    }
+    Val::Op(o, xs)
+}
+
+/// Whether no address of the function's frame escapes (`context`: the whole function): no `lea` of a stack
+/// address, no copy and no push of esp, nor of ebp in an ebp frame (`mov ebp, esp`, which is no copy that escapes).
+/// Then a pointer read or computed elsewhere never reaches a stack slot. Some(whether ebp is the frame's) or None.
+fn private_frame(context: &[Shape]) -> Option<bool> {
+    let ebp = context.iter().take(8).any(|s| s.mn == "mov" && s.ops == [Opnd::Reg(Reg::EBP), Opnd::Reg(Reg::ESP)]);
+    let stack = |r: Reg| r == Reg::ESP || (ebp && r == Reg::EBP);
+    let escapes = context.iter().any(|s| match (s.mn, s.ops.as_slice()) {
+        ("lea", [_, Opnd::Mem { base, index, .. }]) => stack(*base) || stack(*index),
+        ("mov", [Opnd::Reg(Reg::EBP), Opnd::Reg(Reg::ESP)]) => false,
+        ("push", [Opnd::Reg(r)]) => stack(*r) && !s.save,
+        (_, [_, Opnd::Reg(r)]) | (_, [_, Opnd::Reg(r), _]) => stack(*r) && s.mn != "cmp" && s.mn != "test",
+        _ => false,
+    });
+    (!escapes).then_some(ebp)
+}
+
+/// Whether two accesses (address, size) may reach the same bytes: not when both add the same registers' values to
+/// two known displacements whose bytes do not overlap; in a private frame (`frame`: private_frame's), not when one
+/// is a slot of the frame (esp, or ebp in an ebp frame, where the window starts, plus a displacement) and the other
+/// no address of it.
+fn may_alias(a: &Val, sa: u8, b: &Val, sb: u8, frame: Option<bool>) -> bool {
+    let Some(ebp) = frame else { return plain_alias(a, sa, b, sb) };
+    let stack = |x: &Val| matches!(x, Val::In(ESP)) || (ebp && matches!(x, Val::In(EBP)));
+    let slot = |v: &Val| matches!(v, Val::Addr(_, t, Num::V(_)) if t.len() == 1 && stack(&t[0]));
+    let of_frame = |v: &Val| match v {
+        Val::Addr(_, t, _) => t.iter().any(stack),
+        _ => true,
+    };
+    if (slot(a) && !of_frame(b)) || (slot(b) && !of_frame(a)) {
+        return false;
+    }
+    plain_alias(a, sa, b, sb)
+}
+
+/// may_alias without a frame: same registers, displacements whose bytes do not overlap.
+fn plain_alias(a: &Val, sa: u8, b: &Val, sb: u8) -> bool {
+    match (a, b) {
+        (Val::Addr(_, ta, Num::V(x)), Val::Addr(_, tb, Num::V(y))) if ta == tb => {
+            let (sa, sb) = (sa.max(1) as i64, sb.max(1) as i64);
+            *x < *y + sb && *y < *x + sa
+        }
+        _ => true,
+    }
+}
+
+impl Val {
+    /// An operation's operands (a value that is no operation: itself).
+    fn ops_of(self) -> Vec<Val> {
+        match self {
+            Val::Op(_, xs) => xs,
+            v => vec![v],
+        }
+    }
+}
+
+/// The arithmetic dataflow of a window (ARITH lines only): the stores (each address with the number of earlier
+/// stores that may reach it), the flags the window leaves (the last flag-setting line's operation and operands) and
+/// the register file. A load after a store to its very address reads the stored value; after one that may reach it
+/// otherwise, a value of its own (Ver). None for a line outside ARITH, a write of esp, an operation on a part of a
+/// register.
+fn arith_of(lines: &[Shape], private: Option<bool>) -> Option<FlowOf> {
+    let mut regs: [Val; 8] = std::array::from_fn(|g| Val::In(g as u8));
+    let mut mem: Vec<(Val, u8, Val)> = vec![];
+    let mut stores = vec![];
+    let mut flags: Option<(&'static str, Vec<Val>)> = None;
+    let addr = |regs: &[Val; 8], seg: Reg, base: Reg, index: Reg, scale: u8, disp: Num| -> Option<Val> {
+        let mut terms = vec![];
+        for (r, s) in [(base, 1u8), (index, scale)] {
+            if r == Reg::None {
+                continue;
+            }
+            let (g, part) = dis::gpr_part(r)?;
+            if part != 0 {
+                return None;
+            }
+            let v = regs[g as usize].clone();
+            terms.push(if s > 1 { Val::Scaled(Box::new(v), s) } else { v });
+        }
+        terms.sort();
+        Some(Val::Addr(seg, terms, disp))
+    };
+    let load = |mem: &[(Val, u8, Val)], size: u8, a: Val| -> Val {
+        let reach: Vec<&(Val, u8, Val)> = mem.iter().filter(|(x, sx, _)| may_alias(x, *sx, &a, size, private)).collect();
+        match reach.last() {
+            Some((x, sx, v)) if *x == a && *sx == size => v.clone(),
+            Some(_) => Val::Ver(reach.len() as u32, Box::new(Val::Load(size, Box::new(a)))),
+            None => Val::Load(size, Box::new(a)),
+        }
+    };
+    let read = |regs: &[Val; 8], mem: &[(Val, u8, Val)], o: &Opnd| -> Option<Val> {
+        Some(match *o {
+            Opnd::Imm(n) => Val::N(n),
+            Opnd::Reg(r) => {
+                let (g, part) = dis::gpr_part(r)?;
+                let v = &regs[g as usize];
+                match v {
+                    _ if part == 0 => v.clone(),
+                    Val::Set(_, p, x) if *p == part => (**x).clone(),
+                    _ => Val::Low(Box::new(v.clone()), part),
+                }
+            }
+            Opnd::Mem { seg, size, base, index, scale, disp } => load(mem, size, addr(regs, seg, base, index, scale, disp)?),
+        })
+    };
+    for s in lines {
+        if s.rep != 0 {
+            return None;
+        }
+        // the value a line writes to its first operand (None: it writes nothing); the flags it leaves
+        let (dst, val): (Option<&Opnd>, Option<Val>) = match (s.mn, s.ops.as_slice()) {
+            ("nop", _) => (None, None),
+            ("mov", [d, x]) => (Some(d), Some(read(&regs, &mem, x)?)),
+            ("movsx" | "movzx", [d, x]) => {
+                let w = match *x {
+                    Opnd::Reg(r) => r.size() as u8,
+                    Opnd::Mem { size, .. } => size,
+                    Opnd::Imm(_) => return None,
+                };
+                let ext = match (s.mn, w) {
+                    ("movsx", 1) => "sx8",
+                    ("movsx", 2) => "sx16",
+                    ("movzx", 1) => "zx8",
+                    ("movzx", 2) => "zx16",
+                    _ => return None,
+                };
+                (Some(d), Some(Val::Op(ext, vec![read(&regs, &mem, x)?])))
+            }
+            ("lea", [d, Opnd::Mem { base, index, scale, disp, .. }]) => (Some(d), Some(addr(&regs, Reg::None, *base, *index, *scale, *disp)?)),
+            ("cmp" | "test", [a, b]) => {
+                let v = vec![read(&regs, &mem, a)?, read(&regs, &mem, b)?];
+                flags = Some((s.mn, if s.mn == "test" { op_val("and", v).ops_of() } else { v }));
+                (None, None)
+            }
+            ("inc" | "dec" | "neg" | "not", [d]) => {
+                let x = read(&regs, &mem, d)?;
+                let v = match s.mn {
+                    "inc" => op_val("add", vec![x.clone(), Val::N(Num::V(1))]),
+                    "dec" => Val::Op("sub", vec![x.clone(), Val::N(Num::V(1))]),
+                    o => Val::Op(o, vec![x.clone()]),
+                };
+                if s.mn != "not" {
+                    flags = Some((s.mn, vec![x]));
+                }
+                (Some(d), Some(v))
+            }
+            ("add" | "sub" | "and" | "or" | "xor" | "shl" | "shr" | "sar" | "imul", [d, x]) => {
+                let (a, b) = (read(&regs, &mem, d)?, read(&regs, &mem, x)?);
+                let v = if matches!(s.mn, "xor" | "sub") && d == x { Val::N(Num::V(0)) } else { op_val(s.mn, vec![a.clone(), b.clone()]) };
+                flags = Some((s.mn, if matches!(s.mn, "add" | "and" | "or" | "xor" | "imul") { op_val(s.mn, vec![a, b]).ops_of() } else { vec![a, b] }));
+                (Some(d), Some(v))
+            }
+            ("imul", [d, x, k]) => {
+                let v = op_val("imul", vec![read(&regs, &mem, x)?, read(&regs, &mem, k)?]);
+                flags = Some(("imul", v.clone().ops_of()));
+                (Some(d), Some(v))
+            }
+            _ => return None,
+        };
+        let (Some(d), Some(v)) = (dst, val) else { continue };
+        match *d {
+            Opnd::Reg(r) => {
+                let (g, part) = dis::gpr_part(r)?;
+                if g == ESP || (part != 0 && s.mn != "mov") {
+                    return None;
+                }
+                let old = &regs[g as usize];
+                regs[g as usize] = if part == 0 { v } else { Val::Set(Box::new(old.clone()), part, Box::new(v)) };
+            }
+            Opnd::Mem { seg, size, base, index, scale, disp } => {
+                let a = addr(&regs, seg, base, index, scale, disp)?;
+                let k = mem.iter().filter(|(x, sx, _)| may_alias(x, *sx, &a, size, private)).count() as u32;
+                stores.push((if k == 0 { a.clone() } else { Val::Ver(k, Box::new(a.clone())) }, size, v.clone()));
+                mem.push((a, size, v));
+            }
+            Opnd::Imm(_) => return None,
+        }
+    }
+    Some((stores, flags.into_iter().collect(), regs))
 }
 
 // ------------------------------------------------------------------------------------------------ frames
@@ -1336,20 +1607,46 @@ mod tests {
                                "mov edx, dword ptr [esi + 0x64]", "mov ecx, 0x442f0000", "mov edi, 0x447f0000", "mov dword ptr [edx + 0x80], ebx",
                                "mov ax, word ptr [X]", "cmp ax, 0x320", "mov edx, 0x44670000"]);
         assert_eq!(explain(&ours, &orig, &ours), None);
-        let (c, n) = dataflow(&pre, &ours, &pre, &orig, &ours).unwrap();
+        let (c, n) = dataflow(&pre, &ours, &pre, &orig, &ours, None).unwrap();
         assert!(c == "order" && n.contains("ecx->edi edi->ecx"), "{c} {n}");
         // another value stored is no allocation
         let mut other = orig.clone();
         other[5] = parse("mov edi, 0x447e0000");
-        assert_eq!(dataflow(&pre, &ours, &pre, &other, &ours), None);
+        assert_eq!(dataflow(&pre, &ours, &pre, &other, &ours, None), None);
         // nor another register left holding a value the code after reads
         let mut left = orig.clone();
         left[9] = parse("mov edx, 0x44670001");
-        assert_eq!(dataflow(&pre, &ours, &pre, &left, &ours), None);
+        assert_eq!(dataflow(&pre, &ours, &pre, &left, &ours, None), None);
         // an instruction that computes is outside the class
         let mut add = orig.clone();
         add[4] = parse("add ecx, 0x442f0000");
-        assert_eq!(dataflow(&pre, &ours, &pre, &add, &ours), None);
+        assert_eq!(dataflow(&pre, &ours, &pre, &add, &ours, None), None);
+    }
+
+    /// A counter spilled to its slot, loaded, incremented and stored back through another register in another order
+    /// (bug report diffclass-allocation-classed-code: `code`): the same values computed and stored. A scratch
+    /// register one side writes and the other leaves alone counts only when the code after reads it; a load moved
+    /// across a store that may reach it, or another value, is no allocation.
+    #[test]
+    fn spilled_counter_through_other_registers() {
+        let ours = parse_all(&["mov ebp, dword ptr [esp + 0x10]", "add eax, ecx", "inc edx", "movsx ecx, word ptr [esi + 0x22]", "add ebp, 4",
+                               "cmp edx, ecx", "mov dword ptr [esp + 0x10], ebp"]);
+        let orig = parse_all(&["add eax, ecx", "mov ecx, dword ptr [esp + 0x10]", "add ecx, 4", "inc edx", "mov dword ptr [esp + 0x10], ecx",
+                               "movsx ecx, word ptr [esi + 0x22]", "cmp edx, ecx"]);
+        let live = Some((0b1101_1111, 0b1101_1111));
+        assert_eq!(explain(&ours, &orig, &ours), None);
+        assert_eq!(dataflow(&[], &ours, &[], &orig, &ours, None), None);
+        let (c, n) = dataflow(&[], &ours, &[], &orig, &ours, live).unwrap();
+        assert!(c == "order" && n.contains("the same values computed and stored"), "{c} {n}");
+        // ebp read after the hunk: ours leaves the counter there, the original its own value
+        assert_eq!(dataflow(&[], &ours, &[], &orig, &ours, Some((0xff, 0xff))), None);
+        // the frame's address escapes: [esi + 0x22] may be the slot, the load moved across the store reads another value
+        let escaped = parse_all(&["lea edi, dword ptr [esp + 0x10]"]);
+        assert_eq!(dataflow(&[], &ours, &[], &orig, &escaped, live), None);
+        // another increment
+        let mut other = orig.clone();
+        other[2] = parse("add ecx, 8");
+        assert_eq!(dataflow(&[], &ours, &[], &other, &ours, live), None);
     }
 
     #[test]

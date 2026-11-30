@@ -243,8 +243,42 @@ fn classify(la: &[Line], lb: &[Line], at: &[Shape], i1: usize, i2: usize, j1: us
         return ("order".into(), "same instructions, other order".into());
     }
     shape::explain(&a, &b, at).or_else(|| tail(la, lb, at, i1, i2, j1, j2))
-        .or_else(|| shape::dataflow(&shapes(&la[i1.saturating_sub(16)..i1]), &a, &shapes(&lb[j1.saturating_sub(16)..j1]), &b, at))
+        .or_else(|| shape::dataflow(&shapes(&la[i1.saturating_sub(16)..i1]), &a, &shapes(&lb[j1.saturating_sub(16)..j1]), &b, at,
+                                    Some((live_before(la)[i2], live_before(lb)[j2]))))
         .unwrap_or(("code".into(), String::new()))
+}
+
+/// The general registers live before each line of a listing (and after its last: the last entry), a backward fixed
+/// point over the listing's flow (Shape::uses_kills): a jump out of the listing or through a register keeps every
+/// register live.
+pub(crate) fn live_before(l: &[Line]) -> Vec<u8> {
+    let at: HashMap<i64, usize> = l.iter().enumerate().map(|(k, x)| (x.addr as i64, k)).collect();
+    let mut live = vec![0u8; l.len() + 1];
+    live[l.len()] = 0xff;
+    let rw: Vec<(u8, u8)> = l.iter().map(|x| x.shape.uses_kills()).collect();
+    loop {
+        let mut changed = false;
+        for k in (0..l.len()).rev() {
+            let x = &l[k];
+            let mn = x.shape.mn;
+            let to = |t: Option<i64>| t.and_then(|t| at.get(&t)).map_or(0xff, |&j| live[j]);
+            let after = match mn {
+                "ret" => 0,
+                "jmp" => to(x.target),
+                _ if mn.starts_with('j') => live[k + 1] | to(x.target),
+                _ => live[k + 1],
+            };
+            let (uses, kills) = rw[k];
+            let v = uses | (after & !kills);
+            if v != live[k] {
+                live[k] = v;
+                changed = true;
+            }
+        }
+        if !changed {
+            return live;
+        }
+    }
 }
 
 /// The block a jump goes to: from line t to its first ret or jmp (at most 16 lines), None when it runs on.
