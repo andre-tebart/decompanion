@@ -630,6 +630,57 @@ pub fn alias_object(aliases: &[(String, String)]) -> Vec<u8> {
     out
 }
 
+/// The original's resources as an object, as CVTRES would write them but byte for byte: one section .rsrc$01 holding
+/// the block, an IMAGE_REL_I386_DIR32NB relocation against the section at every data entry's OffsetToData (stored
+/// relative to the block), so the tree points at its data wherever the linker places .rsrc.
+pub fn resource_object(r: &crate::pe::Resources, base: u32) -> Vec<u8> {
+    let rva0 = r.va - base;
+    let mut data = r.bytes.clone();
+    for &o in &r.data_rvas {
+        let o = o as usize;
+        let v = u32_at(&data, o) - rva0;
+        data[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let nrel = r.data_rvas.len();
+    let raw = 20 + 40;
+    let rel = raw + data.len();
+    let symtab = rel + 10 * nrel;
+    let mut out = vec![];
+    out.extend(0x14cu16.to_le_bytes());
+    out.extend(1u16.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend((symtab as u32).to_le_bytes());
+    out.extend(2u32.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    out.extend(b".rsrc$01");
+    out.extend(0u32.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend((data.len() as u32).to_le_bytes());
+    out.extend((raw as u32).to_le_bytes());
+    out.extend((if nrel > 0 { rel as u32 } else { 0 }).to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend((nrel as u16).to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    out.extend(0x4030_0040u32.to_le_bytes()); // initialized data, read, 4-byte aligned
+    out.extend(&data);
+    for &o in &r.data_rvas {
+        out.extend(o.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(7u16.to_le_bytes()); // DIR32NB
+    }
+    out.extend(b".rsrc$01");
+    out.extend(0u32.to_le_bytes());
+    out.extend(1i16.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    out.extend([3u8, 1]);
+    out.extend((data.len() as u32).to_le_bytes());
+    out.extend((nrel as u16).to_le_bytes());
+    out.extend([0u8; 12]);
+    out.extend(4u32.to_le_bytes());
+    out
+}
+
 /// The object with its symbols renamed: a symbol whose undecorated name (`_f`, `_f@12`, `@f@8`, `f`) is a key of
 /// mapping takes the value, decorated alike; every other byte stays (a long new name is appended to the string
 /// table, whose old strings stay where section names may point). None when the object is not laid out as CL writes
@@ -928,5 +979,40 @@ mod archive_time_tests {
         let mut again = z.clone();
         archive_without_times(&mut again);
         assert_eq!(again, z);
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    /// A tree of one resource: root -> type 3 -> id 1 -> data entry at +0x30 -> 4 bytes at +0x40, the block at rva 0x5000.
+    fn block() -> Vec<u8> {
+        let mut b = vec![0u8; 0x44];
+        b[14..16].copy_from_slice(&1u16.to_le_bytes());
+        b[16..20].copy_from_slice(&3u32.to_le_bytes());
+        b[20..24].copy_from_slice(&0x8000_0018u32.to_le_bytes());
+        b[0x18 + 14..0x18 + 16].copy_from_slice(&1u16.to_le_bytes());
+        b[0x18 + 16..0x18 + 20].copy_from_slice(&1u32.to_le_bytes());
+        b[0x18 + 20..0x18 + 24].copy_from_slice(&0x30u32.to_le_bytes());
+        b[0x30..0x34].copy_from_slice(&0x5040u32.to_le_bytes());
+        b[0x34..0x38].copy_from_slice(&4u32.to_le_bytes());
+        b[0x40..0x44].copy_from_slice(b"ICON");
+        b
+    }
+
+    #[test]
+    fn resource_object_relocates_the_data_entries() {
+        let b = block();
+        assert_eq!(crate::pe::resource_data_entries(&b, 0x5000), Ok(vec![0x30]));
+        assert!(crate::pe::resource_data_entries(&b, 0x6000).unwrap_err().contains("outside"));
+        let r = crate::pe::Resources { va: 0x40_5000, bytes: b.clone(), data_rvas: vec![0x30] };
+        let o = super::resource_object(&r, 0x40_0000);
+        assert_eq!(&o[20..28], b".rsrc$01");
+        let (size, raw, rel, nrel) = (super::u32_at(&o, 36) as usize, super::u32_at(&o, 40) as usize, super::u32_at(&o, 44) as usize, super::u16_at(&o, 52));
+        assert_eq!((size, nrel), (b.len(), 1));
+        // the block as it was but the data entry's rva, now relative to the section
+        assert_eq!(super::u32_at(&o, raw + 0x30), 0x40);
+        assert_eq!(o[raw..raw + 0x30], b[..0x30]);
+        assert_eq!(o[raw + 0x34..raw + size], b[0x34..]);
+        assert_eq!((super::u32_at(&o, rel), super::u32_at(&o, rel + 4), super::u16_at(&o, rel + 8)), (0x30, 0, 7));
     }
 }

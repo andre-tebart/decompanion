@@ -209,7 +209,70 @@ impl Image {
     }
 }
 
+/// The image's resources as one block: the bytes of the section the resource directory opens (its virtual size, as
+/// the linker laid out the directory tree and the data), its VA, and the offsets in it of every data entry's
+/// OffsetToData (an RVA, the only field of the tree that is not relative to the block).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resources {
+    pub va: u32,
+    pub bytes: Vec<u8>,
+    pub data_rvas: Vec<u32>,
+}
+
+/// The offsets of the data entries of the resource tree in block (which lies at rva0): the tree's directory offsets
+/// are relative to the block, a data entry's OffsetToData is an RVA that must stay inside it.
+pub fn resource_data_entries(bytes: &[u8], rva0: u32) -> Result<Vec<u32>, String> {
+    let len = bytes.len() as u32;
+    let at = |o: u32, n: u32| -> Result<usize, String> {
+        if o.checked_add(n).is_some_and(|e| e <= len) { Ok(o as usize) } else { Err(format!("the resource tree points past its block at +{o:#x}")) }
+    };
+    let mut data_rvas = vec![];
+    let mut todo = vec![(0u32, 0u32)];
+    let mut seen = std::collections::HashSet::new();
+    while let Some((off, depth)) = todo.pop() {
+        if depth > 8 || !seen.insert(off) {
+            return Err(format!("the resource tree loops at +{off:#x}"));
+        }
+        let o = at(off, 16)?;
+        let n = u16_at(bytes, o + 12) as u32 + u16_at(bytes, o + 14) as u32;
+        at(off + 16, 8 * n)?;
+        for i in 0..n as usize {
+            let target = u32_at(bytes, o + 16 + 8 * i + 4);
+            if target & 0x8000_0000 != 0 {
+                todo.push((target & 0x7fff_ffff, depth + 1));
+            } else {
+                let e = at(target, 16)?;
+                let (rva, size) = (u32_at(bytes, e), u32_at(bytes, e + 4));
+                if rva < rva0 || rva.checked_add(size).is_none_or(|end| end > rva0 + len) {
+                    return Err(format!("the resource data at rva {rva:#x} ({size:#x} bytes) lies outside its block"));
+                }
+                data_rvas.push(target);
+            }
+        }
+    }
+    data_rvas.sort_unstable();
+    data_rvas.dedup();
+    Ok(data_rvas)
+}
+
 impl Image {
+    /// Image.resources: None without a resource directory; an error when the directory does not open its section or
+    /// the tree points outside of it.
+    pub fn resources(&self) -> Result<Option<Resources>, String> {
+        let Some(dir) = self.directory("resource").filter(|d| d.size != 0) else { return Ok(None) };
+        let s = self.section_of(dir.va).ok_or_else(|| format!("the resource directory at {:#x} lies in no section", dir.va))?;
+        if s.va != dir.va {
+            return Err(format!("the resource directory at {:#x} does not open its section {} at {:#x}", dir.va, s.name, s.va));
+        }
+        let len = if s.vsize != 0 { s.vsize } else { s.raw_size };
+        if dir.size > len {
+            return Err(format!("the resource directory ({:#x} bytes) is larger than its section {} ({len:#x})", dir.size, s.name));
+        }
+        let bytes = self.read(s.va, len as usize);
+        let data_rvas = resource_data_entries(&bytes, s.va - self.base).map_err(|e| format!("{e} (section {})", s.name))?;
+        Ok(Some(Resources { va: s.va, bytes, data_rvas }))
+    }
+
     /// Image.section_data: the file bytes of a section (its raw data, without the zero tail the loader adds).
     pub fn section_data(&self, s: &Section) -> &[u8] {
         let a = (s.raw_off as usize).min(self.data.len());

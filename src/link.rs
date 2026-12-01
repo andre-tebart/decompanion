@@ -437,6 +437,19 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
         std::fs::write(&path, crate::coff::alias_object(&aliases)).map_err(|e| e.to_string())?;
         extra.push(path);
     }
+    // the original's resources, byte for byte (the image's .rsrc block with its data entries relocated)
+    match img.resources() {
+        Ok(Some(r)) => {
+            let path = native_path(&format!("{out_dir}/resources.obj"));
+            let obj = crate::coff::resource_object(&r, img.base);
+            if std::fs::read(&path).ok().as_deref() != Some(obj.as_slice()) {
+                std::fs::write(&path, &obj).map_err(|e| e.to_string())?;
+            }
+            extra.push(path);
+        }
+        Ok(None) => {}
+        Err(e) => rep.errors.push(format!("resources: {e}")),
+    }
     let mut libs: Vec<String> = p.lib_archives().unwrap_or_default();
     let mut missing_libs = vec![];
     let imports = img.imports();
