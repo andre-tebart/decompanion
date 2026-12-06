@@ -33,7 +33,13 @@ const ADDR_ITEM: &str = r"(?:[A-Za-z][A-Za-z0-9_-]*:)?0x[0-9a-fA-F]+";
 static LEAD_ADDRS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"\A\s*({ADDR_ITEM})((?:\s*[,/]\s*{ADDR_ITEM})*)")).unwrap());
 static ONE_ADDR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:([A-Za-z][A-Za-z0-9_-]*):)?(0x[0-9a-fA-F]+)").unwrap());
-pub(crate) static UNLINKED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)\A\s*unlinked\b\s*,?\s*(.*)").unwrap());
+/// `/* unlinked, why */`, and `/* removed by /OPT:REF: evidence */` (a function the original had and its link removed:
+/// unlinked, its reason the whole text, which REMOVED tells).
+pub(crate) static UNLINKED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)\A\s*(?:unlinked\b\s*,?\s*(.*)|(removed\s+by\s+/OPT:REF\b.*))").unwrap());
+/// The reason of an unlinked function that the original's /OPT:REF removed (`removed by /OPT:REF: ...`, also after
+/// `unlinked, `): link.rs checks that it stays out of the link.
+pub static REMOVED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\Aremoved\s+by\s+/OPT:REF\b").unwrap());
 static ROUGH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@rough\b").unwrap());
 
 /// Where a tag's reason ends in a comment body (`from`: past the tag): before the first blank line after it, or
@@ -479,13 +485,13 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(O
         let (addrs, lead_end) = lead_addrs(body);
         let um = UNLINKED.captures(body);
         if addrs.is_empty() && um.is_none() {
-            err(&mut errors, line, "L.src", format!("function {fname}: no address comment (`/* 0x..., what */`, `/* unlinked, why */`) directly above its definition"));
+            err(&mut errors, line, "L.src", format!("function {fname}: no address comment (`/* 0x..., what */`, `/* unlinked, why */`, `/* removed by /OPT:REF: evidence */`) directly above its definition"));
             continue;
         }
         let k = k.unwrap();
         skip.insert(k);
         let what = match &um {
-            Some(c) => c.get(1).unwrap().as_str(),
+            Some(c) => c.get(1).or_else(|| c.get(2)).unwrap().as_str(),
             None => &body[lead_end..],
         };
         let what = trim_space(trim_space(what).trim_start_matches(','));
@@ -667,6 +673,20 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(O
 pub(crate) mod tests {
     //! One text scanned alone, as a file no unit holds is (libclang's model of it): skipped without libclang.
     use super::*;
+
+    /// `unlinked, why` and `removed by /OPT:REF: evidence` are both unlinked functions; the removed one keeps its whole
+    /// text as its reason, which REMOVED recognises (also after `unlinked, `).
+    #[test]
+    fn unlinked_and_removed_comments() {
+        let what = |b: &str| UNLINKED.captures(b).map(|c| c.get(1).or_else(|| c.get(2)).unwrap().as_str().to_string());
+        assert_eq!(what(" unlinked, dropped by the link ").as_deref(), Some("dropped by the link "));
+        let r = what(" removed by /OPT:REF: its literal \"x\" is first used here ").unwrap();
+        assert!(REMOVED.is_match(&r), "{r}");
+        assert!(REMOVED.is_match(&what(" unlinked, removed by /OPT:REF: ...").unwrap()));
+        assert!(!REMOVED.is_match(&what(" unlinked, zlib's API").unwrap()));
+        assert_eq!(what(" 0x401000, removed by /OPT:REF"), None);
+        assert_eq!(what(" removed later"), None);
+    }
 
     pub(crate) fn scan_alone(rel: &str, text: &str) -> Option<FilePart> {
         crate::frontend::library(None)?;

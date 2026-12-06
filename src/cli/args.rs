@@ -86,6 +86,8 @@ pub enum Cmd {
     Debt(DebtArgs),
     /// the full link of a target with the unresolved externals classified
     Link(LinkArgs),
+    /// the Rich header of the last link against the original's: per entry (tool, build) both object counts
+    Rich(RichArgs),
     /// clang as the declaration checker (M5 / M6, and M7: the consistency convention)
     Lint(LintArgs),
     /// create a target project (declares nothing: dcp setup names the open declarations)
@@ -189,6 +191,9 @@ pub enum AnalyzerCmd {
 pub enum DataCmd {
     /// a unit's data declarations in address order (no unit: the per-unit summary)
     Map(DataMapArgs),
+    /// the original's common area by group: the names against C1's bucket order (the renames with the bucket window
+    /// each needs), the gaps the alignment and cl's COMM bump do not explain, the commons another object owned
+    Commons(DataCommonsArgs),
     /// rewrite sources to answer D5 / D1 / D4 (dry run unless --write)
     Fix(DataFixArgs),
 }
@@ -238,8 +243,19 @@ pub enum LayoutCmd {
     Starts(LayoutStartsArgs),
     /// the functions of the sources this target holds byte for byte, found by another target's objects
     Shared(LayoutSharedArgs),
+    /// the /OPT:ICF groups of the last link: the copy LINK kept against the one the original kept (groups whose
+    /// survivor differs or whose members the original split, every group with --all)
+    Icf(LayoutIcfArgs),
     /// unit commands
     Unit(LayoutUnitArgs),
+}
+
+/// `LayoutCmd::Icf`'s arguments (its own type: clap builds and reads them in a function of their own).
+#[derive(Args, Debug)]
+pub struct LayoutIcfArgs {
+    /// the members of every group, not only of those that differ
+    #[arg(long)]
+    pub all: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -659,6 +675,16 @@ pub struct DebtArgs {
 pub struct LinkArgs {
     #[arg(long)]
     pub all_targets: bool,
+    /// then compare the link's Rich header with the original's (fails when a count differs)
+    #[arg(long)]
+    pub rich: bool,
+}
+
+/// `Cmd::Rich`'s arguments (its own type: clap builds and reads them in a function of their own).
+#[derive(Args, Debug)]
+pub struct RichArgs {
+    #[arg(long)]
+    pub all_targets: bool,
 }
 
 /// `Cmd::Lint`'s arguments (its own type: clap builds and reads them in a function of their own).
@@ -876,6 +902,16 @@ pub struct AnalyzerDeclareArgs {
     /// the reason (required)
     #[arg(long)]
     pub why: Option<String>,
+}
+
+/// `DataCmd::Commons`'s arguments (its own type: clap builds and reads them in a function of their own).
+#[derive(Args, Debug)]
+pub struct DataCommonsArgs {
+    /// one group (the unit whose object owns the commons), with a row per common
+    pub unit: Option<String>,
+    /// a row per common of every group
+    #[arg(short, long)]
+    pub verbose: bool,
 }
 
 /// `DataCmd::Map`'s arguments (its own type: clap builds and reads them in a function of their own).

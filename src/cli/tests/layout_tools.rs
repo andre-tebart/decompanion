@@ -541,7 +541,9 @@ fn unlinked_helper_builds_without_a_grade() {
     unit(&t, "net", &["int counter = 0x1234;  /* 0x10002000 */\nint twice(int x);\n", "/* 0x10001020, reads the counter */\nint get(void)\n{\n    return counter;\n}\n",
                       "/* unlinked, inlined everywhere by /Ob1 */\nint twice(int x)\n{\n    return x + x;\n}\n"]);
     let (code, out) = dcp(&t, &["build"]);
-    assert!(code == 0 && out.contains("failed=0") && !out.contains("ok=yes"), "{out}"); // only failed units get a row
+    assert!(code == 0 && out.contains("failed=0") && !out.contains("tu=net"), "{out}"); // only failed units get a row
+    // the build links after the compile: what reads build/link/ never reads a link older than the objects
+    assert!(out.contains("link=tiny  ok=yes"), "{out}");
     let (code, out) = dcp(&t, &["build", "--units"]);
     assert!(code == 0 && out.contains("tu=net") && out.contains("ok=yes"), "{out}");
     let rows = crate::grades::function_grades(&project(&t, None).store_path()).unwrap();

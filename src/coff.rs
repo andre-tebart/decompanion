@@ -633,7 +633,8 @@ pub fn alias_object(aliases: &[(String, String)]) -> Vec<u8> {
 /// The original's resources as an object, as CVTRES would write them but byte for byte: one section .rsrc$01 holding
 /// the block, an IMAGE_REL_I386_DIR32NB relocation against the section at every data entry's OffsetToData (stored
 /// relative to the block), so the tree points at its data wherever the linker places .rsrc.
-pub fn resource_object(r: &crate::pe::Resources, base: u32) -> Vec<u8> {
+/// With `comp_id`, an absolute `@comp.id` symbol follows the section's (CVTRES's tool stamp: the image's Rich entry).
+pub fn resource_object(r: &crate::pe::Resources, base: u32, comp_id: Option<u32>) -> Vec<u8> {
     let rva0 = r.va - base;
     let mut data = r.bytes.clone();
     for &o in &r.data_rvas {
@@ -650,7 +651,7 @@ pub fn resource_object(r: &crate::pe::Resources, base: u32) -> Vec<u8> {
     out.extend(1u16.to_le_bytes());
     out.extend(0u32.to_le_bytes());
     out.extend((symtab as u32).to_le_bytes());
-    out.extend(2u32.to_le_bytes());
+    out.extend((2 + comp_id.is_some() as u32).to_le_bytes());
     out.extend(0u16.to_le_bytes());
     out.extend(0u16.to_le_bytes());
     out.extend(b".rsrc$01");
@@ -677,7 +678,95 @@ pub fn resource_object(r: &crate::pe::Resources, base: u32) -> Vec<u8> {
     out.extend((data.len() as u32).to_le_bytes());
     out.extend((nrel as u16).to_le_bytes());
     out.extend([0u8; 12]);
+    if let Some(v) = comp_id {
+        out.extend(COMP_ID.as_bytes());
+        out.extend(v.to_le_bytes());
+        out.extend((-1i16).to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend([3u8, 0]);
+    }
     out.extend(4u32.to_le_bytes());
+    out
+}
+
+/// A data object of COMDAT sections in the given order, each (section name, characteristics, bytes, the external
+/// symbol it defines) with selection ANY (selectany: what CL writes for `__declspec(selectany)` and the GUID
+/// libraries' `const GUID`), an `@comp.id` first when given. LINK places the kept COMDATs of one object in its section
+/// order, so the order given is the order they take in the image.
+pub fn comdat_data_object(sections: &[(String, u32, Vec<u8>, String)], comp_id: Option<u32>) -> Vec<u8> {
+    let mut strtab: Vec<u8> = vec![];
+    let mut name8 = |n: &str, section: bool| -> Vec<u8> {
+        if n.len() <= 8 {
+            let mut f = n.as_bytes().to_vec();
+            f.resize(8, 0);
+            return f;
+        }
+        let off = 4 + strtab.len() as u32;
+        strtab.extend(n.as_bytes());
+        strtab.push(0);
+        if section {
+            let mut f = format!("/{off}").into_bytes();
+            f.resize(8, 0);
+            f
+        } else {
+            [0u32.to_le_bytes(), off.to_le_bytes()].concat()
+        }
+    };
+    let n = sections.len();
+    let hdr = 20 + 40 * n;
+    let mut raw: Vec<u8> = vec![];
+    let mut heads = vec![];
+    let mut at = hdr;
+    for (name, chars, data, _) in sections {
+        let mut h = name8(name, true);
+        for v in [0u32, 0, data.len() as u32, if data.is_empty() { 0 } else { at as u32 }, 0, 0] {
+            h.extend(v.to_le_bytes());
+        }
+        h.extend([0u8; 4]);
+        h.extend((chars | 0x1000).to_le_bytes()); // LNK_COMDAT
+        heads.push(h);
+        raw.extend(data);
+        at += data.len();
+    }
+    let mut syms = vec![];
+    let mut count = 0u32;
+    if let Some(v) = comp_id {
+        syms.extend(COMP_ID.as_bytes());
+        syms.extend(v.to_le_bytes());
+        syms.extend((-1i16).to_le_bytes());
+        syms.extend([0u8, 0, 3, 0]);
+        count += 1;
+    }
+    for (k, (name, _, data, sym)) in sections.iter().enumerate() {
+        syms.extend(name8(name, false));
+        syms.extend(0u32.to_le_bytes());
+        syms.extend(((k + 1) as i16).to_le_bytes());
+        syms.extend([0u8, 0, 3, 1]);
+        syms.extend((data.len() as u32).to_le_bytes());
+        syms.extend([0u8; 4]); // relocations, line numbers
+        syms.extend(0u32.to_le_bytes()); // checksum
+        syms.extend(0u16.to_le_bytes()); // number
+        syms.extend([2u8, 0, 0, 0]); // selection ANY
+        syms.extend(name8(sym, false));
+        syms.extend(0u32.to_le_bytes());
+        syms.extend(((k + 1) as i16).to_le_bytes());
+        syms.extend([0u8, 0, 2, 0]);
+        count += 3;
+    }
+    let mut out = vec![];
+    out.extend(0x14cu16.to_le_bytes());
+    out.extend((n as u16).to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(((hdr + raw.len()) as u32).to_le_bytes());
+    out.extend(count.to_le_bytes());
+    out.extend([0u8; 4]);
+    for h in heads {
+        out.extend(h);
+    }
+    out.extend(raw);
+    out.extend(syms);
+    out.extend((4 + strtab.len() as u32).to_le_bytes());
+    out.extend(strtab);
     out
 }
 
@@ -1005,7 +1094,7 @@ mod resource_tests {
         assert_eq!(crate::pe::resource_data_entries(&b, 0x5000), Ok(vec![0x30]));
         assert!(crate::pe::resource_data_entries(&b, 0x6000).unwrap_err().contains("outside"));
         let r = crate::pe::Resources { va: 0x40_5000, bytes: b.clone(), data_rvas: vec![0x30] };
-        let o = super::resource_object(&r, 0x40_0000);
+        let o = super::resource_object(&r, 0x40_0000, None);
         assert_eq!(&o[20..28], b".rsrc$01");
         let (size, raw, rel, nrel) = (super::u32_at(&o, 36) as usize, super::u32_at(&o, 40) as usize, super::u32_at(&o, 44) as usize, super::u16_at(&o, 52));
         assert_eq!((size, nrel), (b.len(), 1));
@@ -1014,5 +1103,22 @@ mod resource_tests {
         assert_eq!(o[raw..raw + 0x30], b[..0x30]);
         assert_eq!(o[raw + 0x34..raw + size], b[0x34..]);
         assert_eq!((super::u32_at(&o, rel), super::u32_at(&o, rel + 4), super::u16_at(&o, rel + 8)), (0x30, 0, 7));
+        // CVTRES's stamp: the image's Rich entry as the object's @comp.id
+        let o = super::resource_object(&r, 0x40_0000, Some(0x0006_06c7));
+        assert_eq!(super::Obj::parse(&o).unwrap().comp_id(), Some(0x0006_06c7));
+        assert_eq!(super::u32_at(&o, 12), 3);
+    }
+
+    #[test]
+    fn comdat_data_objects_parse_back() {
+        let secs: Vec<(String, u32, Vec<u8>, String)> = vec![(".rdata".into(), 0x4030_0040, vec![1; 16], "_IID_IMediaControl".into()),
+                                                             (".rdata".into(), 0x4030_0040, vec![2; 16], "_CLSID_FilgraphManager".into())];
+        let o = super::Obj::parse(&super::comdat_data_object(&secs, Some(0x001c_23da))).unwrap();
+        assert_eq!(o.comp_id(), Some(0x001c_23da));
+        assert_eq!(o.sections.len(), 3);
+        assert!(o.sections[1].chars & 0x1000 != 0);
+        assert_eq!(o.sections[2].data.as_deref(), Some(&[2u8; 16][..]));
+        let defs: Vec<(&str, i16)> = o.symbols.iter().filter(|s| s.cls == 2).map(|s| (s.name.as_str(), s.secnum)).collect();
+        assert_eq!(defs, [("_IID_IMediaControl", 1), ("_CLSID_FilgraphManager", 2)]);
     }
 }

@@ -137,6 +137,12 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
                 io.say(&lines.join("\n"));
                 Ok(status)
             }
+            DataCmd::Commons(DataCommonsArgs { unit, verbose }) => {
+                let p = refreshed(io, sel, None)?;
+                let (lines, status) = crate::datafix::data_commons(&p, unit, verbose)?;
+                io.say(&lines.join("\n"));
+                Ok(status)
+            }
             DataCmd::Fix(DataFixArgs { check, unit, write, limit, verbose }) => {
                 let p = open(sel, None)?;
                 let (out, err) = (std::cell::RefCell::new(Vec::<u8>::new()), ());
@@ -269,13 +275,37 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
             let l = crate::matchcmd::debt_list_command(&p);
             Ok(io.report("debt", &l, None, 0))
         }
-        Cmd::Link(LinkArgs { all_targets }) => {
+        Cmd::Link(LinkArgs { all_targets, rich }) => {
             let mut failed = false;
             for name in target_names(sel, all_targets)? {
                 let (p, _) = build_target(io, sel, name.as_deref(), true, false)?;
-                let (lines, ok, _, _, _) = crate::matchcmd::link_command(&p)?;
+                let (mut lines, ok, _, _, _) = crate::matchcmd::link_command(&p)?;
+                let mut rich_ok = true;
+                if rich && ok {
+                    if let Some((l, same)) = crate::link::rich_report(&p).map_err(Error::runtime)? {
+                        lines.extend(l.iter().map(|x| format!("  {x}")));
+                        rich_ok = same;
+                    }
+                }
                 io.report("link", &lines, None, 0);
-                failed = failed || !ok;
+                failed = failed || !ok || !rich_ok;
+            }
+            Ok(failed as i32)
+        }
+        Cmd::Rich(RichArgs { all_targets }) => {
+            let mut failed = false;
+            for name in target_names(sel, all_targets)? {
+                let p = glue::config(sel, name.as_deref())?;
+                match crate::link::rich_report(&p).map_err(Error::runtime)? {
+                    Some((l, same)) => {
+                        io.report("rich", &l, None, 0);
+                        failed = failed || !same;
+                    }
+                    None => {
+                        io.report("rich", &[], Some(&format!("target {}: no linked image yet (dcp link)", p.target_name)), 0);
+                        failed = true;
+                    }
+                }
             }
             Ok(failed as i32)
         }
@@ -570,6 +600,14 @@ fn build(io: &mut Io, sel: &Sel, all_targets: bool, force: bool, units: bool, va
         // target's last line
         let at = lines.iter().rposition(|l| l.starts_with("  grades: ")).unwrap_or(lines.len());
         lines.splice(at..at, changes.iter().map(|c| format!("  {c}")));
+        // the full link follows the objects (cached when none changed): what reads build/link/ (dcp rich, dcp layout
+        // icf, a project's own data tools) never reads a link older than the build. Its failure is dcp check's; its
+        // line goes in front of the summary, whose `grades:` totals stay the target's last line
+        if !bad && crate::vc6::Tools::of(&p).available() {
+            let r = crate::link::full_link(&p).map_err(Error::runtime)?;
+            let (link_lines, _) = crate::matchcmd::link_report_lines(&r);
+            io.report("build", &link_lines[..1].iter().map(|l| format!("  {l}")).collect::<Vec<_>>(), None, 0);
+        }
         io.report("build", &lines, None, 0);
         if let Some(v) = &variant {
             let (lines, ok) = crate::run::variant_build_command(&p, v, force)?;
@@ -599,6 +637,12 @@ fn layout(io: &mut Io, sel: &Sel, sub: LayoutCmd) -> Result<i32> {
             let p = open(sel, None)?;
             let (l, e, c) = crate::shared::shared_command(&p, from.as_deref(), write, verbose)?;
             Ok(io.report("layout shared", &l, e.as_deref(), c))
+        }
+        LayoutCmd::Icf(LayoutIcfArgs { all }) => {
+            let p = refreshed(io, sel, None)?;
+            let (l, code) = crate::icf::icf_command(&p, all)?;
+            io.report("layout icf", &l, None, 0);
+            Ok(code)
         }
         LayoutCmd::Unit(LayoutUnitArgs { sub: LayoutUnitCmd::Propose(a) }) => propose(io, sel, a),
     }

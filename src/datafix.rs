@@ -1005,6 +1005,62 @@ pub fn data_map(p: &crate::project::Project, unit: Option<String>, externs: bool
     Ok((out, 0))
 }
 
+/// The original's commons of the data model: the tentative definitions the common area holds (their declared sizes;
+/// a declaration's line as its rank).
+pub fn commons_of(model: &[DataDef]) -> Vec<crate::commons::Common> {
+    model.iter().filter(|d| d.kind == "def" && d.section == "common")
+        .map(|d| crate::commons::Common { addr: d.addr as u32, name: d.name.clone(), size: d.size.unwrap_or(0) as u32, unit: d.unit.clone(),
+                                          rank: d.line as u32 })
+        .collect()
+}
+
+/// `dcp data commons [UNIT]` (commons.rs): the original's common area by group (the unit whose object owns each
+/// common), each group's names against C1's bucket order: the renames its order needs (with the bucket window of
+/// each), where our names' order is not the original's, the gaps the alignment and cl's COMM bump do not explain,
+/// the commons another unit's object owned in the original. With a unit or `verbose`: one row per common.
+pub fn data_commons(p: &crate::project::Project, unit: Option<String>, verbose: bool) -> Result<(Vec<String>, i32)> {
+    crate::storedb::st_open(&p.store_path())?;
+    let model = data_model(p, &*scan_of(p)?)?;
+    let cs = commons_of(&model);
+    let gs = crate::commons::groups(&cs);
+    let sum = |f: &dyn Fn(&crate::commons::Group) -> usize| gs.iter().map(f).sum::<usize>() as i64;
+    let mut out = vec![record(&[("target", s(p.target_name.clone())), ("commons", Tok::I(cs.len() as i64)), ("groups", Tok::I(gs.len() as i64)),
+                                ("renames", Tok::I(sum(&|g| g.renames.len()))), ("name_order", Tok::I(sum(&|g| g.name_order.len()))),
+                                ("gaps", Tok::I(sum(&|g| g.gaps.len()))), ("moved", Tok::I(sum(&|g| g.moved_in.len())))])];
+    let unit = unit.filter(|u| !u.is_empty());
+    if let Some(u) = &unit {
+        if !gs.iter().any(|g| &g.unit == u) {
+            out.push(record(&[("unit", s(u.clone())), ("error", s("no commons of this unit in the original's common area"))]));
+            return Ok((out, 1));
+        }
+    }
+    for g in gs.iter().filter(|g| unit.as_ref().is_none_or(|u| &g.unit == u)) {
+        out.push(format!("  {}", record(&[("group", s(g.unit.clone())), ("start", Tok::I(g.commons[0].addr as i64)), ("n", Tok::I(g.commons.len() as i64)),
+                                          ("renames", Tok::I(g.renames.len() as i64)), ("name_order", Tok::I(g.name_order.len() as i64)),
+                                          ("gaps", Tok::I(g.gaps.len() as i64))])));
+        for (n, from) in &g.moved_in {
+            out.push(format!("    note: {n} (ours: {from}'s) lies in {}'s group in the original: {}'s object defined it tentatively", g.unit, g.unit));
+        }
+        for &(k, exp) in &g.gaps {
+            let (a, b) = (&g.commons[k], &g.commons[k + 1]);
+            out.push(format!("    gap: {} ({:#x} bytes) -> {}: expected at {exp:#x}, the original has {:#x}", a.name, a.size, b.name, b.addr));
+        }
+        if unit.is_none() && !verbose {
+            continue;
+        }
+        for (k, c) in g.commons.iter().enumerate() {
+            let rename = g.renames.iter().find(|r| r.0 == k).map(|r| s(format!("{}..{}", r.1, r.2))).unwrap_or(Tok::No);
+            let next = g.commons.get(k + 1).map(|n| n.size);
+            let b = crate::commons::bump(c.size, next);
+            out.push(format!("    {}", record(&[("at", Tok::I(c.addr as i64)), ("name", s(c.name.clone())), ("size", s(c.size.to_string())),
+                                                ("bucket", Tok::I(crate::commons::bucket(&c.name) as i64)), ("rename", rename),
+                                                ("name_order", if g.name_order.contains(&k) { Tok::B(true) } else { Tok::No }),
+                                                ("bump", if b > 0 { s(format!("+{b}")) } else { Tok::No })])));
+        }
+    }
+    Ok((out, 0))
+}
+
 /// `dcp data fix` (data_fix): `sync()` builds and refreshes the store, `emit(line)` prints a line.
 #[allow(clippy::too_many_arguments)]
 pub fn data_fix(p: &Project, checks: Option<String>, unit: Option<String>, write: bool, limit: usize, verbose: bool,

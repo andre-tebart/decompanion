@@ -844,12 +844,21 @@ pub(crate) fn link_lines(p: &crate::project::Project) -> Result<(Vec<String>, bo
         vec![]
     };
     out.extend(layout.iter().map(|l| format!("  {l}")));
+    let removed = if r.ok { crate::link::removed_but_linked(p, &r.map).map_err(err)? } else { vec![] };
+    out.extend(removed.iter().map(|l| format!("  {l}")));
     let class = |k: &str| r.unresolved.iter().find(|(c, _)| c == k).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
     let reason = if !r.ok {
         let classes: Vec<String> = r.unresolved.iter().filter(|(k, v)| !v.is_empty() && k != "undrafted").map(|(k, v)| format!("{k}={}", v.len())).collect();
         Some(format!("link:{}{}", classes.join(","), if r.errors.is_empty() { String::new() } else { format!(",errors={}", r.errors.len()) }))
-    } else if !layout.is_empty() {
-        Some(format!("link:layout={}", layout.len()))
+    } else if !layout.is_empty() || !removed.is_empty() {
+        let mut v = vec![];
+        if !layout.is_empty() {
+            v.push(format!("layout={}", layout.len()));
+        }
+        if !removed.is_empty() {
+            v.push(format!("removed={}", removed.len()));
+        }
+        Some(format!("link:{}", v.join(",")))
     } else {
         None
     };
@@ -861,7 +870,8 @@ pub(crate) fn link_lines(p: &crate::project::Project) -> Result<(Vec<String>, bo
         gate.extend(r.errors.iter().take(5).map(|x| format!("    link error: {x}")));
     }
     gate.extend(layout.iter().take(10).map(|l| format!("    {l}")));
-    Ok((out, r.ok && layout.is_empty(), reason, class("undrafted").len(), gate))
+    gate.extend(removed.iter().take(10).map(|l| format!("    {l}")));
+    Ok((out, r.ok && layout.is_empty() && removed.is_empty(), reason, class("undrafted").len(), gate))
 }
 
 // ------------------------------------------------------------------------------------------------ probe

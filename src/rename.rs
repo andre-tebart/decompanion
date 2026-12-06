@@ -398,6 +398,14 @@ fn errors_of(db: &str) -> Result<Vec<(String, String, i64, String)>> {
     Ok(crate::storedb::st_findings(db, None, None)?.into_iter().filter(|c| c.0 == "bug" || c.0 == "error").map(|c| (c.0, c.1, c.2, c.4)).collect())
 }
 
+/// The bucket windows of the original's commons by name (commons::name_windows over the data model).
+fn common_windows(p: &crate::project::Project) -> Result<std::collections::HashMap<String, (String, u32, u32)>> {
+    let tree = p.input_hash("src").map_err(err)?;
+    let scan = crate::frontend::scan(&p.root.to_string_lossy(), tree.as_deref()).map_err(err)?;
+    let model = crate::datafix::data_model(p, &scan)?;
+    Ok(crate::commons::name_windows(&crate::commons::groups(&crate::datafix::commons_of(&model))))
+}
+
 /// `dcp rename` (rename_command): `rebuild()` compiles and refreshes after the write.
 pub fn rename_command(p: &crate::project::Project, pairs: Vec<(String, String, String)>, rebuild: &mut dyn FnMut() -> Result<()>)
     -> Result<(Vec<String>, Vec<String>, i32)> {
@@ -445,6 +453,9 @@ pub fn rename_command(p: &crate::project::Project, pairs: Vec<(String, String, S
         }
         return Ok((x.out, errs, 1));
     }
+    // a common's place in the original's common area follows C1's bucket of its name (commons.rs): the window of
+    // buckets the original's place needs, read before the write
+    let windows = if plans.iter().any(|p| p.kind == "data") { common_windows(p).unwrap_or_default() } else { Default::default() };
     let root = x.root.clone();
     let recorded: Vec<(Option<i64>, &'static str, String, String, String)> =
         plans.iter().filter(|p| p.recorded).map(|p| (p.a, p.kind, p.old.clone(), p.new.clone(), p.why.clone())).collect();
@@ -512,6 +523,12 @@ pub fn rename_command(p: &crate::project::Project, pairs: Vec<(String, String, S
         x.out.push(record(&[("renamed", s(pl.old.clone())), ("to", s(pl.new.clone())), ("kind", s(pl.kind)), ("at", oi(pl.a)),
                             ("files", Tok::I(pl.files.len() as i64)), ("replacements", Tok::I(pl.files.values().sum::<usize>() as i64)),
                             ("decl", Tok::I(pl.decl_lines as i64))]));
+        if let Some((unit, lo, hi)) = windows.get(&pl.old) {
+            let b = crate::commons::bucket(&pl.new);
+            let verdict = if (*lo..=*hi).contains(&b) { "in it: LINK places it as the original does" } else { "outside it: LINK places it elsewhere in its group" };
+            x.out.push(format!("  common: {} falls in C1 bucket {b} (was {}); its place in {unit}'s group of the original's common area needs \
+                                {lo}..{hi}: {verdict}", pl.new, crate::commons::bucket(&pl.old)));
+        }
         for (f, k) in &pl.files {
             x.out.push(format!("  {}", record(&[("file", s(f.clone())), ("replacements", Tok::I(*k as i64))])));
             // the changed lines as they read now: which declarations, prototypes and uses the rename reached

@@ -273,6 +273,8 @@ pub struct LinkJob {
     pub includes: Vec<String>,
     pub subsystem: String,
     pub rsp: String,
+    /// /FIXED:NO: an exe with its base relocations (the import tables are reordered after the link along them)
+    pub relocations: bool,
 }
 
 pub struct LinkResult {
@@ -294,18 +296,22 @@ pub fn rel_to(cwd: &str, p: &str) -> String {
     }
 }
 
-/// LINK.EXE's arguments: /NOLOGO /OUT /OPT:REF /OPT:ICF /MAP, /DLL /BASE /DEF for a dll, the
+/// LINK.EXE's arguments: /NOLOGO /OUT /OPT:REF /OPT:ICF /MAP /VERBOSE (the log names every member LINK loads and
+/// every ICF group: dcp layout icf), /FIXED:NO for an exe whose import tables are reordered, /DLL /BASE /DEF for a dll, the
 /// subsystem, the objects in link order, one /INCLUDE per function symbol, the libraries.
 pub fn link_args(job: &LinkJob) -> Vec<String> {
     let rel = |p: &str| rel_to(&job.cwd, p);
     let mut args = vec!["/NOLOGO".to_string(), format!("/OUT:{}", rel(&job.out)), "/OPT:REF".into(), "/OPT:ICF".into(),
-                        format!("/MAP:{}", rel(&job.map_file)), "/MACHINE:IX86".into()];
+                        format!("/MAP:{}", rel(&job.map_file)), "/MACHINE:IX86".into(), "/VERBOSE".into()];
     if job.dll {
         args.push("/DLL".into());
         args.push(format!("/BASE:{:#x}", job.base));
         if let Some(d) = &job.def_file {
             args.push(format!("/DEF:{}", rel(d)));
         }
+    }
+    if job.relocations && !job.dll {
+        args.push("/FIXED:NO".into());
     }
     if !job.subsystem.is_empty() {
         args.push(format!("/SUBSYSTEM:{}", match job.subsystem.as_str() { "gui" => "WINDOWS", "console" => "CONSOLE", s => s }));
@@ -353,8 +359,11 @@ impl Tools {
 
     /// An import library from the image's own import directory: LIB.EXE /DEF writes it; in each
     /// short import member the name type becomes NAME where the image imports the stored symbol itself (a
-    /// decorated stdcall name) and the hint the image's own. The failure, else None.
-    pub fn make_import_library(&self, dll: &str, imports: &[crate::pe::Import], out: &str) -> Result<Option<String>, String> {
+    /// decorated stdcall name), UNDECORATE where `decorated` names the symbol a stock library declares for the import
+    /// (`DirectDrawCreate` -> `_DirectDrawCreate@12`: the callers' references), and the hint the image's own. The
+    /// failure, else None.
+    pub fn make_import_library(&self, dll: &str, imports: &[crate::pe::Import], out: &str,
+                               decorated: &std::collections::HashMap<String, String>) -> Result<Option<String>, String> {
         let named: Vec<&crate::pe::Import> = imports.iter().filter(|i| i.name.is_some()).collect();
         if named.len() != imports.len() {
             return Ok(Some("it imports by ordinal (not supported)".into()));
@@ -367,9 +376,17 @@ impl Tools {
         let _ = std::fs::create_dir_all(&dir);
         let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let def = outp.with_extension("def");
+        let stored_of = |n: &str| -> String {
+            match decorated.get(n) {
+                Some(d) => d.clone(),
+                None if n.starts_with('_') => n.to_string(),
+                None => format!("_{n}"),
+            }
+        };
         let lines: String = named.iter().map(|i| {
             let n = i.name.as_deref().unwrap();
-            format!("    {}\n", n.strip_prefix('_').unwrap_or(n))
+            let st = stored_of(n);
+            format!("    {}\n", st.strip_prefix('_').unwrap_or(&st))
         }).collect();
         std::fs::write(&def, format!("; built by dcp link from the image's import directory\nLIBRARY {}\nEXPORTS\n{lines}", stem(Path::new(dll))))
             .map_err(|e| e.to_string())?;
@@ -394,11 +411,13 @@ impl Tools {
         }
         for imp in named {
             let n = imp.name.as_deref().unwrap();
-            let stored = if n.starts_with('_') { n.to_string() } else { format!("_{n}") };
+            let stored = stored_of(n);
             let Some(&d) = by_symbol.get(&stored) else { return Ok(Some(format!("LIB.EXE wrote no member for {n}"))) };
             let mut word = u16::from_le_bytes([lib[d + 18], lib[d + 19]]);
             if n == stored {
                 word = (word & !(0x7 << 2)) | (1 << 2); // NAME: import by the stored symbol exactly
+            } else if decorated.contains_key(n) {
+                word = (word & !(0x7 << 2)) | (3 << 2); // UNDECORATE: `_f@12` imports `f`
             }
             lib[d + 18..d + 20].copy_from_slice(&word.to_le_bytes());
             lib[d + 16..d + 18].copy_from_slice(&imp.hint.unwrap_or(0).to_le_bytes());

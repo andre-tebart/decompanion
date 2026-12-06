@@ -237,8 +237,13 @@ impl Ctx<'_> {
 
     /// The libraries in the order the image shows (LINK places library contributions in the order it searches the
     /// libraries); (libraries, the chains used).
-    fn library_order(&self, libs: Vec<String>, lib_units: &[(i64, String)]) -> Result<(Vec<String>, Vec<String>), String> {
+    fn library_order(&self, libs: Vec<String>, lib_units: &[(i64, String)], import_libs: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
         let mut first: BTreeMap<String, Vec<(String, i64)>> = BTreeMap::new();
+        // LINK pulls each DLL's import descriptor in the order it searches the import libraries: the import
+        // directory's order is the command line's
+        if import_libs.len() > 1 {
+            first.insert("import directory".into(), import_libs.iter().enumerate().map(|(k, l)| (name_of(l).to_lowercase(), k as i64)).collect());
+        }
         let seen = |k: String, at: i64, first: &mut BTreeMap<String, Vec<(String, i64)>>| {
             if let Some(sec) = self.img.section_of(at as u32) {
                 let d = first.entry(sec.name.clone()).or_default();
@@ -321,6 +326,242 @@ pub fn order_libraries(libs: Vec<String>, first: &BTreeMap<String, Vec<(String, 
     let mut libs = libs;
     libs.sort_by_key(|x| rank[key(x).as_str()]);
     (libs, chains)
+}
+
+/// The functions the original's /OPT:REF removed (`/* removed by /OPT:REF: ... */`) that our link holds after all
+/// (something of ours references them): one line each. The original had them and its link dropped them, so a
+/// linked one is code the original does not have.
+pub fn removed_but_linked(p: &Project, map_path: &str) -> Result<Vec<String>, String> {
+    let Ok(text) = std::fs::read_to_string(map_path) else { return Ok(vec![]) };
+    let src = p.input_hash("src")?.unwrap_or_default();
+    let scan = crate::frontend::scan(&p.root.to_string_lossy(), Some(&src))?;
+    let mut removed: Vec<(String, String, i64)> = vec![];
+    for ((file, line, _, name, _, unlinked, what), _) in scan.functions() {
+        if *unlinked && crate::srcscan::REMOVED.is_match(what) {
+            removed.push((name.clone(), file.clone(), *line));
+        }
+    }
+    if removed.is_empty() {
+        return Ok(vec![]);
+    }
+    let map = crate::layoutcheck::map_addresses(&text);
+    Ok(removed.into_iter().filter_map(|(n, f, l)| {
+        map.get(&n).map(|va| format!("removed: {n} ({f}:{l}) is linked at {va:#010x}: the original's /OPT:REF removed it, so nothing of the \
+                                       original references it; find our reference (dcp refs {n})"))
+    }).collect())
+}
+
+/// One Rich entry of the original against the link's: (prodid, build, the original's count, ours).
+pub type RichRow = (u32, u32, u32, u32);
+
+/// The Rich entries of both images by (prodid, build): the original's in its order, then the ones only ours has in
+/// ours. LINK counts every object it loads (library members /OPT:REF drops later included), so a count that differs
+/// is an object too many or too few of that tool.
+pub fn rich_rows(original: &[(u32, u32, u32)], ours: &[(u32, u32, u32)]) -> Vec<RichRow> {
+    let count = |v: &[(u32, u32, u32)], p: u32, b: u32| v.iter().filter(|e| e.0 == p && e.1 == b).map(|e| e.2).sum::<u32>();
+    let mut out: Vec<RichRow> = vec![];
+    for e in original.iter().chain(ours) {
+        if !out.iter().any(|r| r.0 == e.0 && r.1 == e.1) {
+            out.push((e.0, e.1, count(original, e.0, e.1), count(ours, e.0, e.1)));
+        }
+    }
+    out
+}
+
+/// `dcp rich` / `dcp link --rich`: the Rich header of the link (build/link/<target>/<exe>) against the original's,
+/// one row per entry; (the lines, whether every count is the original's). None without a linked image.
+pub fn rich_report(p: &Project) -> Result<Option<(Vec<String>, bool)>, String> {
+    use crate::cliread::{record, Tok};
+    let img = crate::image(&p.target.path).map_err(|e| e.to_string())?;
+    let out = native_path(&format!("{}/build/link/{}/{}", p.root.to_string_lossy(), p.target_name, name_of(&p.target.path)));
+    let Ok(data) = std::fs::read(&out) else { return Ok(None) };
+    let ours = crate::pe::Image::parse(data)?;
+    let rows = rich_rows(&img.rich(), &ours.rich());
+    let tc = crate::toolchain::Vc6;
+    let differ = rows.iter().filter(|r| r.2 != r.3).count();
+    let mut lines = vec![record(&[("rich", Tok::S(p.target_name.clone())), ("entries", Tok::I(rows.len() as i64)), ("differ", Tok::I(differ as i64)),
+                                  ("original_order", Tok::B(img.rich().iter().map(|e| (e.0, e.1)).eq(ours.rich().iter().map(|e| (e.0, e.1)))))])];
+    for &(prodid, build, a, b) in &rows {
+        let prod = tc.rich_product(prodid);
+        let d = b as i64 - a as i64;
+        lines.push(format!("  {}", record(&[("entry", Tok::S(format!("{prodid}.{build}"))), ("tool", Tok::S(prod.name)), ("original", Tok::I(a as i64)),
+                                            ("ours", Tok::I(b as i64)), ("diff", if d == 0 { Tok::No } else { Tok::S(format!("{d:+}")) })])));
+    }
+    Ok(Some((lines, differ == 0)))
+}
+
+/// The `@comp.id` of the image's resource object: its Rich header's CVTRES entry (the one of the largest build when
+/// several), None without one.
+pub fn cvtres_comp_id(rich: &[(u32, u32, u32)]) -> Option<u32> {
+    let tc = crate::toolchain::Vc6;
+    rich.iter().filter(|e| tc.rich_product(e.0).family == "cvtres").max_by_key(|e| e.1).map(|e| e.0 << 16 | e.1)
+}
+
+/// The import library of one DLL with the image's hints: the stock library when its short members already carry
+/// them; a copy under the stock library's own file name with the hints patched (LIBC's /DEFAULTLIB:kernel32.lib then
+/// finds the copy, not the stock one); built from the image's import directory when the stock library lacks an
+/// import as a short member (none, a long-format library), with the stock library's decorated symbols. Ok((path,
+/// note)), or the reason there is none.
+fn import_library(x: &Ctx, dll: &str, name: &str, stock: Option<&str>, imports: &[&crate::pe::Import], out_dir: &str)
+                  -> Result<Result<(String, Option<String>), String>, String> {
+    let dest = |file: &str| native_path(&format!("{out_dir}/{file}"));
+    let write = |path: &str, data: &[u8]| -> Result<(), String> {
+        if std::fs::read(path).ok().as_deref() != Some(data) {
+            std::fs::write(path, data).map_err(|e| format!("{path}: {e}"))?;
+        }
+        Ok(())
+    };
+    let by_ordinal = imports.iter().any(|i| i.name.is_none());
+    let mut decorated: HashMap<String, String> = HashMap::new();
+    if let Some(stock) = stock {
+        let data = fsmemo::read_bytes(stock).map_err(|e| e.to_string())?;
+        let (patched, changed, missing) = crate::importfix::patch_hints(&data, imports);
+        if missing.is_empty() || by_ordinal {
+            if changed == 0 {
+                return Ok(Ok((stock.to_string(), None)));
+            }
+            let path = dest(&name_of(stock));
+            if crate::vc6::resolved("", stock).eq_ignore_ascii_case(&crate::vc6::resolved("", &path)) {
+                return Ok(Ok((stock.to_string(), None)));
+            }
+            write(&path, &patched)?;
+            return Ok(Ok((path, Some(format!("{} with the image's hints ({changed} patched)", name_of(stock))))));
+        }
+        // the stock library's decorated name of each import (`_DirectDrawCreate@12` for DirectDrawCreate)
+        for s in x.archive_symbols(stock)? {
+            if s.starts_with(crate::coff::IMPORT_PREFIX) || s.starts_with("__IMPORT_DESCRIPTOR") || s.starts_with("__NULL") || s.contains("NULL_THUNK_DATA") {
+                continue;
+            }
+            decorated.entry(undecorated(&s).to_string()).or_insert(s);
+        }
+    }
+    let path = dest(&stock.map(name_of).unwrap_or_else(|| name.to_string()));
+    let mine: Vec<crate::pe::Import> = imports.iter().map(|i| (*i).clone()).collect();
+    Ok(match x.tools.make_import_library(dll, &mine, &path, &decorated)? {
+        Some(why) => match stock {
+            Some(s) => Ok((s.to_string(), Some(format!("{}: the stock library is linked (hints not the image's): {why}", name_of(s))))),
+            None => Err(format!("no import library {name} for {dll}: {why}")),
+        },
+        None => Ok((path, Some(format!("import library {name} for {dll} built from the image's import directory{}",
+                                       if stock.is_some() { " (the stock library lacks short members of its imports)" } else { "" })))),
+    })
+}
+
+/// The COMDAT data of a data-only object (no code, no relocations, every section a COMDAT that defines one external)
+/// that the image holds once each: (the section numbers in the image's order, the ones the image does not hold).
+fn image_order_of(o: &crate::coff::Obj, img: &crate::pe::Image) -> Option<(Vec<usize>, Vec<usize>)> {
+    let mut found: Vec<(u32, usize)> = vec![];
+    let mut rest = vec![];
+    let datas: Vec<&crate::pe::Section> = img.sections.iter().filter(|s| !s.holds_code() && !s.uninitialized()).collect();
+    for k in 1..o.sections.len() {
+        let s = &o.sections[k];
+        if s.discard() || s.chars & 0x0200_0000 != 0 {
+            continue; // .drectve, .debug$S
+        }
+        if s.code() || !s.relocs.is_empty() || s.chars & 0x1000 == 0 {
+            return None;
+        }
+        let d = s.data.as_deref()?;
+        let mut hits = vec![];
+        if d.len() >= 8 {
+            for sec in &datas {
+                hits.extend(memchr::memmem::find_iter(img.section_data(sec), d).map(|p| sec.va + p as u32).take(2));
+            }
+        }
+        match hits.as_slice() {
+            [a] => found.push((*a, k)),
+            _ => rest.push(k),
+        }
+    }
+    found.sort();
+    Some((found.into_iter().map(|x| x.1).collect(), rest))
+}
+
+/// A declared data library as the image orders it: when an object of the archive holds COMDAT data only and the
+/// image holds some of it in another order than the object's sections, the object is written again with its
+/// sections in the image's order (the data the image does not hold after them) and with the comp id of the Rich
+/// entry of its tool where the image names another build of it than the stock object's, and the archive is copied
+/// with that member replaced. Some((the archive, a note)), None when the stock archive is right.
+fn data_library(x: &Ctx, img: &crate::pe::Image, archive: &str, out_dir: &str) -> Result<Option<(String, String)>, String> {
+    let data = fsmemo::read_bytes(archive).map_err(|e| e.to_string())?;
+    let members = crate::coff::archive_members(&data)?;
+    if members.is_empty() || members.iter().any(|(_, d)| crate::coff::is_import_member(d)) {
+        return Ok(None);
+    }
+    let rich = img.rich();
+    let mut regen: Vec<(String, Vec<u8>, usize)> = vec![];
+    for (member, d) in &members {
+        let Ok(o) = crate::coff::Obj::parse(d) else { continue };
+        let Some((order, rest)) = image_order_of(&o, img) else { continue };
+        if order.len() < 2 || order.windows(2).all(|w| w[0] < w[1]) {
+            continue;
+        }
+        let sym_of = |k: usize| o.symbols.iter().find(|s| s.secnum as usize == k && s.cls == 2).map(|s| s.name.clone());
+        let mut secs = vec![];
+        for k in order.iter().chain(&rest) {
+            let s = &o.sections[*k];
+            let Some(sym) = sym_of(*k) else { return Ok(None) };
+            secs.push((s.name.clone(), s.chars, s.data.clone().unwrap_or_default(), sym));
+        }
+        let comp = o.comp_id().map(|c| {
+            let (prodid, build) = (c >> 16, c & 0xffff);
+            let same: Vec<u32> = rich.iter().filter(|e| e.0 == prodid).map(|e| e.1).collect();
+            match same.as_slice() {
+                [b] if !same.contains(&build) => prodid << 16 | b,
+                _ => c,
+            }
+        });
+        regen.push((member.clone(), crate::coff::comdat_data_object(&secs, comp), order.len()));
+    }
+    if regen.is_empty() {
+        return Ok(None);
+    }
+    let dest = native_path(&format!("{out_dir}/{}", name_of(archive)));
+    let mut key_parts = vec![fsmemo::hex(&<sha2::Sha256 as sha2::Digest>::digest(&data[..]))];
+    key_parts.extend(regen.iter().map(|r| fsmemo::hex(&<sha2::Sha256 as sha2::Digest>::digest(&r.1))));
+    let key = sha256_parts(&key_parts);
+    let key_file = format!("{dest}.key");
+    let note = format!("{}: {} in the image's order", name_of(archive),
+                       regen.iter().map(|r| format!("{} ({} data)", r.0, r.2)).collect::<Vec<_>>().join(", "));
+    if Path::new(&dest).exists() && std::fs::read_to_string(&key_file).ok().as_deref() == Some(key.as_str()) {
+        return Ok(Some((dest, note)));
+    }
+    let mut args = vec!["/NOLOGO".to_string(), format!("/OUT:{}", name_of(&dest)), crate::vc6::resolved("", archive)];
+    args.extend(regen.iter().map(|r| format!("/REMOVE:{}", r.0)));
+    let (code, o, e) = x.tools.run("LIB.EXE", &args, out_dir)?;
+    if code != 0 {
+        return Err(format!("LIB.EXE failed: {}", format!("{o}{e}").trim().chars().take(300).collect::<String>()));
+    }
+    let mut objs = vec![];
+    for (member, obj, _) in &regen {
+        let file = native_path(&format!("{out_dir}/{}", member.rsplit(['/', '\\']).next().unwrap_or(member)));
+        std::fs::write(&file, obj).map_err(|e| e.to_string())?;
+        objs.push(file);
+    }
+    if let Some(why) = x.tools.add_library_members(&dest, &objs)? {
+        return Err(why);
+    }
+    std::fs::write(&key_file, &key).map_err(|e| e.to_string())?;
+    Ok(Some((dest, note)))
+}
+
+/// After the link: every DLL's address table in the image's order (the references follow), the relocations the
+/// reordering needed stripped again where the original has none. The notes.
+fn fix_import_area(out: &str, imports: &[crate::pe::Import], strip: bool) -> Result<Vec<String>, String> {
+    let mut exe = std::fs::read(out).map_err(|e| format!("{out}: {e}"))?;
+    let fix = crate::importfix::reorder_iat(&mut exe, imports)?;
+    if strip {
+        crate::importfix::strip_relocations(&mut exe)?;
+    }
+    std::fs::write(out, &exe).map_err(|e| format!("{out}: {e}"))?;
+    let mut notes = vec![];
+    if fix.moved > 0 {
+        notes.push(format!("import address tables in the image's order: {} entries moved, {} references followed", fix.moved, fix.references));
+    }
+    if !fix.differing.is_empty() {
+        notes.push(format!("imports differ from the image's: {}", fix.differing.join(", ")));
+    }
+    Ok(notes)
 }
 
 /// The full link of the current target.
@@ -437,43 +678,65 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
         std::fs::write(&path, crate::coff::alias_object(&aliases)).map_err(|e| e.to_string())?;
         extra.push(path);
     }
-    // the original's resources, byte for byte (the image's .rsrc block with its data entries relocated)
+    // the original's resources, byte for byte (the image's .rsrc block with its data entries relocated), stamped
+    // with the image's CVTRES entry; the object goes last on the command line (LINK writes its Rich entry last)
+    let mut last: Vec<String> = vec![];
     match img.resources() {
         Ok(Some(r)) => {
             let path = native_path(&format!("{out_dir}/resources.obj"));
-            let obj = crate::coff::resource_object(&r, img.base);
+            let obj = crate::coff::resource_object(&r, img.base, cvtres_comp_id(&img.rich()));
             if std::fs::read(&path).ok().as_deref() != Some(obj.as_slice()) {
                 std::fs::write(&path, &obj).map_err(|e| e.to_string())?;
             }
-            extra.push(path);
+            last.push(path);
         }
         Ok(None) => {}
         Err(e) => rep.errors.push(format!("resources: {e}")),
     }
-    let mut libs: Vec<String> = p.lib_archives().unwrap_or_default();
+    let mut declared: Vec<String> = p.lib_archives().unwrap_or_default();
     let mut missing_libs = vec![];
     let imports = img.imports();
-    let mut dlls: Vec<String> = imports.iter().map(|i| i.dll.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-    dlls.sort_by_key(|d| d.to_lowercase());
-    dlls.dedup();
+    // the DLLs in the import directory's order (the order LINK searched their import libraries)
+    let mut dlls: Vec<String> = vec![];
+    for i in &imports {
+        if !dlls.iter().any(|d| d.eq_ignore_ascii_case(&i.dll)) {
+            dlls.push(i.dll.clone());
+        }
+    }
     let tc = crate::toolchain::Vc6;
+    let mut import_libs: Vec<String> = vec![];
     for dll in dlls {
         let name = tc.import_library_name(&dll);
-        let path = match x.find_library(&name) {
-            Some(path) => path,
-            None => {
-                let path = native_path(&format!("{out_dir}/{name}"));
-                let mine: Vec<crate::pe::Import> = imports.iter().filter(|i| i.dll == dll).cloned().collect();
-                if let Some(why) = x.tools.make_import_library(&dll, &mine, &path)? {
-                    missing_libs.push(format!("no import library {name} for {dll}: {why}"));
-                    continue;
-                }
-                rep.notes.push(format!("import library {name} for {dll} built from the image's import directory"));
-                path
-            }
+        let mine: Vec<&crate::pe::Import> = imports.iter().filter(|i| i.dll == dll).collect();
+        // a declared archive of the import library's name is the stock library (it replaces the declared one)
+        let stock = match declared.iter().position(|a| name_of(a).eq_ignore_ascii_case(&name)) {
+            Some(k) => Some(declared.remove(k)),
+            None => x.find_library(&name),
         };
-        libs.push(path);
+        match import_library(&x, &dll, &name, stock.as_deref(), &mine, &out_dir)? {
+            Ok((path, note)) => {
+                if let Some(n) = note {
+                    rep.notes.push(n);
+                }
+                import_libs.push(path);
+            }
+            Err(why) => missing_libs.push(why),
+        }
     }
+    // a data library (GUIDs: one COMDAT per datum) whose data the image orders otherwise is linked as an object of
+    // its own in the image's order
+    for a in declared.iter_mut() {
+        match data_library(&x, &img, a, &out_dir) {
+            Ok(Some((path, note))) => {
+                rep.notes.push(note);
+                *a = path;
+            }
+            Ok(None) => {}
+            Err(e) => rep.errors.push(format!("{}: {e}", name_of(a))),
+        }
+    }
+    let mut libs: Vec<String> = import_libs.clone();
+    libs.extend(declared);
     for (key, units) in &members {
         let Some(k) = libs.iter().position(|l| name_of(l).to_lowercase() == *key) else {
             rep.errors.push(format!("library unit(s) {}: the archive {key} is not linked", units.iter().map(|u| u.0.as_str()).collect::<Vec<_>>().join(", ")));
@@ -490,7 +753,7 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
             None => rep.notes.push(format!("{} holds the library unit(s) {us}", name_of(&dest))),
         }
     }
-    let (libs, chains) = x.library_order(libs, &lib_units)?;
+    let (libs, chains) = x.library_order(libs, &lib_units, &import_libs)?;
     if !chains.is_empty() {
         rep.notes.push(format!("library order from the image: {}", chains.join("; ")));
     }
@@ -512,11 +775,15 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
         def_file = Some(path);
     }
     let out = native_path(&format!("{out_dir}/{}", name_of(&target.path)));
-    let objects: Vec<String> = extra.iter().cloned().chain(objs.iter().map(|o| o.1.clone())).collect();
+    let objects: Vec<String> = extra.iter().cloned().chain(objs.iter().map(|o| o.1.clone())).chain(last).collect();
+    // the address tables are put into the image's order after the link (importfix.rs): it needs the relocations
+    let reorder = !imports.is_empty();
+    let strip = reorder && !img.is_dll && img.directory("basereloc").is_none();
     let job = LinkJob {
         cwd: root.clone(), out: out.clone(), objects: objects.clone(), libraries: libs.clone(), dll: img.is_dll, base: img.base,
         map_file: native_path(&format!("{out_dir}/{}.map", p.target_name)), def_file: def_file.clone(), includes: includes.clone(),
         subsystem: if kind == "gui" || kind == "console" { kind.to_string() } else { String::new() },
+        relocations: reorder && !img.is_dll,
         rsp: native_path(&format!("{out_dir}/link.rsp")),
     };
     rep.out = crate::vc6::rel_to(&root, &out);
@@ -524,6 +791,7 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     parts.extend(objects.iter().chain(&libs).map(|f| file_digest(f)));
     parts.push(def_file.as_deref().map(file_digest).unwrap_or_default());
     parts.push(img.base.to_string());
+    parts.push(format!("iat-order:{reorder}:{strip}:verbose"));
     let key = sha256_parts(&parts);
     let cache = native_path(&format!("{out_dir}/link.json"));
     let hit: Option<Value> = std::fs::read_to_string(&cache).ok().and_then(|t| serde_json::from_str(&t).ok());
@@ -550,8 +818,17 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
         return Ok(rep);
     }
     let _ = std::fs::remove_file(&out);
-    let res = x.tools.link(&job)?;
+    let mut res = x.tools.link(&job)?;
     std::fs::write(native_path(&format!("{out_dir}/link.log")), &res.log).map_err(|e| e.to_string())?;
+    if res.ok && reorder {
+        match fix_import_area(&out, &imports, strip) {
+            Ok(notes) => rep.notes.extend(notes),
+            Err(e) => {
+                res.errors.push(format!("the import address tables: {e}"));
+                res.ok = false;
+            }
+        }
+    }
     rep.unresolved = x.classify(&res.unresolved)?;
     rep.unresolved.iter_mut().find(|x| x.0 == "undrafted").unwrap().1.extend(open_exports);
     rep.errors.extend(res.errors.iter().cloned());
@@ -578,6 +855,15 @@ pub fn link_classify(p: &crate::project::Project, names: Vec<String>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rich_rows_and_the_resource_stamp() {
+        let orig = [(0x30, 9044, 157), (6, 1735, 1), (1, 0, 191)];
+        let ours = [(1, 0, 215), (0x30, 9044, 116), (4, 8447, 4)];
+        assert_eq!(rich_rows(&orig, &ours), [(0x30, 9044, 157, 116), (6, 1735, 1, 0), (1, 0, 191, 215), (4, 8447, 0, 4)]);
+        assert_eq!(cvtres_comp_id(&orig), Some(0x0006_06c7));
+        assert_eq!(cvtres_comp_id(&ours), None);
+    }
 
     #[test]
     fn undecorated_names() {

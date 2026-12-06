@@ -940,6 +940,34 @@ pub(crate) fn tentative_misplaced(va: i64, uninitialised: bool, common_start: Op
     uninitialised && common_start.map_or(true, |c| va < c)
 }
 
+/// Why cl bumped a common's COFF size (commons.rs: the COMM bump): the next common of its object in C1's walk (the
+/// one before it in the object's symbol table) and whether the original's order (the next common of its unit up in
+/// the common area) bumps it too.
+fn common_bump_cause(d: &DataObj, objs: &[DataObj], decl: u32) -> String {
+    let ours = d.obj.as_ref().and_then(|o| {
+        let syms = &o.0.symbols;
+        let k = d.sym?.0;
+        syms[..k].iter().rev().find(|s| s.common()).map(|s| (crate::coff::undecorate(&s.name), s.value))
+    });
+    let unit = d.f.s("unit");
+    let theirs = objs.iter().filter(|o| o.f.lo > d.f.lo && o.f.s("unit") == unit && o.kind() == Some("common")).min_by_key(|o| o.f.lo)
+        .map(|o| (o.f.s("symbol").unwrap_or("").to_string(), o.size().unwrap_or(0)));
+    let now = match &ours {
+        Some((n, z)) if crate::commons::bump(decl, Some(*z)) > 0 => format!("cl's COMM bump: the next common in C1's walk is {n} ({z:#x} bytes, 0x1000 or more)"),
+        Some((n, z)) => format!("the next common in C1's walk is {n} ({z:#x} bytes), which predicts no bump (the rule: size >= 0x2000, size % 0x2000 < 0x40, the next >= 0x1000)"),
+        None => "no common follows it in C1's walk, which predicts no bump".into(),
+    };
+    let orig = match &theirs {
+        Some((n, z)) => {
+            let b = crate::commons::bump(decl, Some(*z));
+            if b > 0 { format!("in the original's order its next common is {n} ({z:#x} bytes): bumped there too (+{b})") }
+            else { format!("in the original's order its next common is {n} ({z:#x} bytes): not bumped there; a name in another C1 bucket moves it (dcp data commons)") }
+        }
+        None => "in the original's order no common of its unit follows it: not bumped there".into(),
+    };
+    format!("{now}; {orig}")
+}
+
 /// D1 / D4 / D5 / D6 / D7 / D8 / D9 (D.data).
 fn d_data(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
     let err = |e: rusqlite::Error| Error::runtime(format!("{}: {e}", ctx.db));
@@ -981,8 +1009,10 @@ fn d_data(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
             }
         }
         if let Some(pad) = d.common_pad() {
-            out.finding("warn", "D1", d.f.lo, d.f.lo + d.size().unwrap_or(1).max(1) as i64,
-                         format!("{name} at {:#x}: a toolchain effect, no overrun: cl wrote the common's size as {:#x}, its declared type is {:#x} bytes ({pad} bytes of pad; cl's padded common size depends on where the name falls in the object's symbol table); the extent is the declared size", d.f.lo, d.size().unwrap_or(0) + pad, d.size().unwrap_or(0)),
+            let decl = d.size().unwrap_or(0);
+            out.finding("warn", "D1", d.f.lo, d.f.lo + decl.max(1) as i64,
+                         format!("{name} at {:#x}: a toolchain effect, no overrun: cl wrote the common's size as {:#x}, its declared type is {decl:#x} bytes \
+                                  ({pad} bytes of pad); {}; the extent is the declared size", d.f.lo, decl + pad, common_bump_cause(d, &objs, decl)),
                          &d.f.by);
         }
         if d.symbol().map(|s| s.common()).unwrap_or(false) {
