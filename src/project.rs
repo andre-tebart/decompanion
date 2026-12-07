@@ -127,8 +127,8 @@ pub struct Target {
     /// the module definitions of import libraries (`import_defs`, paths as written): LIB /DEF makes each for the full
     /// link (implib.rs)
     pub import_defs: Vec<String>,
-    /// the libraries' search order (`library_order`, file names as written): the link searches the named ones in this
-    /// order (link.rs apply_library_order)
+    /// the libraries' search order (`library_order`, file names as written): every library of the link, searched in
+    /// this order (link.rs library_search_order)
     pub library_order: Vec<String>,
     /// the link's time stamp (`link_time`, seconds since 1970): LINK gets it as LNKCRT_TIME (link.rs)
     pub link_time: Option<u32>,

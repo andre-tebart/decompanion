@@ -127,7 +127,7 @@ cflags = ["/O2", "/Gy"]
 archives = ["{toolchain.root}/VC98/Lib/LIBC.LIB"]
 resources = ["res/game.rc"]        # the resource scripts RC compiles for the link
 import_defs = ["lib/mss32.def"]    # module definitions LIB /DEF makes import libraries of, for DLLs no SDK has
-library_order = ["dxguid.lib", "ddraw.lib"]  # the search order of these libraries (see Library order)
+library_order = ["kernel32.lib", "ddraw.lib", "LIBC.LIB"]  # every library of the link in search order (see Library order)
 link_time = "0x3f7a867a"           # the link's time stamp, through the toolchain's LNKCRT_TIME (see Link time stamp)
 reason.compiler = "..."            # every declaration carries its reason
 
@@ -208,15 +208,19 @@ unit's data in definition order). `the image's N at the image's addresses` means
 
 LINK searches the libraries in command-line order, and that order shows in the binary: the import directory holds
 the DLLs' descriptors in the order LINK searched their import libraries, library code and data lie in search order,
-and the Rich header lists the comp ids in reverse order of the first object that carried each. dcp's link line is
-the import libraries in the import directory's order, then the declared archives, sorted where the binary's
-sections order their first contributions (`library order from the image: ...`). Where the binary decides nothing
-(a GUID library and an import library contribute nothing to the same section), declare the order:
-`library_order = ["dxguid.lib", "ddraw.lib"]` with `reason.library_order`, library file names, import libraries
-and archives mixed, case-insensitive. The named libraries are searched as one block in the declared order, from the
-place the first of them has in the computed order; the others keep their computed order around the block
-(`library order declared: dxguid.lib < ddraw.lib (computed: ddraw.lib < dxguid.lib)`). A name the link does not
-search, and import libraries named against the import directory's descriptor order, are link errors.
+and the Rich header lists the comp ids in reverse order of the first object that carried each. The link line comes
+from declarations only: `library_order = [...]` with `reason.library_order` names every library of the link (file
+names, import libraries and archives mixed, case-insensitive) in its search order; without one, the import
+libraries by file name, then the declared archives in declaration order (`library order: not declared, ...`). A
+name the link does not search, a library named twice or not at all, and import libraries against the import
+directory's descriptor order (the import directory would not be the binary's) are link errors.
+
+The binary's facts are a note, never the link line: the chains each source shows (the import directory, every
+section's first contributions of placed members, import thunks and library units, the Rich header's comp ids only
+one library carries), the ones our order goes against, and an order that holds them all, to paste:
+`library order of the image: .text: dinput.lib < mss32.lib < ddraw.lib < libc.lib; Rich: dxguid.lib < ddraw.lib;
+import directory: kernel32.lib < user32.lib < ...; ours against Rich (ddraw.lib before dxguid.lib); it gives
+library_order = ["kernel32.lib", ...]`. Where the chains say nothing the proposal keeps the order used.
 
 After the link, when our Rich entries are the binary's in another order, the report names the order the binary's
 Rich header implies for the libraries with a comp id of their own: `Rich order: ours ...; the image's ...; read
@@ -225,12 +229,10 @@ dxguid.lib < ddraw.lib < strmiids.lib (ours: ...): library_order can declare it`
 
 ### Aliases
 
-A datum the sources name twice (two `extern` names with one address comment) links through `aliases.obj`, one weak
-external per name an object references that no object defines, to the defined one. It is a generated object, no
-source, and LINK counts it in the Rich header (0.0 +1), so the report names the names that needed it
-(`aliases.obj: 1 name(s) the objects reference resolve to another name of their datum: _xW -> _x; ...`): one name
-per datum in the sources (`dcp rename`) or a view (`#define xW (*(int *)&x)`) makes it unnecessary. A view is a
-macro and never an alias; no aliases.obj is written when nothing references an alias name.
+dcp generates no object: a datum the sources name twice (two `extern` names with one address comment) leaves the
+name no object defines unresolved, in the link's `aliases` class (`_xW  ->  x  (0x...; one name per datum: dcp rename
+xW x, or a view #define xW (*(T *)&x))`). One name per datum in the sources (`dcp rename`) or a view, which is a
+macro and no symbol, resolves it.
 
 ### Link time stamp
 

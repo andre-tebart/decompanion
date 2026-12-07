@@ -548,56 +548,6 @@ pub fn comp_ids<'a>(objs: impl IntoIterator<Item = &'a Obj>) -> std::collections
     out
 }
 
-/// An object whose only content is one weak external per (alias, canonical) pair (storage class
-/// WEAK_EXTERNAL, aux characteristics 3: search alias): LINK resolves the alias to the canonical symbol.
-pub fn alias_object(aliases: &[(String, String)]) -> Vec<u8> {
-    let mut strtab: Vec<u8> = vec![];
-    let mut namefield = |n: &str| -> Vec<u8> {
-        if n.len() <= 8 {
-            let mut f = n.as_bytes().to_vec();
-            f.resize(8, 0);
-            f
-        } else {
-            let off = 4 + strtab.len() as u32;
-            strtab.extend(n.as_bytes());
-            strtab.push(0);
-            [0u32.to_le_bytes(), off.to_le_bytes()].concat()
-        }
-    };
-    let sym = |field: Vec<u8>, cls: u8, naux: u8| -> Vec<u8> { [field, 0u32.to_le_bytes().to_vec(), 0i16.to_le_bytes().to_vec(), 0u16.to_le_bytes().to_vec(), vec![cls, naux]].concat() };
-    let mut idx = 2 * aliases.len() as u32;
-    let mut target: Vec<(String, u32)> = vec![];
-    for (_, c) in aliases {
-        if !target.iter().any(|(t, _)| t == c) {
-            target.push((c.clone(), idx));
-            idx += 1;
-        }
-    }
-    let mut body = vec![];
-    for (a, c) in aliases {
-        body.extend(sym(namefield(a), 105, 1));
-        let t = target.iter().find(|(x, _)| x == c).unwrap().1;
-        body.extend(t.to_le_bytes());
-        body.extend(3u32.to_le_bytes());
-        body.extend([0u8; 10]);
-    }
-    for (c, _) in &target {
-        body.extend(sym(namefield(c), 2, 0));
-    }
-    let mut out = vec![];
-    out.extend(0x14cu16.to_le_bytes());
-    out.extend(0u16.to_le_bytes());
-    out.extend(0u32.to_le_bytes());
-    out.extend(20u32.to_le_bytes());
-    out.extend(idx.to_le_bytes());
-    out.extend(0u16.to_le_bytes());
-    out.extend(0u16.to_le_bytes());
-    out.extend(body);
-    out.extend((4 + strtab.len() as u32).to_le_bytes());
-    out.extend(strtab);
-    out
-}
-
 /// The object with its symbols renamed: a symbol whose undecorated name (`_f`, `_f@12`, `@f@8`, `f`) is a key of
 /// mapping takes the value, decorated alike; every other byte stays (a long new name is appended to the string
 /// table, whose old strings stay where section names may point). None when the object is not laid out as CL writes
@@ -803,12 +753,46 @@ mod tests {
         assert!(archive_members(b"MZ").is_err());
     }
 
+    /// An object of external symbols only (no sections), each name in the symbol table or the string table.
+    fn symbols_object(names: &[&str]) -> Vec<u8> {
+        let mut strtab: Vec<u8> = vec![];
+        let mut body = vec![];
+        for n in names {
+            if n.len() <= 8 {
+                let mut f = n.as_bytes().to_vec();
+                f.resize(8, 0);
+                body.extend(f);
+            } else {
+                body.extend(0u32.to_le_bytes());
+                body.extend((4 + strtab.len() as u32).to_le_bytes());
+                strtab.extend(n.as_bytes());
+                strtab.push(0);
+            }
+            body.extend(0u32.to_le_bytes()); // value
+            body.extend(0i16.to_le_bytes()); // section: undefined
+            body.extend(0u16.to_le_bytes()); // type
+            body.extend([2u8, 0]); // EXTERNAL, no aux
+        }
+        let mut out = vec![];
+        out.extend(0x14cu16.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(20u32.to_le_bytes());
+        out.extend((names.len() as u32).to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(body);
+        out.extend((4 + strtab.len() as u32).to_le_bytes());
+        out.extend(strtab);
+        out
+    }
+
     #[test]
-    fn alias_objects_parse_back() {
-        let o = Obj::parse(&alias_object(&[("_a".into(), "_canonical_target".into()), ("_b".into(), "_canonical_target".into())])).unwrap();
+    fn symbols_parse_back() {
+        let o = Obj::parse(&symbols_object(&["_a", "_canonical_target"])).unwrap();
         let names: Vec<&str> = o.symbols.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["_a", "_b", "_canonical_target"]);
-        assert_eq!((o.symbols[0].cls, o.symbols[2].cls, o.symbols[2].external()), (105, 2, true));
+        assert_eq!(names, ["_a", "_canonical_target"]);
+        assert_eq!((o.symbols[1].cls, o.symbols[1].external(), o.symbols[1].unresolved()), (2, true, true));
         let s = Symbol { index: 0, name: "__imp__Sleep@4".into(), value: 0, secnum: 0, typ: 0, cls: 2 };
         assert!(s.unresolved() && s.dllimport() && s.imported() == Some("_Sleep@4") && s.key("x.obj") == "__imp__Sleep@4");
         let c = Symbol { index: 0, name: "??_C@_05hello".into(), value: 0, secnum: 1, typ: 0, cls: 2 };
@@ -817,7 +801,7 @@ mod tests {
 
     #[test]
     fn symbols_renamed() {
-        let b = alias_object(&[("_a".into(), "_get@4".into()), ("_b".into(), "__x".into())]);
+        let b = symbols_object(&["_a", "_b", "_get@4", "__x"]);
         let m: std::collections::BTreeMap<String, String> = [("get".to_string(), "read_counter".to_string()), ("_x".into(), "y".into()),
                                                              ("a".into(), "b2".into())].into();
         let o = Obj::parse(&rename_symbols(&b, &m).unwrap()).unwrap();

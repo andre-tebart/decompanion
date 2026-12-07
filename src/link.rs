@@ -215,7 +215,11 @@ impl Ctx<'_> {
                 continue;
             }
             if let Some(&a) = addrs.iter().find(|a| data_at.get(a).is_some_and(|n| *n != cn)) {
-                out.get_mut("aliases").unwrap().push(format!("{u}  ->  {}  ({a:#010x})", data_at[&a]));
+                // another name of a datum the sources define under one name: no object resolves it (no generated
+                // alias object); one name per datum, or a view, which is a macro and no symbol
+                let d = &data_at[&a];
+                out.get_mut("aliases").unwrap().push(format!("{u}  ->  {d}  ({a:#010x}; one name per datum: dcp rename {cn} {d}, or a view \
+                                                              #define {cn} (*(T *)&{d}))"));
                 continue;
             }
             if addrs.is_empty() {
@@ -255,14 +259,22 @@ impl Ctx<'_> {
         Ok(CLASSES.iter().map(|c| (c.to_string(), out.remove(c).unwrap())).collect())
     }
 
-    /// The libraries in the order the image shows (LINK places library contributions in the order it searches the
-    /// libraries); (libraries, the chains used).
-    fn library_order(&self, libs: Vec<String>, lib_units: &[(i64, String)], import_libs: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+    /// What the image says about the library search order (LINK places library contributions in the order it
+    /// searches the libraries), per source -> [(library key, rank)]: the import directory (`import_libs` in its
+    /// descriptor order: LINK pulls each DLL's descriptor when it searches its import library first), every section
+    /// (the first contribution of each library: its placed members, import thunks, library units), the Rich header
+    /// (`lib_ids`: the comp ids only one library carries, rich_library_order). Facts to check and propose an order
+    /// with, never the build's order.
+    fn library_facts(&self, lib_units: &[(i64, String)], import_libs: &[String], lib_ids: &[(String, BTreeSet<u32>)], own: &BTreeSet<u32>)
+                     -> Result<BTreeMap<String, Vec<(String, i64)>>, String> {
         let mut first: BTreeMap<String, Vec<(String, i64)>> = BTreeMap::new();
-        // LINK pulls each DLL's import descriptor in the order it searches the import libraries: the import
-        // directory's order is the command line's
         if import_libs.len() > 1 {
             first.insert("import directory".into(), import_libs.iter().enumerate().map(|(k, l)| (name_of(l).to_lowercase(), k as i64)).collect());
+        }
+        let rich: Vec<u32> = self.img.rich().iter().map(|e| e.0 << 16 | e.1).collect();
+        let by_rich = rich_library_order(&rich, lib_ids, own);
+        if by_rich.len() > 1 {
+            first.insert("Rich".into(), by_rich.iter().map(|(k, l)| (l.to_string(), *k as i64)).collect());
         }
         let seen = |k: String, at: i64, first: &mut BTreeMap<String, Vec<(String, i64)>>| {
             if let Some(sec) = self.img.section_of(at as u32) {
@@ -288,31 +300,41 @@ impl Ctx<'_> {
         for (lo, lib) in lib_units {
             seen(lib.to_lowercase(), *lo, &mut first);
         }
-        Ok(order_libraries(libs, &first))
+        Ok(first)
     }
 }
 
-/// The libraries ordered by the image's sections' first contributions (section -> [(library key, first address)]
-/// in the order they were seen): every pair that follows one another in a section is a precedence; a topological
-/// sort keeps the given order wherever the image says nothing; a contradiction keeps the given order and says so.
-pub fn order_libraries(libs: Vec<String>, first: &BTreeMap<String, Vec<(String, i64)>>) -> (Vec<String>, Vec<String>) {
+/// The image's chains over the link's libraries (`facts`: source -> [(library key, rank)]): per source, the
+/// libraries of the link it orders, by rank; only the ones that order two or more.
+pub fn image_chains(libs: &[String], facts: &BTreeMap<String, Vec<(String, i64)>>) -> Vec<(String, Vec<String>)> {
+    let keys: HashSet<String> = libs.iter().map(|l| name_of(l).to_lowercase()).collect();
+    let mut out = vec![];
+    for (src, d) in facts {
+        let mut d = d.clone();
+        d.sort_by_key(|x| x.1);
+        let chain: Vec<String> = d.into_iter().map(|x| x.0).filter(|k| keys.contains(k)).collect();
+        if chain.len() > 1 {
+            out.push((src.clone(), chain));
+        }
+    }
+    out
+}
+
+/// The libraries in an order every chain holds (each pair that follows one another in a chain is a precedence): a
+/// topological sort that keeps the given order wherever the chains say nothing. None when the chains contradict each
+/// other.
+pub fn order_libraries(libs: &[String], chains: &[(String, Vec<String>)]) -> Option<Vec<String>> {
     let key = |x: &str| name_of(x).to_lowercase();
     let mut keys: Vec<String> = vec![];
-    for x in &libs {
+    for x in libs {
         if !keys.contains(&key(x)) {
             keys.push(key(x));
         }
     }
     let pos: HashMap<&str, usize> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
     let mut succ: HashMap<&str, BTreeSet<&str>> = keys.iter().map(|k| (k.as_str(), BTreeSet::new())).collect();
-    let mut chains = vec![];
-    for (sec, d) in first {
-        let mut d = d.clone();
-        d.sort_by_key(|x| x.1);
-        let chain: Vec<&str> = d.iter().filter_map(|(k, _)| pos.get_key_value(k.as_str()).map(|x| *x.0)).collect();
-        if chain.len() > 1 {
-            chains.push(format!("{sec}: {}", chain.join(" < ")));
-        }
+    for (_, chain) in chains {
+        let chain: Vec<&str> = chain.iter().filter_map(|k| pos.get_key_value(k.as_str()).map(|x| *x.0)).collect();
         for w in chain.windows(2) {
             succ.get_mut(w[0]).unwrap().insert(w[1]);
         }
@@ -339,13 +361,81 @@ pub fn order_libraries(libs: Vec<String>, first: &BTreeMap<String, Vec<(String, 
         ready.sort_by_key(|k| pos[k]);
     }
     if out.len() != keys.len() {
-        chains.push("the image's orders contradict each other: the given order is kept".into());
-        return (libs, chains);
+        return None;
     }
     let rank: HashMap<&str, usize> = out.iter().enumerate().map(|(i, k)| (*k, i)).collect();
-    let mut libs = libs;
+    let mut libs = libs.to_vec();
     libs.sort_by_key(|x| rank[key(x).as_str()]);
-    (libs, chains)
+    Some(libs)
+}
+
+/// The search order of the link, from declarations only: the declared `library_order` (file names, case-insensitive),
+/// which names every library of the link, else `libs` as given (the import libraries by file name, then the declared
+/// archives in declaration order). The image's chains (`facts`, library_facts) are checked against it and give the
+/// proposal, a complete `library_order = [...]`. A declared order against the import directory's descriptor order
+/// is an error: LINK pulls the descriptors in the order it searches the import libraries, so the import directory
+/// would not be the image's. Any other contradiction is a note: what a section's first contributions or the Rich
+/// order show can also come from members the link does not pull as the original's did. (libraries, errors, notes)
+pub fn library_search_order(libs: Vec<String>, declared: &[String], facts: &BTreeMap<String, Vec<(String, i64)>>) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let key = |x: &str| name_of(x).to_lowercase();
+    let chains = image_chains(&libs, facts);
+    let proposal = order_libraries(&libs, &chains);
+    let mut errors = vec![];
+    let mut notes = vec![];
+    let used = if declared.is_empty() {
+        notes.push(format!("library order: not declared, the import libraries by file name, then the archives as declared: {}",
+                           libs.iter().map(|l| key(l)).collect::<Vec<_>>().join(" < ")));
+        libs.clone()
+    } else {
+        let mut named: Vec<String> = vec![];
+        for d in declared {
+            let k = key(d);
+            if named.contains(&k) {
+                errors.push(format!("library_order names {d} twice"));
+            } else if !libs.iter().any(|l| key(l) == k) {
+                errors.push(format!("library_order: {d} is no library of the link (the link searches {})",
+                                    libs.iter().map(|l| name_of(l)).collect::<Vec<_>>().join(", ")));
+            } else {
+                named.push(k);
+            }
+        }
+        let missing: Vec<String> = libs.iter().map(|l| key(l)).filter(|k| !named.contains(k)).collect();
+        if !missing.is_empty() {
+            errors.push(format!("library_order does not name {} (it names every library of the link, searched in its order)", missing.join(", ")));
+        }
+        let mut used: Vec<String> = named.iter().filter_map(|k| libs.iter().find(|l| key(l) == *k).cloned()).collect();
+        used.extend(libs.iter().filter(|l| missing.contains(&key(l))).cloned());
+        notes.push(format!("library order declared: {}", used.iter().map(|l| key(l)).collect::<Vec<_>>().join(" < ")));
+        used
+    };
+    // the chains the order used breaks: the first pair out of order of each
+    let at: HashMap<String, usize> = used.iter().enumerate().map(|(i, l)| (key(l), i)).collect();
+    let mut against = vec![];
+    for (src, chain) in &chains {
+        if let Some(w) = chain.windows(2).find(|w| at[&w[0]] > at[&w[1]]) {
+            if src == "import directory" && !declared.is_empty() {
+                errors.push(format!("library_order: {} before {}, but the image's import directory holds the descriptor of {} first (LINK pulls the \
+                                     descriptors in the order it searches the import libraries)", w[1], w[0], w[0]));
+            } else {
+                against.push(format!("{src} ({} before {})", w[1], w[0]));
+            }
+        }
+    }
+    if !chains.is_empty() {
+        let mut line = format!("library order of the image: {}", chains.iter().map(|(s, c)| format!("{s}: {}", c.join(" < "))).collect::<Vec<_>>().join("; "));
+        if !against.is_empty() {
+            line += &format!("; ours against {}", against.join(", "));
+        }
+        match &proposal {
+            Some(o) if declared.is_empty() || !against.is_empty() || !errors.is_empty() => {
+                line += &format!("; it gives library_order = [{}]", o.iter().map(|l| format!("\"{}\"", key(l))).collect::<Vec<_>>().join(", "));
+            }
+            Some(_) => {}
+            None => line += "; the image's chains contradict each other: no order holds them all",
+        }
+        notes.push(line);
+    }
+    (used, errors, notes)
 }
 
 /// The functions the original's /OPT:REF removed (`/* removed by /OPT:REF: ... */`) that our link holds after all
@@ -410,89 +500,19 @@ pub fn rich_report(p: &Project) -> Result<Option<(Vec<String>, bool)>, String> {
     Ok(Some((lines, differ == 0)))
 }
 
-/// The weak externals of aliases.obj: (alias symbol, canonical symbol) for every source name of a data address
-/// (`names`: address, name, whether it is a view) that no object defines, another name of that address is defined,
-/// and an object references (`referenced`: the objects' undefined externals). A view (`#define B (*(int *)&A)`) is
-/// a macro, no symbol: never an alias. A name nothing references needs none. Sorted by alias.
-pub fn alias_pairs(names: &[(i64, String, bool)], defined: &HashSet<String>, referenced: &HashSet<String>) -> Vec<(String, String)> {
-    let mut by_addr: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
-    for (a, n, view) in names {
-        if !view {
-            by_addr.entry(*a).or_default().insert(format!("_{n}"));
-        }
-    }
-    let mut out = vec![];
-    for syms in by_addr.values() {
-        let Some(canon) = syms.iter().find(|s| defined.contains(*s)) else { continue };
-        out.extend(syms.iter().filter(|s| *s != canon && !defined.contains(*s) && referenced.contains(*s)).map(|s| (s.clone(), canon.clone())));
-    }
-    out.sort();
-    out
-}
-
-/// The link report's line for aliases.obj (none without one): the names that needed it. A generated object is no
-/// source: the honest fix is one name per datum in the sources.
-pub fn alias_note(pairs: &[(String, String)]) -> Option<String> {
-    if pairs.is_empty() {
-        return None;
-    }
-    let more = if pairs.len() > 8 { format!(" (+{} more)", pairs.len() - 8) } else { String::new() };
-    Some(format!("aliases.obj: {} name(s) the objects reference resolve to another name of their datum: {}{more}; a generated object, no source \
-                  (Rich 0.0 +1): one name per datum in the sources (dcp rename) or a view (#define B (*(T *)&A)) makes it unnecessary",
-                 pairs.len(), pairs.iter().take(8).map(|(a, c)| format!("{a} -> {c}")).collect::<Vec<_>>().join(", ")))
-}
-
-/// The declared library search order (`library_order`: file names, case-insensitive) applied to the computed one:
-/// the named libraries are searched as one block, in the declared order, from the place of the first of them in the
-/// computed order; the others keep their computed order around the block. Checked against the facts: the import
-/// directory's descriptor order is the search order of the import libraries (LINK pulls a DLL's descriptor when it
-/// searches its library first), so declared import libraries out of that order are a contradiction. (libraries,
-/// errors, the note).
-pub fn apply_library_order(libs: Vec<String>, declared: &[String], import_libs: &[String]) -> (Vec<String>, Vec<String>, Option<String>) {
-    if declared.is_empty() {
-        return (libs, vec![], None);
-    }
-    let key = |x: &str| name_of(x).to_lowercase();
-    let mut errors = vec![];
-    let mut named: Vec<String> = vec![];
-    for d in declared {
-        let k = key(d);
-        if named.contains(&k) {
-            errors.push(format!("library_order names {d} twice"));
-        } else if !libs.iter().any(|l| key(l) == k) {
-            errors.push(format!("library_order: {d} is no library of the link (the link searches {})",
-                                libs.iter().map(|l| name_of(l)).collect::<Vec<_>>().join(", ")));
-        } else {
-            named.push(k);
-        }
-    }
-    let imp: Vec<String> = import_libs.iter().map(|l| key(l)).collect();
-    let in_dir: Vec<&String> = named.iter().filter(|k| imp.contains(k)).collect();
-    for w in in_dir.windows(2) {
-        let (a, b) = (imp.iter().position(|x| x == w[0]).unwrap(), imp.iter().position(|x| x == w[1]).unwrap());
-        if a > b {
-            errors.push(format!("library_order: {} before {}, but the image's import directory holds the descriptor of {} first (LINK pulls the \
-                                 descriptors in the order it searches the import libraries)", w[0], w[1], w[1]));
-        }
-    }
-    if named.is_empty() {
-        return (libs, errors, None);
-    }
-    let before: Vec<String> = libs.iter().map(|l| key(l)).filter(|k| named.contains(k)).collect();
-    let at = libs.iter().take_while(|l| !named.contains(&key(l))).count();
-    let (mut block, mut rest): (Vec<String>, Vec<String>) = (vec![], vec![]);
-    for l in libs {
-        if named.contains(&key(&l)) { block.push(l) } else { rest.push(l) }
-    }
-    block.sort_by_key(|l| named.iter().position(|k| *k == key(l)));
-    let mut out = rest;
-    out.splice(at..at, block);
-    let note = if before == named {
-        format!("library order declared: {} (the computed order already)", named.join(" < "))
-    } else {
-        format!("library order declared: {} (computed: {})", named.join(" < "), before.join(" < "))
+/// The libraries in the order a Rich header (`seq`: its comp ids, prodid << 16 | build, in its order) implies: LINK
+/// lists the comp ids in reverse order of the first object that carries each, so a comp id only one library carries
+/// (`libs`: each library's comp ids; the ids of our own objects and 0.0 left out) places that library, by its first
+/// position from the end. (that position, library)
+pub fn rich_library_order<'a>(seq: &[u32], libs: &'a [(String, BTreeSet<u32>)], own: &BTreeSet<u32>) -> Vec<(usize, &'a str)> {
+    let unique = |l: &(String, BTreeSet<u32>)| -> Vec<u32> {
+        l.1.iter().copied().filter(|c| *c != 0 && !own.contains(c) && !libs.iter().any(|o| o.0 != l.0 && o.1.contains(c))).collect()
     };
-    (out, errors, Some(note))
+    let mut v: Vec<(usize, &str)> = libs.iter().filter_map(|l| {
+        unique(l).iter().filter_map(|c| seq.iter().rposition(|x| x == c).map(|i| seq.len() - 1 - i)).min().map(|p| (p, l.0.as_str()))
+    }).collect();
+    v.sort();
+    v
 }
 
 /// The Rich entries' order of our link against the image's (none when equal). LINK lists the comp ids in reverse
@@ -515,18 +535,7 @@ pub fn rich_order_note(image: &[(u32, u32, u32)], ours: &[(u32, u32, u32)], libs
     } else {
         "Rich: other entries than the image's (dcp rich)".to_string()
     };
-    // the libraries by the first position (from the end) of a comp id only they carry
-    let unique = |l: &(String, BTreeSet<u32>)| -> Vec<u32> {
-        l.1.iter().copied().filter(|c| *c != 0 && !own.contains(c) && !libs.iter().any(|o| o.0 != l.0 && o.1.contains(c))).collect()
-    };
-    let order = |seq: &[u32]| -> Vec<(usize, &str)> {
-        let mut v: Vec<(usize, &str)> = libs.iter().filter_map(|l| {
-            unique(l).iter().filter_map(|c| seq.iter().rposition(|x| x == c).map(|i| seq.len() - 1 - i)).min().map(|p| (p, l.0.as_str()))
-        }).collect();
-        v.sort();
-        v
-    };
-    let (oa, ob) = (order(&a), order(&b));
+    let (oa, ob) = (rich_library_order(&a, libs, own), rich_library_order(&b, libs, own));
     let names = |v: &[(usize, &str)]| v.iter().map(|x| x.1).collect::<Vec<_>>().join(" < ");
     let common: Vec<&str> = oa.iter().map(|x| x.1).filter(|n| ob.iter().any(|y| y.1 == *n)).collect();
     let ob_common: Vec<&str> = ob.iter().map(|x| x.1).filter(|n| common.contains(n)).collect();
@@ -918,14 +927,8 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     rep.objects = objs.len();
     rep.linked = objs.clone();
     rep.map = native_path(&format!("{out_dir}/{}.map", p.target_name));
-    let mut defined: HashSet<String> = HashSet::new();
     let mut includes: Vec<String> = vec![];
     for (u, o) in &parsed {
-        for s in &o.symbols {
-            if s.defined() && s.external() {
-                defined.insert(s.name.clone());
-            }
-        }
         if lib_of(u).is_some() {
             continue;
         }
@@ -951,20 +954,9 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     if let Some(e) = x.tools.entry_object(kind, &out_dir, user.as_deref())? {
         extra.push(e);
     }
-    // aliases: several source names of one data address, the ones an object references (alias_pairs)
-    let src_data_names: Vec<(i64, String, bool)> = names.iter()
-        .filter(|f| f.s("origin") == Some("source") && &*f.rule == "L.src" && !src_names.contains_key(&f.lo))
-        .map(|f| (f.lo, f.s("name").unwrap_or("").to_string(), f.value.get("view").is_some_and(|v| !v.is_null()))).collect();
-    let referenced: HashSet<String> = parsed.iter().flat_map(|(_, o)| o.symbols.iter().filter(|s| s.unresolved()).map(|s| s.name.clone())).collect();
-    let aliases = alias_pairs(&src_data_names, &defined, &referenced);
-    let alias_path = native_path(&format!("{out_dir}/aliases.obj"));
-    if aliases.is_empty() {
-        let _ = std::fs::remove_file(&alias_path);
-    } else {
-        std::fs::write(&alias_path, crate::coff::alias_object(&aliases)).map_err(|e| e.to_string())?;
-        extra.push(alias_path);
-    }
-    rep.notes.extend(alias_note(&aliases));
+    // no generated object: a name that is another name of a datum stays unresolved (classify: aliases); the
+    // aliases.obj an earlier dcp wrote goes
+    let _ = std::fs::remove_file(native_path(&format!("{out_dir}/aliases.obj")));
     let mut declared: Vec<String> = p.lib_archives().unwrap_or_default();
     let mut missing_libs = vec![];
     let imports = img.imports();
@@ -1011,7 +1003,10 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     // the declared archives that are no import library, linked unchanged; their data members against the image's
     // after the link (data_member_notes)
     let data_archives = declared.clone();
+    // the order without a declared library_order (library_search_order): the import libraries by file name (the
+    // import directory's order is the image's, a fact to check against, not an input), then the archives as declared
     let mut libs: Vec<String> = import_libs.clone();
+    libs.sort_by_key(|l| name_of(l).to_lowercase());
     libs.extend(declared);
     for (key, units) in &members {
         let Some(k) = libs.iter().position(|l| name_of(l).to_lowercase() == *key) else {
@@ -1051,18 +1046,25 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
             }
         }
     }
-    let (libs, chains) = x.library_order(libs, &lib_units, &import_libs)?;
-    if !chains.is_empty() {
-        rep.notes.push(format!("library order from the image: {}", chains.join("; ")));
+    // the search order from declarations only; the image's facts (the Rich header with the archives' comp ids
+    // among them) check it and propose one (library_search_order)
+    let mut lib_ids = vec![];
+    let mut rich = vec![];
+    for l in &libs {
+        match x.archive_comp_ids(l) {
+            Ok(ids) => lib_ids.push((name_of(l).to_lowercase(), ids)),
+            Err(e) => rich.push(format!("Rich: {e}")),
+        }
     }
-    // the declared search order over the computed one (apply_library_order)
+    let own: BTreeSet<u32> = parsed.iter().map(|(_, o)| o.comp_id().unwrap_or(0)).collect();
+    let facts = x.library_facts(&lib_units, &import_libs, &lib_ids, &own)?;
     let (order_decl, order_reason) = p.library_order_decl();
     if !order_decl.is_empty() && order_reason.is_empty() {
         rep.errors.push("library_order is declared without a reason (reason.library_order)".into());
     }
-    let (libs, order_errors, order_note) = apply_library_order(libs, &order_decl, &import_libs);
+    let (libs, order_errors, order_notes) = library_search_order(libs, &order_decl, &facts);
     rep.errors.extend(order_errors);
-    rep.notes.extend(order_note);
+    rep.notes.extend(order_notes);
     // the declared link time stamp, through the toolchain's LNKCRT_TIME hook (vc6::link_time_hook)
     let mut link_env: Vec<(String, String)> = vec![];
     let (link_time, time_reason) = p.link_time_decl();
@@ -1159,7 +1161,7 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     let _ = std::fs::remove_file(&out);
     let mut res = x.tools.link(&job)?;
     std::fs::write(native_path(&format!("{out_dir}/link.log")), &res.log).map_err(|e| e.to_string())?;
-    let (mut iat, mut hints, mut rsrc, mut data, mut header, mut rich) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+    let (mut iat, mut hints, mut rsrc, mut data, mut header) = (vec![], vec![], vec![], vec![], vec![]);
     if res.ok {
         match std::fs::read(&out).map_err(|e| format!("{out}: {e}")).and_then(crate::pe::Image::parse) {
             Ok(ours) => {
@@ -1171,14 +1173,6 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
                 rsrc = resource_notes(ours.resources(), img.resources());
                 data = data_notes(&img, &data_archives, &job.map_file);
                 header.push(header_note(&ours, &img));
-                let mut lib_ids = vec![];
-                for l in &libs {
-                    match x.archive_comp_ids(l) {
-                        Ok(ids) => lib_ids.push((name_of(l).to_lowercase(), ids)),
-                        Err(e) => rich.push(format!("Rich: {e}")),
-                    }
-                }
-                let own: BTreeSet<u32> = parsed.iter().map(|(_, o)| o.comp_id().unwrap_or(0)).collect();
                 rich.extend(rich_order_note(&img.rich(), &ours.rich(), &lib_ids, &own));
             }
             Err(e) => res.errors.push(format!("the linked image: {e}")),
@@ -1305,56 +1299,60 @@ mod tests {
 
     #[test]
     fn library_order_from_the_image() {
-        // per section, the first contributions follow one another (placed members, import thunks, library units);
-        // unconstrained libraries keep their given place
+        // per source, the libraries by rank (placed members, import thunks, library units: their first address);
+        // libraries no chain orders keep their given place
         let mut first: BTreeMap<String, Vec<(String, i64)>> = BTreeMap::new();
         first.insert(".text".into(), vec![("libc.lib".into(), 0x5de4a0), ("dinput.lib".into(), 0x5dd3e0), ("ddraw.lib".into(), 0x5de486),
-                                          ("mss32.lib".into(), 0x5de460)]);
+                                          ("mss32.lib".into(), 0x5de460), ("zlib.lib".into(), 0x5dd000)]);
         first.insert(".rdata".into(), vec![("libc.lib".into(), 0x5eef50), ("strmiids.lib".into(), 0x5eeee0)]);
         let libs: Vec<String> = ["C:/x/LIBC.LIB", "C:/x/DINPUT.LIB", "C:/x/STRMIIDS.LIB", "b/ddraw.lib", "b/gdi32.lib", "b/mss32.lib"].iter().map(|s| s.to_string()).collect();
-        let (out, chains) = order_libraries(libs, &first);
+        let chains = image_chains(&libs, &first);
+        // zlib.lib is no library of the link: left out
+        assert_eq!(chains, [(".rdata".to_string(), vec!["strmiids.lib".to_string(), "libc.lib".into()]),
+                            (".text".into(), vec!["dinput.lib".into(), "mss32.lib".into(), "ddraw.lib".into(), "libc.lib".into()])]);
+        let out = order_libraries(&libs, &chains).unwrap();
         assert_eq!(out.iter().map(|p| name_of(p).to_lowercase()).collect::<Vec<_>>(), ["dinput.lib", "strmiids.lib", "gdi32.lib", "mss32.lib", "ddraw.lib", "libc.lib"]);
-        assert!(chains.contains(&".text: dinput.lib < mss32.lib < ddraw.lib < libc.lib".to_string()), "{chains:?}");
+        // chains that contradict each other: no order
+        assert!(order_libraries(&libs, &[("a".into(), vec!["libc.lib".into(), "ddraw.lib".into()]), ("b".into(), vec!["ddraw.lib".into(), "libc.lib".into()])]).is_none());
     }
 
     #[test]
-    fn aliases_skip_views_and_unreferenced_names() {
-        // 0x10: x defined, xB a view of it (a macro), xW referenced, xU nothing references; 0x20: y alone
-        let names = [(0x10, "x".to_string(), false), (0x10, "xB".into(), true), (0x10, "xW".into(), false), (0x10, "xU".into(), false),
-                     (0x20, "y".into(), false)];
-        let defined: HashSet<String> = ["_x".to_string(), "_y".into()].into();
-        let referenced: HashSet<String> = ["_xW".to_string(), "_xB".into(), "_y".into()].into();
-        let pairs = alias_pairs(&names, &defined, &referenced);
-        assert_eq!(pairs, [("_xW".to_string(), "_x".to_string())]);
-        assert_eq!(alias_note(&pairs).unwrap(),
-                   "aliases.obj: 1 name(s) the objects reference resolve to another name of their datum: _xW -> _x; a generated object, no source \
-                    (Rich 0.0 +1): one name per datum in the sources (dcp rename) or a view (#define B (*(T *)&A)) makes it unnecessary");
-        // nothing references an alias: no aliases.obj, no note
-        let none = alias_pairs(&names, &defined, &HashSet::new());
-        assert!(none.is_empty() && alias_note(&none).is_none());
-    }
-
-    #[test]
-    fn declared_library_order() {
-        let libs: Vec<String> = ["C:/sdk/kernel32.lib", "C:/sdk/user32.lib", "C:/dx/mss32.lib", "C:/dx/DDRAW.LIB", "C:/vc/LIBC.LIB", "C:/dx/dxguid.lib",
-                                 "C:/dx/strmiids.lib"].iter().map(|s| s.to_string()).collect();
-        let imports = &libs[..4];
-        let names = |v: &[String]| v.iter().map(|l| name_of(l)).collect::<Vec<_>>();
-        // the named ones as one block from the first one's place, the others around it as computed
-        let (out, errors, note) = apply_library_order(libs.clone(), &["dxguid.lib".into(), "ddraw.lib".into()], imports);
-        assert_eq!(names(&out), ["kernel32.lib", "user32.lib", "mss32.lib", "dxguid.lib", "DDRAW.LIB", "LIBC.LIB", "strmiids.lib"]);
+    fn library_order_declared_only() {
+        let libs: Vec<String> = ["C:/sdk/kernel32.lib", "C:/sdk/user32.lib", "C:/dx/DDRAW.LIB", "C:/dx/mss32.lib", "C:/vc/LIBC.LIB", "C:/dx/dxguid.lib"]
+            .iter().map(|s| s.to_string()).collect();
+        let mut facts: BTreeMap<String, Vec<(String, i64)>> = BTreeMap::new();
+        facts.insert("import directory".into(), vec![("user32.lib".into(), 0), ("mss32.lib".into(), 1), ("ddraw.lib".into(), 2), ("kernel32.lib".into(), 3)]);
+        facts.insert("Rich".into(), vec![("dxguid.lib".into(), 3), ("ddraw.lib".into(), 5)]);
+        facts.insert(".text".into(), vec![("libc.lib".into(), 0x5000), ("mss32.lib".into(), 0x4000)]);
+        let names = |v: &[String]| v.iter().map(|l| name_of(l).to_lowercase()).collect::<Vec<_>>();
+        // nothing declared: the given order (import libraries by name, then the archives), the image's chains a note
+        // with the complete proposal
+        let (out, errors, notes) = library_search_order(libs.clone(), &[], &facts);
+        assert!(out == libs && errors.is_empty(), "{errors:?}");
+        assert_eq!(notes, ["library order: not declared, the import libraries by file name, then the archives as declared: kernel32.lib < user32.lib < \
+                            ddraw.lib < mss32.lib < libc.lib < dxguid.lib",
+                           "library order of the image: .text: mss32.lib < libc.lib; Rich: dxguid.lib < ddraw.lib; import directory: user32.lib < mss32.lib < \
+                            ddraw.lib < kernel32.lib; ours against Rich (ddraw.lib before dxguid.lib), import directory (ddraw.lib before mss32.lib); \
+                            it gives library_order = [\"user32.lib\", \"mss32.lib\", \"libc.lib\", \"dxguid.lib\", \"ddraw.lib\", \
+                            \"kernel32.lib\"]"]);
+        // the proposal declared: the build's order, nothing against it
+        let proposal: Vec<String> = ["user32.lib", "mss32.lib", "libc.lib", "dxguid.lib", "DDRAW.LIB", "kernel32.lib"].iter().map(|s| s.to_string()).collect();
+        let (out, errors, notes) = library_search_order(libs.clone(), &proposal, &facts);
+        assert_eq!(names(&out), ["user32.lib", "mss32.lib", "libc.lib", "dxguid.lib", "ddraw.lib", "kernel32.lib"]);
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(note.unwrap(), "library order declared: dxguid.lib < ddraw.lib (computed: ddraw.lib < dxguid.lib)");
-        // without a declaration nothing changes
-        let (same, errors, note) = apply_library_order(libs.clone(), &[], imports);
-        assert!(same == libs && errors.is_empty() && note.is_none());
-        // the import directory's order is a fact; an unknown name and a doubled one are errors
-        let (_, errors, _) = apply_library_order(libs.clone(), &["user32.lib".into(), "Kernel32.lib".into(), "zlib.lib".into(), "USER32.LIB".into()], imports);
-        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert_eq!(notes[0], "library order declared: user32.lib < mss32.lib < libc.lib < dxguid.lib < ddraw.lib < kernel32.lib");
+        assert!(!notes[1].contains("ours against") && !notes[1].contains("it gives"), "{notes:?}");
+        // against the import directory: an error; against Rich: a note; unknown, doubled and unnamed libraries: errors
+        let decl: Vec<String> = ["kernel32.lib", "user32.lib", "mss32.lib", "ddraw.lib", "dxguid.lib", "zlib.lib", "USER32.LIB"].iter().map(|s| s.to_string()).collect();
+        let (out, errors, notes) = library_search_order(libs.clone(), &decl, &facts);
+        assert_eq!(names(&out), ["kernel32.lib", "user32.lib", "mss32.lib", "ddraw.lib", "dxguid.lib", "libc.lib"]);
+        assert_eq!(errors.len(), 4, "{errors:?}");
         assert!(errors[0].starts_with("library_order: zlib.lib is no library of the link"), "{errors:?}");
         assert_eq!(errors[1], "library_order names USER32.LIB twice");
-        assert_eq!(errors[2], "library_order: user32.lib before kernel32.lib, but the image's import directory holds the descriptor of kernel32.lib \
+        assert_eq!(errors[2], "library_order does not name libc.lib (it names every library of the link, searched in its order)");
+        assert_eq!(errors[3], "library_order: kernel32.lib before ddraw.lib, but the image's import directory holds the descriptor of ddraw.lib \
                                first (LINK pulls the descriptors in the order it searches the import libraries)");
+        assert!(notes[1].contains("ours against Rich (ddraw.lib before dxguid.lib); it gives library_order = ["), "{notes:?}");
     }
 
     #[test]
