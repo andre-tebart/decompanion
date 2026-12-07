@@ -182,6 +182,12 @@ pub enum LibsCmd {
     Candidates(LibsCandidatesArgs),
     /// declare the target's archives with --why
     Declare(LibsDeclareArgs),
+    /// which import libraries under the directories (default: the link's library directories) carry the image's
+    /// hints, per DLL the image imports, the most first
+    Hints(LibsHintsArgs),
+    /// draft a module definition (.def) of the image's imports of one DLL, for import_defs: written to
+    /// lib/<stem>.def (or the declared one) when no file is there yet, else printed
+    Def(LibsDefArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -907,6 +913,22 @@ pub struct LibsCandidatesArgs {
     pub force: bool,
     #[arg(short, long)]
     pub verbose: bool,
+}
+
+/// `LibsCmd::Hints`'s arguments (its own type: clap builds and reads them in a function of their own).
+#[derive(Args, Debug)]
+pub struct LibsHintsArgs {
+    /// directories searched for *.lib, recursively (a Platform SDK's or a DirectX SDK's Lib folder)
+    #[arg(value_name = "DIR")]
+    pub dirs: Vec<String>,
+}
+
+/// `LibsCmd::Def`'s arguments (its own type: clap builds and reads them in a function of their own).
+#[derive(Args, Debug)]
+pub struct LibsDefArgs {
+    /// the DLL as the image imports it (mss32.dll, mss32)
+    #[arg(value_name = "DLL")]
+    pub dll: String,
 }
 
 /// `LibsCmd::Declare`'s arguments (its own type: clap builds and reads them in a function of their own).

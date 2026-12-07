@@ -117,6 +117,26 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
                 }
                 Ok(io.report("libs candidates", &lines, None, 0))
             }
+            LibsCmd::Hints(LibsHintsArgs { dirs }) => {
+                let p = glue::config(sel, None)?;
+                match crate::implib::hints_command(&p, &dirs) {
+                    Ok(l) => Ok(io.report("libs hints", &l, None, 0)),
+                    Err(e) => Ok(io.report("libs hints", &[], Some(&e), 2)),
+                }
+            }
+            LibsCmd::Def(LibsDefArgs { dll }) => {
+                let p = glue::config(sel, None)?;
+                match crate::implib::def_command(&p, &dll) {
+                    Ok(x) => {
+                        io.report("libs def", &x.lines, None, 0);
+                        for l in &x.draft {
+                            io.say(l);
+                        }
+                        Ok(0)
+                    }
+                    Err(e) => Ok(io.report("libs def", &[], Some(&e), 2)),
+                }
+            }
             LibsCmd::Declare(LibsDeclareArgs { archives, why }) => {
                 let p = glue::config(sel, None)?;
                 let (l, e, c) = crate::decide::decide_libs_declare(&p, archives, why)?;

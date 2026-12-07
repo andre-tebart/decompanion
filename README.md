@@ -126,6 +126,7 @@ linker = "link 6.00.8447"
 cflags = ["/O2", "/Gy"]
 archives = ["{toolchain.root}/VC98/Lib/LIBC.LIB"]
 resources = ["res/game.rc"]        # the resource scripts RC compiles for the link
+import_defs = ["lib/mss32.def"]    # module definitions LIB /DEF makes import libraries of, for DLLs no SDK has
 reason.compiler = "..."            # every declaration carries its reason
 
 [toolchain]
@@ -161,6 +162,33 @@ binary resource as `<type>_<name>.bin`; `_<language>` when a name has several). 
 information are written in the script as text; the draft lists them as comments. The link report compares the
 linked `.rsrc` block with the binary's, the data entries taken relative to the block: `resources: the image's`
 means byte for byte.
+
+### Import libraries
+
+The full link takes each imported DLL's import library unchanged (KERNEL32.dll: `kernel32.lib`): the one LIB makes
+of a declared module definition of that stem, else a declared archive of that name, else the first of that name in
+`libs/`, `[toolchain] lib_dirs` and `VC98/Lib`. Nothing is made from the binary's import directory; a DLL without a
+library is a link error and the open obligation `libs.imports`.
+
+The hints the linked hint/name table carries are the library's. The link report compares them with the binary's,
+per DLL (`import hints of KERNEL32.dll (...KERNEL32.LIB): 72 of 160 the image's; ours/the image's: Sleep 662/839,
+...`): they tell which SDK's libraries the original was linked with. `dcp libs hints DIR...` reads the import
+libraries under the directories (a Platform SDK's or a DirectX SDK's `Lib`) and lists, per DLL, which ones carry
+the binary's hints for how many of its imports, the most first; declare the one that fits with its reason
+(`dcp libs declare`, or `lib_dirs`).
+
+A DLL no SDK has (a third-party one) gets a module definition, committed like a resource script:
+
+```
+dcp libs def mss32.dll                     # writes lib/mss32.def when none is there yet, else prints the draft
+```
+
+Declare it (`import_defs = ["lib/mss32.def"]`, `reason.import_defs = "..."`); the link runs the toolchain's
+`LIB /DEF:lib/mss32.def /MACHINE:IX86 /OUT:mss32.lib` in `build/implib/<target>/` and links that library. What VC6
+LIB makes of an entry: `NAME` is the symbol `_NAME` importing `NAME` (name type NOPREFIX; LIB writes no other for
+an import by name, so `_f@4` is the symbol `__f@4` importing `_f@4`); `NAME @N` imports by ordinal N; the hint of
+`NAME` is its index among the file's names sorted byte by byte (NONAME entries left out). A definition therefore
+gives the DLL's own hints only when it lists the DLL's whole export name table.
 
 ### Several binaries from one source tree
 

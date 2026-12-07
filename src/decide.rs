@@ -14,6 +14,9 @@
 //!   libs.archives        the static libraries linked in                 dcp libs declare ARCHIVE...   (due once the root is
 //!                        declared; open again while the last link has unresolved names an undeclared archive defines:
 //!                        link class `library`)
+//!   libs.imports         the import libraries of the DLLs without one   dcp libs declare, [toolchain] lib_dirs, or
+//!                        (implib.rs; nothing is made from the image's   dcp libs def DLL + import_defs   (listed once
+//!                        import directory)                                                                the root is declared)
 //!   analyzer             the third-party analyzer for the drafts        dcp analyzer declare ghidra|none
 //! An obligation is open while its value is missing or declared without a reason. The toolchain and libs obligations
 //! are the gate of `dcp check` (findings of severity error); the analyzer is due before the first draft is wanted (a
@@ -352,6 +355,17 @@ fn setup_obligations(c: &Ctx) -> Result<Vec<Obligation>> {
             let specs = archives.unwrap_or_default().join(" ");
             out.push(Obligation::new("libs.archives", t, format!("{} unresolved name(s) of the last link that an undeclared archive defines", lib.len()),
                                      ev.join("; "), &format!("dcp libs declare {specs} ARCHIVE --why \"...\" (dcp link lists the names)"), ""));
+        }
+    }
+    // the import libraries: due once the root is declared (the toolchain's library directories are known then)
+    if !c.decl_str("root").is_empty() {
+        let missing = crate::implib::dlls_without_library(p, &c.img);
+        if !missing.is_empty() {
+            let tc = crate::toolchain::Vc6;
+            let ev: Vec<String> = missing.iter().map(|d| format!("{d}: no {}", tc.import_library_name(d))).collect();
+            out.push(Obligation::new("libs.imports", t, format!("the import libraries of {} DLL(s) the image imports", missing.len()),
+                                     format!("{} in the library directories, the archives or import_defs", ev.join(", ")),
+                                     "dcp libs hints DIR...; dcp libs declare ... ARCHIVE --why \"...\", or dcp libs def DLL and import_defs = [...] with reason.import_defs", ""));
         }
     }
     if let Some(a) = analyzer_obligation(c)? {

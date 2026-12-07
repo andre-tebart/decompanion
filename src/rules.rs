@@ -48,6 +48,7 @@ pub struct Inputs {
     pub linted: Vec<String>,
     pub units: HashMap<String, String>, // unit -> its text's hash today (M.lint)
     pub max_debt: i64,                  // the gate's bound on declared regressions ([gate] max_debt; M1.baseline)
+    pub import_libs: Vec<String>,       // the import library names the full link can take (S4.import.libs; implib.rs)
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! the guided decisions ask for (decide.rs; it hands over evidence, it never declares anything).
 
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// A Rich header product: prodid, name (Microsoft's internal, as the community reconstructed them), family
 /// (compiler / linker / assembler / ...), language.
@@ -360,14 +360,6 @@ impl Vc6 {
                 out.push((e.2, e.3));
             }
         }
-        out
-    }
-    pub fn library_archives(&self, root: &Path) -> Vec<PathBuf> {
-        let dir = root.join(LIB_DIR[0]).join(LIB_DIR[1]);
-        let mut out: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "LIB")).collect())
-            .unwrap_or_default();
-        out.sort();
         out
     }
     /// KERNEL32.dll -> kernel32.lib

@@ -65,9 +65,7 @@ impl Ctx<'_> {
 
     /// Where an archive of the link may come from: the project's libs/, then the toolchain's library directories.
     fn library_dirs(&self) -> Vec<String> {
-        let mut v = vec![native_path(&format!("{}/libs", self.root))];
-        v.extend(self.tools.lib_path());
-        v
+        crate::implib::library_dirs(self.p, &self.tools)
     }
 
     fn find_library(&self, name: &str) -> Option<String> {
@@ -390,56 +388,6 @@ pub fn rich_report(p: &Project) -> Result<Option<(Vec<String>, bool)>, String> {
     Ok(Some((lines, differ == 0)))
 }
 
-/// The import library of one DLL with the image's hints: the stock library when its short members already carry
-/// them; a copy under the stock library's own file name with the hints patched (LIBC's /DEFAULTLIB:kernel32.lib then
-/// finds the copy, not the stock one); built from the image's import directory when the stock library lacks an
-/// import as a short member (none, a long-format library), with the stock library's decorated symbols. Ok((path,
-/// note)), or the reason there is none.
-fn import_library(x: &Ctx, dll: &str, name: &str, stock: Option<&str>, imports: &[&crate::pe::Import], out_dir: &str)
-                  -> Result<Result<(String, Option<String>), String>, String> {
-    let dest = |file: &str| native_path(&format!("{out_dir}/{file}"));
-    let write = |path: &str, data: &[u8]| -> Result<(), String> {
-        if std::fs::read(path).ok().as_deref() != Some(data) {
-            std::fs::write(path, data).map_err(|e| format!("{path}: {e}"))?;
-        }
-        Ok(())
-    };
-    let by_ordinal = imports.iter().any(|i| i.name.is_none());
-    let mut decorated: HashMap<String, String> = HashMap::new();
-    if let Some(stock) = stock {
-        let data = fsmemo::read_bytes(stock).map_err(|e| e.to_string())?;
-        let (patched, changed, missing) = crate::importfix::patch_hints(&data, imports);
-        if missing.is_empty() || by_ordinal {
-            if changed == 0 {
-                return Ok(Ok((stock.to_string(), None)));
-            }
-            let path = dest(&name_of(stock));
-            if crate::vc6::resolved("", stock).eq_ignore_ascii_case(&crate::vc6::resolved("", &path)) {
-                return Ok(Ok((stock.to_string(), None)));
-            }
-            write(&path, &patched)?;
-            return Ok(Ok((path, Some(format!("{} with the image's hints ({changed} patched)", name_of(stock))))));
-        }
-        // the stock library's decorated name of each import (`_DirectDrawCreate@12` for DirectDrawCreate)
-        for s in x.archive_symbols(stock)? {
-            if s.starts_with(crate::coff::IMPORT_PREFIX) || s.starts_with("__IMPORT_DESCRIPTOR") || s.starts_with("__NULL") || s.contains("NULL_THUNK_DATA") {
-                continue;
-            }
-            decorated.entry(undecorated(&s).to_string()).or_insert(s);
-        }
-    }
-    let path = dest(&stock.map(name_of).unwrap_or_else(|| name.to_string()));
-    let mine: Vec<crate::pe::Import> = imports.iter().map(|i| (*i).clone()).collect();
-    Ok(match x.tools.make_import_library(dll, &mine, &path, &decorated)? {
-        Some(why) => match stock {
-            Some(s) => Ok((s.to_string(), Some(format!("{}: the stock library is linked (hints not the image's): {why}", name_of(s))))),
-            None => Err(format!("no import library {name} for {dll}: {why}")),
-        },
-        None => Ok((path, Some(format!("import library {name} for {dll} built from the image's import directory{}",
-                                       if stock.is_some() { " (the stock library lacks short members of its imports)" } else { "" })))),
-    })
-}
-
 /// The COMDAT data of a data-only object (no code, no relocations, every section a COMDAT that defines one external)
 /// that the image holds once each: (the section numbers in the image's order, the ones the image does not hold).
 fn image_order_of(o: &crate::coff::Obj, img: &crate::pe::Image) -> Option<(Vec<usize>, Vec<usize>)> {
@@ -538,10 +486,23 @@ fn data_library(x: &Ctx, img: &crate::pe::Image, archive: &str, out_dir: &str) -
     Ok(Some((dest, note)))
 }
 
-/// After the link: every DLL's address table of the linked image against the image's (importfix::iat_order), as
-/// notes.
-fn import_order_notes(ours: &crate::pe::Image, imports: &[crate::pe::Import]) -> Vec<String> {
-    crate::importfix::iat_notes(&crate::importfix::iat_order(&ours.imports(), imports))
+/// The unresolved `__imp_` symbols of the link that name an import of the image (`__imp__f@8`: the import f or
+/// `_f@8`), as one error per DLL naming its import library (`libs`: DLL lower case -> library): the library linked
+/// for it defines none of them.
+pub fn unresolved_imports(unresolved: &[String], imports: &[crate::pe::Import], libs: &HashMap<String, String>) -> Vec<String> {
+    let mut per: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for u in unresolved {
+        let Some(sym) = u.strip_prefix(crate::coff::IMPORT_PREFIX) else { continue };
+        let plain = crate::coff::undecorate(sym);
+        let Some(i) = imports.iter().find(|i| i.name.as_deref().is_some_and(|n| n == sym || n == plain)) else { continue };
+        per.entry(i.dll.clone()).or_default().push(u);
+    }
+    per.into_iter().map(|(dll, syms)| {
+        let lib = libs.get(&dll.to_lowercase()).cloned().unwrap_or_else(|| "none".into());
+        let more = if syms.len() > 8 { format!(" (+{} more)", syms.len() - 8) } else { String::new() };
+        format!("the import library of {dll} ({lib}) defines none of {} unresolved import symbol(s): {}{more}", syms.len(),
+                syms.iter().take(8).copied().collect::<Vec<_>>().join(", "))
+    }).collect()
 }
 
 /// After the link: the linked image's resources against the image's, one note (none when neither has any). A
@@ -704,31 +665,44 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     let mut missing_libs = vec![];
     let imports = img.imports();
     // the DLLs in the import directory's order (the order LINK searched their import libraries)
-    let mut dlls: Vec<String> = vec![];
-    for i in &imports {
-        if !dlls.iter().any(|d| d.eq_ignore_ascii_case(&i.dll)) {
-            dlls.push(i.dll.clone());
+    let dlls = crate::implib::dlls_of(&imports);
+    // the import library of each DLL, unchanged (implib.rs): a declared module definition's, a declared archive of
+    // its name, the first of its name in the library directories
+    let tc = crate::toolchain::Vc6;
+    let defs = match crate::implib::compile_defs(p, &x.tools) {
+        Ok(d) => d,
+        Err(e) => {
+            rep.errors.push(e);
+            vec![]
+        }
+    };
+    let mut import_libs: Vec<String> = vec![];
+    let mut lib_of_dll: HashMap<String, String> = HashMap::new();
+    for dll in &dlls {
+        let name = tc.import_library_name(dll);
+        let def = defs.iter().find(|d| name_of(&d.lib).eq_ignore_ascii_case(&name));
+        let archive = declared.iter().position(|a| name_of(a).eq_ignore_ascii_case(&name));
+        let path = match (def, archive) {
+            (Some(d), Some(k)) => {
+                rep.errors.push(format!("{name} of {dll} is declared twice: import_defs {} and the archive {}", d.rel, declared.remove(k).replace('\\', "/")));
+                continue;
+            }
+            (Some(d), None) => Some(d.lib.clone()),
+            (None, Some(k)) => Some(declared.remove(k)),
+            (None, None) => x.find_library(&name),
+        };
+        match path {
+            Some(l) => {
+                lib_of_dll.insert(dll.to_lowercase(), crate::vc6::rel_to(&root, &l).replace('\\', "/"));
+                import_libs.push(l);
+            }
+            None => missing_libs.push(format!("no import library {name} for {dll}: none in the library directories ({}) or the target's archives, \
+                                               and no import_defs makes it (dcp libs def {dll} drafts one)",
+                                              x.library_dirs().iter().map(|d| d.replace('\\', "/")).collect::<Vec<_>>().join(", "))),
         }
     }
-    let tc = crate::toolchain::Vc6;
-    let mut import_libs: Vec<String> = vec![];
-    for dll in dlls {
-        let name = tc.import_library_name(&dll);
-        let mine: Vec<&crate::pe::Import> = imports.iter().filter(|i| i.dll == dll).collect();
-        // a declared archive of the import library's name is the stock library (it replaces the declared one)
-        let stock = match declared.iter().position(|a| name_of(a).eq_ignore_ascii_case(&name)) {
-            Some(k) => Some(declared.remove(k)),
-            None => x.find_library(&name),
-        };
-        match import_library(&x, &dll, &name, stock.as_deref(), &mine, &out_dir)? {
-            Ok((path, note)) => {
-                if let Some(n) = note {
-                    rep.notes.push(n);
-                }
-                import_libs.push(path);
-            }
-            Err(why) => missing_libs.push(why),
-        }
+    for d in defs.iter().filter(|d| !dlls.iter().any(|dll| tc.import_library_name(dll).eq_ignore_ascii_case(&name_of(&d.lib)))) {
+        rep.errors.push(format!("import_defs {}: the image imports no DLL whose import library is {}", d.rel, name_of(&d.lib)));
     }
     // a data library (GUIDs: one COMDAT per datum) whose data the image orders otherwise is linked as an object of
     // its own in the image's order
@@ -810,6 +784,8 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     parts.push(def_file.as_deref().map(file_digest).unwrap_or_default());
     parts.push(img.base.to_string());
     parts.push("iat-notes:verbose".into());
+    parts.push("hint-notes:1".into());
+    parts.push(format!("implib:{}", defs.iter().map(|d| d.key.as_str()).collect::<Vec<_>>().join(",")));
     parts.push("rsrc-notes:block".into());
     parts.push(format!("rc:{}", res_keys.join("
 ")));
@@ -833,7 +809,7 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
             h["unresolved"] = now;
             std::fs::write(&cache, serde_json::to_string(&h).unwrap_or_default()).map_err(|e| e.to_string())?;
         }
-        rep.notes.extend(lines(&h["iat"]).into_iter().chain(lines(&h["rsrc"])));
+        rep.notes.extend(lines(&h["iat"]).into_iter().chain(lines(&h["hints"])).chain(lines(&h["rsrc"])));
         rep.errors.extend(lines(&h["errors"]));
         settle(&mut rep, h["link_ok"].as_bool() == Some(true), !raw.is_empty());
         rep.ms = t0.elapsed().as_millis() as i64;
@@ -842,19 +818,22 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     let _ = std::fs::remove_file(&out);
     let mut res = x.tools.link(&job)?;
     std::fs::write(native_path(&format!("{out_dir}/link.log")), &res.log).map_err(|e| e.to_string())?;
-    let (mut iat, mut rsrc) = (vec![], vec![]);
+    let (mut iat, mut hints, mut rsrc) = (vec![], vec![], vec![]);
     if res.ok {
         match std::fs::read(&out).map_err(|e| format!("{out}: {e}")).and_then(crate::pe::Image::parse) {
             Ok(ours) => {
                 if !imports.is_empty() {
-                    iat = import_order_notes(&ours, &imports);
+                    let theirs = ours.imports();
+                    iat = crate::importfix::iat_notes(&crate::importfix::iat_order(&theirs, &imports));
+                    hints = crate::importfix::hint_notes(&crate::importfix::hint_rows(&theirs, &imports), &lib_of_dll);
                 }
                 rsrc = resource_notes(ours.resources(), img.resources());
             }
             Err(e) => res.errors.push(format!("the linked image: {e}")),
         }
-        rep.notes.extend(iat.iter().chain(&rsrc).cloned());
+        rep.notes.extend(iat.iter().chain(&hints).chain(&rsrc).cloned());
     }
+    res.errors.extend(unresolved_imports(&res.unresolved, &imports, &lib_of_dll));
     rep.unresolved = x.classify(&res.unresolved)?;
     rep.unresolved.iter_mut().find(|x| x.0 == "undrafted").unwrap().1.extend(open_exports);
     rep.errors.extend(res.errors.iter().cloned());
@@ -862,7 +841,7 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     for (k, ls) in &rep.unresolved {
         std::fs::write(native_path(&format!("{out_dir}/unresolved-{k}.txt")), ls.iter().map(|l| format!("{l}\n")).collect::<String>()).map_err(|e| e.to_string())?;
     }
-    let j = json!({"key": key, "ok": rep.ok, "link_ok": res.ok, "raw": res.unresolved, "unresolved": unresolved_json(&rep.unresolved), "errors": res.errors, "iat": iat, "rsrc": rsrc});
+    let j = json!({"key": key, "ok": rep.ok, "link_ok": res.ok, "raw": res.unresolved, "unresolved": unresolved_json(&rep.unresolved), "errors": res.errors, "iat": iat, "hints": hints, "rsrc": rsrc});
     std::fs::write(&cache, serde_json::to_string(&j).unwrap_or_default()).map_err(|e| e.to_string())?;
     rep.ms = t0.elapsed().as_millis() as i64;
     Ok(rep)
@@ -910,6 +889,17 @@ mod tests {
         assert_eq!(resource_notes(res(&[("#3/#1/#1033", b"ICOn"), ("#6/#1/#1033", b"S")]), image()),
                    ["resources: 2 entries, 5 bytes (the image's: 2 entries, 10 bytes): 1 only the image's, 1 only ours, 1 with other data"]);
         assert_eq!(resource_notes(Ok(None), Err("x".into())), ["resources: the image's: x"]);
+    }
+
+    #[test]
+    fn unresolved_imports_name_the_library() {
+        let imp = |dll: &str, n: &str| crate::pe::Import { dll: dll.into(), name: Some(n.into()), ordinal: None, slot: 0, hint: None };
+        let imports = [imp("mss32.dll", "_AIL_startup@0"), imp("DDRAW.dll", "DirectDrawCreate"), imp("KERNEL32.dll", "Sleep")];
+        let libs: HashMap<String, String> = [("mss32.dll".to_string(), "build/implib/t/mss32.lib".to_string())].into();
+        let un: Vec<String> = ["__imp__AIL_startup@0", "__imp__DirectDrawCreate@12", "_f@4", "__imp__Other@4"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(unresolved_imports(&un, &imports, &libs),
+                   ["the import library of DDRAW.dll (none) defines none of 1 unresolved import symbol(s): __imp__DirectDrawCreate@12",
+                    "the import library of mss32.dll (build/implib/t/mss32.lib) defines none of 1 unresolved import symbol(s): __imp__AIL_startup@0"]);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! CL.EXE, LINK.EXE and RC.EXE of Visual C++ 6: the environment they run in, one process per translation unit, the
+//! CL.EXE, LINK.EXE, LIB.EXE and RC.EXE of Visual C++ 6: the environment they run in, one process per translation unit, the
 //! include set from the preprocessor's `#line` directives (VC6 has no /showIncludes), and the diagnostics.
 //!
 //! The environment: VC98/Bin and Common/MSDev98/Bin (MSPDB60.DLL, RC.EXE) on PATH, VC98/Include on INCLUDE, VC98/Lib on LIB;
@@ -364,76 +364,6 @@ impl Tools {
         let mut data = std::fs::read(p).map_err(|e| format!("{lib}: {e}"))?;
         crate::coff::archive_without_times(&mut data);
         std::fs::write(p, data).map_err(|e| format!("{lib}: {e}"))?;
-        Ok(None)
-    }
-
-    /// An import library from the image's own import directory: LIB.EXE /DEF writes it; in each
-    /// short import member the name type becomes NAME where the image imports the stored symbol itself (a
-    /// decorated stdcall name), UNDECORATE where `decorated` names the symbol a stock library declares for the import
-    /// (`DirectDrawCreate` -> `_DirectDrawCreate@12`: the callers' references), and the hint the image's own. The
-    /// failure, else None.
-    pub fn make_import_library(&self, dll: &str, imports: &[crate::pe::Import], out: &str,
-                               decorated: &std::collections::HashMap<String, String>) -> Result<Option<String>, String> {
-        let named: Vec<&crate::pe::Import> = imports.iter().filter(|i| i.name.is_some()).collect();
-        if named.len() != imports.len() {
-            return Ok(Some("it imports by ordinal (not supported)".into()));
-        }
-        if named.is_empty() {
-            return Ok(Some("nothing is imported by name".into()));
-        }
-        let outp = Path::new(out);
-        let dir = outp.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-        let _ = std::fs::create_dir_all(&dir);
-        let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let def = outp.with_extension("def");
-        let stored_of = |n: &str| -> String {
-            match decorated.get(n) {
-                Some(d) => d.clone(),
-                None if n.starts_with('_') => n.to_string(),
-                None => format!("_{n}"),
-            }
-        };
-        let lines: String = named.iter().map(|i| {
-            let n = i.name.as_deref().unwrap();
-            let st = stored_of(n);
-            format!("    {}\n", st.strip_prefix('_').unwrap_or(&st))
-        }).collect();
-        std::fs::write(&def, format!("; built by dcp link from the image's import directory\nLIBRARY {}\nEXPORTS\n{lines}", stem(Path::new(dll))))
-            .map_err(|e| e.to_string())?;
-        let fname = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (code, o, e) = self.run("LIB.EXE", &["/NOLOGO".into(), format!("/DEF:{}", fname(&def)), format!("/OUT:{}", fname(outp)), "/MACHINE:IX86".into()], &dir)?;
-        if code != 0 || !outp.exists() {
-            return Ok(Some(format!("LIB.EXE failed: {}", format!("{o}{e}").trim().chars().take(300).collect::<String>())));
-        }
-        let mut lib = std::fs::read(outp).map_err(|e| e.to_string())?;
-        // the short-format import members (signature 0 / 0xffff) by their stored symbol
-        let mut by_symbol: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let mut i = 8usize;
-        while i + 60 <= lib.len() {
-            let size: usize = String::from_utf8_lossy(&lib[i + 48..i + 58]).trim().parse().unwrap_or(0);
-            let d = i + 60;
-            if lib.get(d..d + 4) == Some(&b"\0\0\xff\xff"[..]) {
-                if let Some(end) = lib[d + 20..].iter().position(|&b| b == 0) {
-                    by_symbol.insert(lib[d + 20..d + 20 + end].iter().map(|&c| c as char).collect(), d);
-                }
-            }
-            i += 60 + size + (size & 1);
-        }
-        for imp in named {
-            let n = imp.name.as_deref().unwrap();
-            let stored = stored_of(n);
-            let Some(&d) = by_symbol.get(&stored) else { return Ok(Some(format!("LIB.EXE wrote no member for {n}"))) };
-            let mut word = u16::from_le_bytes([lib[d + 18], lib[d + 19]]);
-            if n == stored {
-                word = (word & !(0x7 << 2)) | (1 << 2); // NAME: import by the stored symbol exactly
-            } else if decorated.contains_key(n) {
-                word = (word & !(0x7 << 2)) | (3 << 2); // UNDECORATE: `_f@12` imports `f`
-            }
-            lib[d + 18..d + 20].copy_from_slice(&word.to_le_bytes());
-            lib[d + 16..d + 18].copy_from_slice(&imp.hint.unwrap_or(0).to_le_bytes());
-        }
-        crate::coff::archive_without_times(&mut lib);
-        std::fs::write(outp, lib).map_err(|e| e.to_string())?;
         Ok(None)
     }
 

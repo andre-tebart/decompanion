@@ -224,6 +224,12 @@ impl<'a> Engine<'a> {
     /// A rule's inputs: the configuration's, with what the front end computes for the rules of the sources.
     fn inputs(&mut self, r: &RuleDef) -> Result<Rc<Inputs>> {
         let base = self.base_inputs()?;
+        if r.id == "S4.import.libs" {
+            return Ok(Rc::new(Inputs {
+                root: base.root.clone(), archives: base.archives.clone(), libs: base.libs.clone(), target: base.target.clone(),
+                import_libs: crate::implib::available_names(self.project).into_iter().collect(), ..Default::default()
+            }));
+        }
         let front = matches!(r.id, "L.src" | "L5.placeholder" | "C.name.alias" | "A1.addr.cast" | "L13.data.code" | "G.grade" | "M.lint");
         if !front {
             return Ok(base);

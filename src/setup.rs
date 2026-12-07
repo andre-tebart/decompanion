@@ -124,22 +124,18 @@ pub fn s7_entry_section(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()>
     Ok(())
 }
 
-/// S4.import.libs: every imported DLL's import library is among the toolchain's archives or the target's
-/// (native_inputs: the toolchain's key and root, the target's archives).
+/// S4.import.libs: every imported DLL's import library is among the ones the full link can take (native_inputs:
+/// import_libs, implib::available_names: the target's archives, the *.lib of the library directories, the import
+/// libraries of the declared module definitions).
 pub fn s4_import_libs(ctx: &Ctx, _db: &Connection, out: &mut Out) -> Result<()> {
     let img = image(&ctx.image)?;
-    let x = &ctx.inputs;
     let tc = crate::toolchain::Vc6;
-    let name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let mut have: std::collections::HashSet<String> = std::collections::HashSet::new();
-    if let Some(root) = x.root.as_deref() {
-        have.extend(tc.library_archives(std::path::Path::new(root)).iter().map(|p| name(p)));
-    }
-    have.extend(x.libs.iter().map(|p| name(std::path::Path::new(p))));
-    let dlls: std::collections::BTreeSet<String> = img.imports().into_iter().map(|i| i.dll).collect();
-    for dll in dlls {
-        if !have.contains(&tc.import_library_name(&dll).to_lowercase()) {
-            out.finding("warn", "S4", img.base as i64, img.base as i64 + 1, format!("no import library for {dll} in the toolchain"), "");
+    let have: std::collections::HashSet<String> = ctx.inputs.import_libs.iter().map(|n| n.to_lowercase()).collect();
+    for dll in crate::implib::dlls_of(&img.imports()) {
+        let name = tc.import_library_name(&dll);
+        if !have.contains(&name) {
+            out.finding("warn", "S4", img.base as i64, img.base as i64 + 1,
+                        format!("no import library {name} for {dll}: none in the library directories or the archives, no import_defs makes it"), "");
         }
     }
     Ok(())
@@ -449,10 +445,10 @@ mod tests {
         }
         let (_, c) = k.run("S7.entry.section", &["S.sections", "S.exports", "S.entry"], "");
         assert!(c.is_empty());
-        let (_, c) = k.run("S4.import.libs", &[], r#"{"toolchain": "vc6", "root": null, "libs": []}"#);
+        let (_, c) = k.run("S4.import.libs", &[], r#"{"toolchain": "vc6", "root": null, "import_libs": []}"#);
         assert_eq!(c.iter().map(|x| (x.severity.as_str(), x.message.as_str())).collect::<Vec<_>>(),
-                   [("warn", "no import library for KERNEL32.dll in the toolchain")]);
-        let (_, c) = k.run("S4.import.libs", &[], r#"{"toolchain": "vc6", "root": null, "libs": ["C:/x/KERNEL32.LIB"]}"#);
+                   [("warn", "no import library kernel32.lib for KERNEL32.dll: none in the library directories or the archives, no import_defs makes it")]);
+        let (_, c) = k.run("S4.import.libs", &[], r#"{"toolchain": "vc6", "root": null, "import_libs": ["kernel32.lib"]}"#);
         assert!(c.is_empty());
     }
 

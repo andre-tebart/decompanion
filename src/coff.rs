@@ -556,14 +556,7 @@ pub fn import_symbols(b: &[u8]) -> Result<Vec<(String, String, String)>, String>
             continue;
         }
         let (sym, dll) = (strings[0].clone(), strings[1].clone());
-        let stripped = sym.trim_start_matches(['?', '@', '_']);
-        let name = match typ >> 2 & 7 {
-            0 => format!("#{hint}"),
-            1 => sym.clone(),
-            2 => stripped.to_string(),
-            3 => stripped.split('@').next().unwrap_or("").to_string(),
-            _ => sym.clone(),
-        };
+        let name = crate::importfix::short_import_name(&sym, typ >> 2 & 7).unwrap_or_else(|| format!("#{hint}"));
         out.push((sym, dll, name));
     }
     Ok(out)

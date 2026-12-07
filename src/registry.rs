@@ -228,9 +228,9 @@ pub static RULES: &[RuleDef] = &[
         doc: "Unknown code between the first and the last placed library section is library code no member explains\n(a member not in the configured archives, or a section too short or ambiguous to place).",
     },
     RuleDef {
-        id: "S4.import.libs", version: "1", max_support: REPRODUCED, phase: "S4", loader: false,
-        needs: &[], outputs: &[], inputs: &["libs"],
-        doc: "Every DLL the image imports needs an import library for the full link: the toolchain's library archives\nor the target's archives must hold the import library the toolchain names for it\n(Toolchain.import_library_name, compared case-insensitively; VC6: <DLL name>.LIB in VC98/Lib); a missing\none is a warning until the link milestone.",
+        id: "S4.import.libs", version: "2", max_support: REPRODUCED, phase: "S4", loader: false,
+        needs: &[], outputs: &[], inputs: &["libs", "config"],
+        doc: "Every DLL the image imports needs an import library for the full link, the one the toolchain names for it\n(Toolchain.import_library_name, compared case-insensitively; VC6: <DLL stem>.lib): a declared module\ndefinition of that stem (import_defs, made by LIB /DEF), a declared archive, or a library of the library\ndirectories (libs/, [toolchain] lib_dirs, VC98/Lib). The link takes it unchanged: nothing is made from the\nimage's import directory. A missing one is a warning here and the open obligation libs.imports.",
     },
     RuleDef {
         id: "M.compile", version: "2", max_support: REPRODUCED, phase: "M", loader: false,
