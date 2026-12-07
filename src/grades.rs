@@ -3,7 +3,8 @@
 //!
 //! The baseline ledger/grades.tsv: target, address, name, unit, code, readability, accepted (a header line; sorted
 //! by target in config order, then address). A file written before the journal has a `level` column before
-//! `accepted`; it is read and dropped on the next promote.
+//! `accepted`; it is read and dropped on the next promote. A code `shape` (a grade between draft and byte that is
+//! gone) reads as draft and is written so on the next promote.
 
 use crate::error::Result;
 use crate::store;
@@ -12,11 +13,11 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-const CODE: [&str; 3] = ["draft", "shape", "byte"];
 pub const HEADER: &str = "target\taddress\tname\tunit\tcode\treadability\taccepted";
 
 fn rank(code: &str) -> Option<usize> {
-    CODE.iter().position(|c| *c == code)
+    let code = crate::grade::code_of(code);
+    crate::grade::CODE.iter().position(|c| *c == code)
 }
 
 type Row = Map<String, Value>;
@@ -75,7 +76,7 @@ pub fn grade_snapshot(db: &str) -> std::collections::BTreeMap<i64, [String; 4]> 
 }
 
 /// The grade changes between two snapshots (grade_snapshot), falls first: `fell: 0x00401000 NAME byte+readable ->
-/// shape+readable (unit U)`, then `raised: ..`. A fall is a drop in either dimension, also when the other one rose
+/// draft+readable (unit U)`, then `raised: ..`. A fall is a drop in either dimension, also when the other one rose
 /// (a byte fall that a raise elsewhere hides in the totals is still named). A function new in `after` is no change;
 /// one gone from it fell to none. Raises beyond `max_raised` are counted, never a fall.
 pub fn grade_changes(before: &std::collections::BTreeMap<i64, [String; 4]>, after: &std::collections::BTreeMap<i64, [String; 4]>,
@@ -123,11 +124,10 @@ fn unit_rows(db: &str) -> Result<Vec<Row>> {
 }
 
 /// The difference classes of a function (`risk`), the riskiest first.
-pub const RISKS: [&str; 5] = ["concrete", "draft", "shape", "proved", "byte"];
+pub const RISKS: [&str; 3] = ["concrete", "draft", "byte"];
 
 /// A function's difference class from its grade row: `concrete` a function whose grade names a meaning difference (a
-/// reference that differs and does not only cross, a census or an addrnum line), `draft` one no proof covers,
-/// `shape` one the shape classes explain without a proof, `proved` one the prover shows behaviour-equal, `byte`
+/// reference that differs and does not only cross, a census or an addrnum line), `draft` any other draft, `byte`
 /// one whose code matches (its readability is left).
 pub fn risk(r: &Row) -> &'static str {
     let failing: Vec<&str> = r.get("failing").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
@@ -138,8 +138,6 @@ pub fn risk(r: &Row) -> &'static str {
     match s(r, "code") {
         "byte" if !meaning => "byte",
         _ if meaning => "concrete",
-        "shape" if failing.iter().any(|l| l.contains("proved")) => "proved",
-        "shape" => "shape",
         _ => "draft",
     }
 }
@@ -198,7 +196,7 @@ pub fn parse_baseline(text: &str) -> Vec<((String, i64), Entry)> {
             f.push("");
         }
         let Some(a) = crate::layout::int16(f[1]) else { continue };
-        let e = Entry { name: f[2].into(), unit: f[3].into(), code: f[4].into(), readability: f[5].into(), accepted: f[6].into() };
+        let e = Entry { name: f[2].into(), unit: f[3].into(), code: crate::grade::code_of(f[4]).into(), readability: f[5].into(), accepted: f[6].into() };
         let key = (f[0].to_string(), a);
         match out.iter_mut().find(|x| x.0 == key) {
             Some(x) => x.1 = e,
@@ -229,13 +227,21 @@ fn grade_of(code: &str, readability: &str) -> String {
     format!("{code}+{readability}")
 }
 
+/// A note's `code+readability` with the code as it reads now (grade::code_of).
+fn grade_read(g: &str) -> String {
+    match g.split_once('+') {
+        Some((c, r)) => grade_of(crate::grade::code_of(c), r),
+        None => g.to_string(),
+    }
+}
+
 /// A grade row at or above `code+readability` in both dimensions.
 pub fn at_least(code: &str, readability: &str, grade: &str) -> bool {
     let (gc, gr) = grade.split_once('+').unwrap_or((grade, ""));
     rank(code).map(|x| x as i64).unwrap_or(-1) >= rank(gc).map(|x| x as i64).unwrap_or(-1) && (gr != "readable" || readability == "readable")
 }
 
-/// The accepted column, a debt item: `byte+readable -> shape+readable at 897b411: why`,
+/// The accepted column, a debt item: `byte+readable -> draft+readable at 897b411: why`,
 /// with ` [waits for: what]` when it names what it waits for (whitespace runs as one space). The commit is the last
 /// witness: the source that reproduced the higher grade.
 pub fn accept_note(before: &str, after: &str, commit: &str, why: &str) -> String {
@@ -254,7 +260,7 @@ static ACCEPTED: std::sync::LazyLock<regex::Regex> =
 
 /// The grade an accepted fall came from (None for an empty or unreadable column).
 pub fn note_from(note: &str) -> Option<String> {
-    ACCEPTED.captures(note).map(|c| c[1].to_string())
+    ACCEPTED.captures(note).map(|c| grade_read(&c[1]))
 }
 
 /// One debt item of the baseline: a declared regression with its last witness.
@@ -275,7 +281,7 @@ pub struct Debt {
 /// as the reason).
 pub fn debts(text: &str) -> Vec<Debt> {
     parse_baseline(text).into_iter().filter(|x| !x.1.accepted.is_empty()).map(|((t, a), e)| match ACCEPTED.captures(&e.accepted) {
-        Some(c) => Debt { target: t, addr: a, name: e.name.clone(), was: c[1].into(), now: c[2].into(), witness: c[3].into(), why: c[4].into(),
+        Some(c) => Debt { target: t, addr: a, name: e.name.clone(), was: grade_read(&c[1]), now: grade_read(&c[2]), witness: c[3].into(), why: c[4].into(),
                           waits_for: c.get(5).map(|m| m.as_str().to_string()).unwrap_or_default() },
         None => Debt { target: t, addr: a, name: e.name.clone(), was: String::new(), now: grade_of(&e.code, &e.readability), witness: String::new(),
                        why: e.accepted.clone(), waits_for: String::new() },
@@ -420,13 +426,13 @@ mod tests {
             rows.iter().map(|&(a, n, c, r)| (a, [n.to_string(), "u".to_string(), c.to_string(), r.to_string()])).collect()
         };
         let before = g(&[(0x1000, "a", "byte", "readable"), (0x2000, "b", "draft", "readable"), (0x3000, "c", "draft", "readable"),
-                         (0x4000, "d", "shape", "draft"), (0x5000, "e", "shape", "readable")]);
-        let after = g(&[(0x1000, "a", "shape", "readable"), (0x2000, "b", "byte", "readable"), (0x3000, "c", "draft", "readable"),
+                         (0x4000, "d", "draft", "draft"), (0x5000, "e", "draft", "readable")]);
+        let after = g(&[(0x1000, "a", "draft", "readable"), (0x2000, "b", "byte", "readable"), (0x3000, "c", "draft", "readable"),
                         (0x4000, "d", "byte", "draft"), (0x6000, "new", "draft", "draft")]);
         let ch = grade_changes(&before, &after, 1);
         assert_eq!(ch, vec![
-            "fell: 0x00001000 a byte+readable -> shape+readable (unit u)".to_string(),
-            "fell: 0x00005000 e shape+readable -> none (unit u): no grade any more".to_string(),
+            "fell: 0x00001000 a byte+readable -> draft+readable (unit u)".to_string(),
+            "fell: 0x00005000 e draft+readable -> none (unit u): no grade any more".to_string(),
             "raised: 0x00002000 b draft+readable -> byte+readable (unit u)".to_string(),
             "raised: 1 more".to_string(),
         ]);
@@ -438,16 +444,18 @@ mod tests {
     #[test]
     fn debt_items() {
         // a debt item names the grade before, the witness, why and (when given) what it waits for
-        let a = debt_note("byte+readable", "shape+readable", "abc1234", "a tie\tbreak", " the net\nheader ");
-        assert_eq!(a, "byte+readable -> shape+readable at abc1234: a tie break [waits for: the net header]");
+        let a = debt_note("byte+readable", "draft+readable", "abc1234", "a tie\tbreak", " the net\nheader ");
+        assert_eq!(a, "byte+readable -> draft+readable at abc1234: a tie break [waits for: the net header]");
         assert_eq!(note_from(&a).as_deref(), Some("byte+readable"));
-        let b = debt_note("shape+draft", "draft+draft", "def5678", "older", "");
-        let text = format!("{HEADER}\nt\t0x10001000\tf\tu\tshape\treadable\t{a}\nt\t0x10001010\tg\tu\tdraft\tdraft\t{b}\nt\t0x10001020\th\tu\tbyte\treadable\t\n");
+        // a note of the gone shape grade reads it as draft
+        let b = "shape+readable -> draft+draft at def5678: older";
+        assert_eq!(note_from(b).as_deref(), Some("draft+readable"));
+        let text = format!("{HEADER}\nt\t0x10001000\tf\tu\tdraft\treadable\t{a}\nt\t0x10001010\tg\tu\tdraft\tdraft\t{b}\nt\t0x10001020\th\tu\tbyte\treadable\t\n");
         let d = debts(&text);
         assert_eq!(d.len(), 2);
         assert_eq!((d[0].name.as_str(), d[0].was.as_str(), d[0].now.as_str(), d[0].witness.as_str(), d[0].why.as_str(), d[0].waits_for.as_str()),
-                   ("f", "byte+readable", "shape+readable", "abc1234", "a tie break", "the net header"));
-        assert_eq!((d[1].why.as_str(), d[1].waits_for.as_str()), ("older", ""));
+                   ("f", "byte+readable", "draft+readable", "abc1234", "a tie break", "the net header"));
+        assert_eq!((d[1].was.as_str(), d[1].why.as_str(), d[1].waits_for.as_str()), ("draft+readable", "older", ""));
     }
 
     #[test]
@@ -460,7 +468,7 @@ mod tests {
         std::fs::write(k.dir.join("ledger").join("grades.tsv"), format!("{HEADER}\nt\t0x10001000\tf\tu\tdraft\treadable\t{a}\n")).unwrap();
         k.put("G.grade", &[(0x10001000, 0x10001001, "experiment", json!({"of": "function", "name": "f", "outcome": "draft"}), crate::store::DECLARED),
                            (0x10001000, 0x10001001, "readability", json!({"of": "function", "name": "f", "grade": "readable"}), crate::store::DECLARED)]);
-        let run = |max: i64| k.run("M1.baseline", &["G.grade"], &format!(r#"{{"target": "t", "max_debt": {max}, "code_rank": {{"draft": 0, "shape": 1, "byte": 2}}}}"#)).1;
+        let run = |max: i64| k.run("M1.baseline", &["G.grade"], &format!(r#"{{"target": "t", "max_debt": {max}, "code_rank": {{"draft": 0, "byte": 1}}}}"#)).1;
         let f = run(20);
         assert_eq!(f.iter().map(|x| (x.severity.as_str(), x.check.as_str())).collect::<Vec<_>>(), [("warn", "M1.debt")]);
         assert!(f[0].message.contains("debt byte+readable -> draft+readable, witness abc1234: tie-break; waits for the header"), "{}", f[0].message);
@@ -477,12 +485,12 @@ mod tests {
         std::fs::write(k.dir.join("ledger").join("grades.tsv"),
                        format!("{HEADER}
 t	0x10001000	f	u	byte	readable		
-t	0x10001010	g	u	shape	readable		
+t	0x10001010	g	u	draft	readable		
 ")).unwrap();
         let open = |a: i64, n: &str| (a, a + 1, "experiment", json!({"of": "function", "name": n, "unit": "u", "outcome": "open"}), crate::store::DECLARED);
         k.put("G.grade", &[open(0x10001000, "f"), open(0x10001010, "g"),
                            (0x10001000, 0x10001001, "readability", json!({"of": "function", "name": "f", "grade": "draft"}), crate::store::DECLARED)]);
-        let f = k.run("M1.baseline", &["G.grade"], r#"{"target": "t", "max_debt": -1, "code_rank": {"draft": 0, "shape": 1, "byte": 2}}"#).1;
+        let f = k.run("M1.baseline", &["G.grade"], r#"{"target": "t", "max_debt": -1, "code_rank": {"draft": 0, "byte": 1}}"#).1;
         assert_eq!(f.len(), 1, "{:?}", f.iter().map(|x| &x.message).collect::<Vec<_>>());
         assert!(f[0].check == "M1" && f[0].lo == 0x10001000 && f[0].message.starts_with("unit u has no object (M.compile): 2 baseline function(s)"),
                 "{}", f[0].message);
@@ -490,19 +498,22 @@ t	0x10001010	g	u	shape	readable
 
     #[test]
     fn accepted_column() {
-        // an old file with a level column parses (empty accepted column); accept lowers one entry and notes it, every other line stays
+        // an old file with a level column parses (empty accepted column), its shape code as draft; accept lowers one
+        // entry and notes it, every other line stays
         let old = "target\taddress\tname\tunit\tcode\treadability\tlevel\nt\t0x10001000\tf\tu\tbyte\treadable\t\nt\t0x10001010\tg\tu\tshape\tdraft\tdeep\n";
         assert_eq!(parse_baseline(old)[0].1.accepted, "");
-        let note = accept_note("byte+readable", "shape+readable", "abc1234", "a VC6\tdeclaration-set\ntie-break");
-        assert_eq!(note, "byte+readable -> shape+readable at abc1234: a VC6 declaration-set tie-break");
-        let new = grades_accept(old, "t", 0x10001000, "shape", "readable", &note);
-        assert_eq!(new, format!("{HEADER}\nt\t0x10001000\tf\tu\tshape\treadable\t{note}\nt\t0x10001010\tg\tu\tshape\tdraft\t\n"));
+        assert_eq!(parse_baseline(old)[1].1.code, "draft");
+        let note = accept_note("byte+readable", "draft+readable", "abc1234", "a VC6\tdeclaration-set\ntie-break");
+        assert_eq!(note, "byte+readable -> draft+readable at abc1234: a VC6 declaration-set tie-break");
+        let new = grades_accept(old, "t", 0x10001000, "draft", "readable", &note);
+        assert_eq!(new, format!("{HEADER}\nt\t0x10001000\tf\tu\tdraft\treadable\t{note}\nt\t0x10001010\tg\tu\tdraft\tdraft\t\n"));
         let b = &parse_baseline(&new)[0].1;
-        assert_eq!((b.code.as_str(), b.accepted.as_str()), ("shape", note.as_str()));
-        assert!(falls(b, Some(("shape", "readable"))).is_empty()); // M1 holds it at shape
-        assert_eq!(falls(b, Some(("draft", "readable"))), ["code shape -> draft"]);
+        assert_eq!((b.code.as_str(), b.accepted.as_str()), ("draft", note.as_str()));
+        assert!(falls(b, Some(("draft", "readable"))).is_empty()); // M1 holds it at draft
+        assert_eq!(falls(b, Some(("draft", "draft"))), ["readability readable -> draft"]);
         assert!(falls(&parse_baseline(old)[1].1, Some(("byte", "draft"))).is_empty());
-        assert!(at_least("byte", "readable", "byte+readable") && !at_least("shape", "readable", "byte+readable") && !at_least("byte", "draft", "shape+readable"));
+        assert!(at_least("byte", "readable", "byte+readable") && !at_least("draft", "readable", "byte+readable") && !at_least("byte", "draft", "draft+readable"));
+        assert!(at_least("draft", "readable", "shape+readable"), "a note's shape reads as draft");
     }
 
     #[test]
@@ -510,15 +521,15 @@ t	0x10001010	g	u	shape	readable
         assert_eq!(parse_shard("1/3").unwrap(), Some((1, 3)));
         assert_eq!(parse_shard("off").unwrap(), None);
         assert!(parse_shard("3/3").is_err() && parse_shard("x").is_err());
-        let text = format!("{HEADER}\nexe\t0x00401000\tf\tbio\tbyte\treadable\t\nexe\t0x00401040\tg\tbio\tshape\tdraft\t\n");
+        let text = format!("{HEADER}\nexe\t0x00401000\tf\tbio\tbyte\treadable\t\nexe\t0x00401040\tg\tbio\tdraft\tdraft\t\n");
         let b = parse_baseline(&text);
         assert_eq!(b.len(), 2);
-        assert_eq!(b[1].1.code, "shape");
-        assert_eq!(falls(&b[0].1, Some(("shape", "readable"))), ["code byte -> shape"]);
+        assert_eq!(b[1].1.code, "draft");
+        assert_eq!(falls(&b[0].1, Some(("draft", "readable"))), ["code byte -> draft"]);
         assert!(falls(&b[0].1, None)[0].contains("no grade now"));
-        assert!(at_least("byte", "readable", "shape+readable") && !at_least("shape", "draft", "shape+readable"));
-        let n = accept_note("byte+readable", "shape+readable", "897b411", "a\tb\n c");
-        assert_eq!(n, "byte+readable -> shape+readable at 897b411: a b c");
+        assert!(at_least("byte", "readable", "draft+readable") && !at_least("draft", "draft", "draft+readable"));
+        let n = accept_note("byte+readable", "draft+readable", "897b411", "a\tb\n c");
+        assert_eq!(n, "byte+readable -> draft+readable at 897b411: a b c");
         assert_eq!(note_from(&n).as_deref(), Some("byte+readable"));
     }
 }

@@ -390,13 +390,6 @@ pub fn rich_report(p: &Project) -> Result<Option<(Vec<String>, bool)>, String> {
     Ok(Some((lines, differ == 0)))
 }
 
-/// The `@comp.id` of the image's resource object: its Rich header's CVTRES entry (the one of the largest build when
-/// several), None without one.
-pub fn cvtres_comp_id(rich: &[(u32, u32, u32)]) -> Option<u32> {
-    let tc = crate::toolchain::Vc6;
-    rich.iter().filter(|e| tc.rich_product(e.0).family == "cvtres").max_by_key(|e| e.1).map(|e| e.0 << 16 | e.1)
-}
-
 /// The import library of one DLL with the image's hints: the stock library when its short members already carry
 /// them; a copy under the stock library's own file name with the hints patched (LIBC's /DEFAULTLIB:kernel32.lib then
 /// finds the copy, not the stock one); built from the image's import directory when the stock library lacks an
@@ -545,23 +538,52 @@ fn data_library(x: &Ctx, img: &crate::pe::Image, archive: &str, out_dir: &str) -
     Ok(Some((dest, note)))
 }
 
-/// After the link: every DLL's address table in the image's order (the references follow), the relocations the
-/// reordering needed stripped again where the original has none. The notes.
-fn fix_import_area(out: &str, imports: &[crate::pe::Import], strip: bool) -> Result<Vec<String>, String> {
-    let mut exe = std::fs::read(out).map_err(|e| format!("{out}: {e}"))?;
-    let fix = crate::importfix::reorder_iat(&mut exe, imports)?;
-    if strip {
-        crate::importfix::strip_relocations(&mut exe)?;
+/// After the link: every DLL's address table of the linked image against the image's (importfix::iat_order), as
+/// notes.
+fn import_order_notes(ours: &crate::pe::Image, imports: &[crate::pe::Import]) -> Vec<String> {
+    crate::importfix::iat_notes(&crate::importfix::iat_order(&ours.imports(), imports))
+}
+
+/// After the link: the linked image's resources against the image's, one note (none when neither has any). A
+/// resource is its path (type / name / language) and its data; the count of the entries only one side has and of
+/// the ones of both with other data. With the same entries the blocks are compared, each with its data entries
+/// relative to the block (Resources::relative): `the image's` is the block byte for byte, else the bytes that
+/// differ and the first of them.
+pub fn resource_notes(ours: Result<Option<crate::pe::Resources>, String>, image: Result<Option<crate::pe::Resources>, String>) -> Vec<String> {
+    use crate::pe::Resources;
+    let size = |r: &Resources| format!("{} entries, {} bytes", r.entries.len(), r.data_bytes());
+    let (ours, image) = match (ours, image) {
+        (Err(e), _) => return vec![format!("resources: ours: {e}")],
+        (_, Err(e)) => return vec![format!("resources: the image's: {e}")],
+        (Ok(a), Ok(b)) => (a, b),
+    };
+    let (a, b) = match (ours, image) {
+        (None, None) => return vec![],
+        (None, Some(b)) => return vec![format!("resources: none (the image's: {})", size(&b))],
+        (Some(a), None) => return vec![format!("resources: {} (the image has none)", size(&a))],
+        (Some(a), Some(b)) => (a, b),
+    };
+    let by_path = |r: &Resources| -> HashMap<Vec<String>, Vec<u8>> {
+        r.entries.iter().map(|e| (e.path.clone(), r.data(e).to_vec())).collect()
+    };
+    let (ma, mb) = (by_path(&a), by_path(&b));
+    let only_image = mb.keys().filter(|k| !ma.contains_key(*k)).count();
+    let only_ours = ma.keys().filter(|k| !mb.contains_key(*k)).count();
+    let other = ma.iter().filter(|(k, d)| mb.get(*k).is_some_and(|e| e != *d)).count();
+    if only_image + only_ours + other == 0 {
+        let order = a.entries.iter().map(|e| &e.path).eq(b.entries.iter().map(|e| &e.path));
+        let (ra, rb) = (a.relative(), b.relative());
+        if order && ra == rb {
+            return vec![format!("resources: the image's ({}, a block of {} bytes byte for byte)", size(&b), rb.len())];
+        }
+        let n = ra.len().max(rb.len());
+        let differ: Vec<usize> = (0..n).filter(|&i| ra.get(i) != rb.get(i)).collect();
+        let first = differ.first().map(|i| format!(" from +{i:#x}")).unwrap_or_default();
+        return vec![format!("resources: the image's entries ({}){}; the block: {} of {} bytes differ{first} (the image's: {} bytes)",
+                            size(&b), if order { "" } else { " in another tree order" }, differ.len(), ra.len(), rb.len())];
     }
-    std::fs::write(out, &exe).map_err(|e| format!("{out}: {e}"))?;
-    let mut notes = vec![];
-    if fix.moved > 0 {
-        notes.push(format!("import address tables in the image's order: {} entries moved, {} references followed", fix.moved, fix.references));
-    }
-    if !fix.differing.is_empty() {
-        notes.push(format!("imports differ from the image's: {}", fix.differing.join(", ")));
-    }
-    Ok(notes)
+    vec![format!("resources: {} (the image's: {}): {only_image} only the image's, {only_ours} only ours, {other} with other data",
+                 size(&a), size(&b))]
 }
 
 /// The full link of the current target.
@@ -678,21 +700,6 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
         std::fs::write(&path, crate::coff::alias_object(&aliases)).map_err(|e| e.to_string())?;
         extra.push(path);
     }
-    // the original's resources, byte for byte (the image's .rsrc block with its data entries relocated), stamped
-    // with the image's CVTRES entry; the object goes last on the command line (LINK writes its Rich entry last)
-    let mut last: Vec<String> = vec![];
-    match img.resources() {
-        Ok(Some(r)) => {
-            let path = native_path(&format!("{out_dir}/resources.obj"));
-            let obj = crate::coff::resource_object(&r, img.base, cvtres_comp_id(&img.rich()));
-            if std::fs::read(&path).ok().as_deref() != Some(obj.as_slice()) {
-                std::fs::write(&path, &obj).map_err(|e| e.to_string())?;
-            }
-            last.push(path);
-        }
-        Ok(None) => {}
-        Err(e) => rep.errors.push(format!("resources: {e}")),
-    }
     let mut declared: Vec<String> = p.lib_archives().unwrap_or_default();
     let mut missing_libs = vec![];
     let imports = img.imports();
@@ -774,16 +781,27 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
         }
         def_file = Some(path);
     }
+    // the declared resource scripts through RC (resources.rs): the .res files go last, LINK runs CVTRES on them
+    let mut res_files: Vec<String> = vec![];
+    let mut res_keys: Vec<String> = vec![];
+    match crate::resources::compile_scripts(p, &x.tools) {
+        Ok(cs) => {
+            for c in cs {
+                res_files.push(c.res);
+                res_keys.push(c.key);
+            }
+        }
+        Err(e) => {
+            res_keys.push(e.clone());
+            rep.errors.push(e);
+        }
+    }
     let out = native_path(&format!("{out_dir}/{}", name_of(&target.path)));
-    let objects: Vec<String> = extra.iter().cloned().chain(objs.iter().map(|o| o.1.clone())).chain(last).collect();
-    // the address tables are put into the image's order after the link (importfix.rs): it needs the relocations
-    let reorder = !imports.is_empty();
-    let strip = reorder && !img.is_dll && img.directory("basereloc").is_none();
+    let objects: Vec<String> = extra.iter().cloned().chain(objs.iter().map(|o| o.1.clone())).chain(res_files).collect();
     let job = LinkJob {
         cwd: root.clone(), out: out.clone(), objects: objects.clone(), libraries: libs.clone(), dll: img.is_dll, base: img.base,
         map_file: native_path(&format!("{out_dir}/{}.map", p.target_name)), def_file: def_file.clone(), includes: includes.clone(),
         subsystem: if kind == "gui" || kind == "console" { kind.to_string() } else { String::new() },
-        relocations: reorder && !img.is_dll,
         rsp: native_path(&format!("{out_dir}/link.rsp")),
     };
     rep.out = crate::vc6::rel_to(&root, &out);
@@ -791,7 +809,10 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     parts.extend(objects.iter().chain(&libs).map(|f| file_digest(f)));
     parts.push(def_file.as_deref().map(file_digest).unwrap_or_default());
     parts.push(img.base.to_string());
-    parts.push(format!("iat-order:{reorder}:{strip}:verbose"));
+    parts.push("iat-notes:verbose".into());
+    parts.push("rsrc-notes:block".into());
+    parts.push(format!("rc:{}", res_keys.join("
+")));
     let key = sha256_parts(&parts);
     let cache = native_path(&format!("{out_dir}/link.json"));
     let hit: Option<Value> = std::fs::read_to_string(&cache).ok().and_then(|t| serde_json::from_str(&t).ok());
@@ -812,6 +833,7 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
             h["unresolved"] = now;
             std::fs::write(&cache, serde_json::to_string(&h).unwrap_or_default()).map_err(|e| e.to_string())?;
         }
+        rep.notes.extend(lines(&h["iat"]).into_iter().chain(lines(&h["rsrc"])));
         rep.errors.extend(lines(&h["errors"]));
         settle(&mut rep, h["link_ok"].as_bool() == Some(true), !raw.is_empty());
         rep.ms = t0.elapsed().as_millis() as i64;
@@ -820,14 +842,18 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     let _ = std::fs::remove_file(&out);
     let mut res = x.tools.link(&job)?;
     std::fs::write(native_path(&format!("{out_dir}/link.log")), &res.log).map_err(|e| e.to_string())?;
-    if res.ok && reorder {
-        match fix_import_area(&out, &imports, strip) {
-            Ok(notes) => rep.notes.extend(notes),
-            Err(e) => {
-                res.errors.push(format!("the import address tables: {e}"));
-                res.ok = false;
+    let (mut iat, mut rsrc) = (vec![], vec![]);
+    if res.ok {
+        match std::fs::read(&out).map_err(|e| format!("{out}: {e}")).and_then(crate::pe::Image::parse) {
+            Ok(ours) => {
+                if !imports.is_empty() {
+                    iat = import_order_notes(&ours, &imports);
+                }
+                rsrc = resource_notes(ours.resources(), img.resources());
             }
+            Err(e) => res.errors.push(format!("the linked image: {e}")),
         }
+        rep.notes.extend(iat.iter().chain(&rsrc).cloned());
     }
     rep.unresolved = x.classify(&res.unresolved)?;
     rep.unresolved.iter_mut().find(|x| x.0 == "undrafted").unwrap().1.extend(open_exports);
@@ -836,7 +862,7 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     for (k, ls) in &rep.unresolved {
         std::fs::write(native_path(&format!("{out_dir}/unresolved-{k}.txt")), ls.iter().map(|l| format!("{l}\n")).collect::<String>()).map_err(|e| e.to_string())?;
     }
-    let j = json!({"key": key, "ok": rep.ok, "link_ok": res.ok, "raw": res.unresolved, "unresolved": unresolved_json(&rep.unresolved), "errors": res.errors});
+    let j = json!({"key": key, "ok": rep.ok, "link_ok": res.ok, "raw": res.unresolved, "unresolved": unresolved_json(&rep.unresolved), "errors": res.errors, "iat": iat, "rsrc": rsrc});
     std::fs::write(&cache, serde_json::to_string(&j).unwrap_or_default()).map_err(|e| e.to_string())?;
     rep.ms = t0.elapsed().as_millis() as i64;
     Ok(rep)
@@ -857,12 +883,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rich_rows_and_the_resource_stamp() {
+    fn resources_against_the_image() {
+        use crate::pe::{Resource, Resources};
+        // a block: one data entry (OffsetToData an RVA of the block at `va`, size) per resource, then the data
+        let res_at = |va: u32, es: &[(&str, &[u8])]| {
+            let mut bytes = vec![0u8; 16 * es.len()];
+            let entries = es.iter().enumerate().map(|(i, (p, d))| {
+                let at = bytes.len() as u32;
+                bytes[16 * i..16 * i + 4].copy_from_slice(&(va + at).to_le_bytes());
+                bytes.extend_from_slice(d);
+                Resource { path: p.split('/').map(String::from).collect(), at, size: d.len() as u32, entry: 16 * i as u32 }
+            }).collect();
+            Ok(Some(Resources { va, bytes, entries }))
+        };
+        let res = |es: &[(&str, &[u8])]| res_at(0x5000, es);
+        let image = || res(&[("#3/#1/#1033", b"ICON"), ("#5/#100/#1033", b"DIALOG")]);
+        assert_eq!(resource_notes(Ok(None), Ok(None)), Vec::<String>::new());
+        assert_eq!(resource_notes(Ok(None), image()), ["resources: none (the image's: 2 entries, 10 bytes)"]);
+        assert_eq!(resource_notes(image(), Ok(None)), ["resources: 2 entries, 10 bytes (the image has none)"]);
+        assert_eq!(resource_notes(image(), image()), ["resources: the image's (2 entries, 10 bytes, a block of 42 bytes byte for byte)"]);
+        // another address of the block: the data entries' RVAs differ, the block relative to itself does not
+        assert_eq!(resource_notes(res_at(0x9000, &[("#3/#1/#1033", b"ICON"), ("#5/#100/#1033", b"DIALOG")]), image()),
+                   ["resources: the image's (2 entries, 10 bytes, a block of 42 bytes byte for byte)"]);
+        assert_eq!(resource_notes(res(&[("#5/#100/#1033", b"DIALOG"), ("#3/#1/#1033", b"ICON")]), image()),
+                   ["resources: the image's entries (2 entries, 10 bytes) in another tree order; the block: 10 of 42 bytes differ from +0x10 (the image's: 42 bytes)"]);
+        assert_eq!(resource_notes(res(&[("#3/#1/#1033", b"ICOn"), ("#6/#1/#1033", b"S")]), image()),
+                   ["resources: 2 entries, 5 bytes (the image's: 2 entries, 10 bytes): 1 only the image's, 1 only ours, 1 with other data"]);
+        assert_eq!(resource_notes(Ok(None), Err("x".into())), ["resources: the image's: x"]);
+    }
+
+    #[test]
+    fn rich_rows_of_both_images() {
         let orig = [(0x30, 9044, 157), (6, 1735, 1), (1, 0, 191)];
         let ours = [(1, 0, 215), (0x30, 9044, 116), (4, 8447, 4)];
         assert_eq!(rich_rows(&orig, &ours), [(0x30, 9044, 157, 116), (6, 1735, 1, 0), (1, 0, 191, 215), (4, 8447, 0, 4)]);
-        assert_eq!(cvtres_comp_id(&orig), Some(0x0006_06c7));
-        assert_eq!(cvtres_comp_id(&ours), None);
     }
 
     #[test]

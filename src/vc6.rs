@@ -1,7 +1,7 @@
-//! CL.EXE and LINK.EXE of Visual C++ 6: the environment they run in, one process per translation unit, the include
-//! set from the preprocessor's `#line` directives (VC6 has no /showIncludes), and the diagnostics.
+//! CL.EXE, LINK.EXE and RC.EXE of Visual C++ 6: the environment they run in, one process per translation unit, the
+//! include set from the preprocessor's `#line` directives (VC6 has no /showIncludes), and the diagnostics.
 //!
-//! The environment: VC98/Bin and Common/MSDev98/Bin (MSPDB60.DLL) on PATH, VC98/Include on INCLUDE, VC98/Lib on LIB;
+//! The environment: VC98/Bin and Common/MSDev98/Bin (MSPDB60.DLL, RC.EXE) on PATH, VC98/Include on INCLUDE, VC98/Lib on LIB;
 //! `[toolchain] include_dirs` / `lib_dirs` (paths, `{toolchain.root}` expanded) are searched before them.
 
 use crate::project::{native_path, Project};
@@ -80,15 +80,30 @@ impl Tools {
         v
     }
 
+    /// Common/MSDev98/Bin: MSPDB60.DLL, RC.EXE and its RCDLL.DLL.
+    pub fn msdev_bindir(&self) -> String {
+        native_path(&format!("{}/Common/MSDev98/Bin", self.root.as_deref().unwrap_or("")))
+    }
+
     /// Run a tool of VC98/Bin in cwd: (exit code, stdout, stderr), decoded as cp1252 (Windows' ANSI code page; an
     /// undecodable byte replaced).
     pub fn run(&self, tool: &str, args: &[String], cwd: &str) -> Result<(i32, String, String), String> {
-        let mut path = format!("{};{}", self.bindir(), native_path(&format!("{}/Common/MSDev98/Bin", self.root.as_deref().unwrap_or(""))));
+        self.run_exe(&Path::new(&self.bindir()).join(tool).to_string_lossy(), args, cwd)
+    }
+
+    /// Run RC.EXE (Common/MSDev98/Bin) in cwd, in the environment of the other tools.
+    pub fn run_rc(&self, args: &[String], cwd: &str) -> Result<(i32, String, String), String> {
+        self.run_exe(&Path::new(&self.msdev_bindir()).join("RC.EXE").to_string_lossy(), args, cwd)
+    }
+
+    fn run_exe(&self, exe: &str, args: &[String], cwd: &str) -> Result<(i32, String, String), String> {
+        let tool = Path::new(exe).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut path = format!("{};{}", self.bindir(), self.msdev_bindir());
         if let Some(old) = std::env::var_os("PATH") {
             path.push(';');
             path.push_str(&old.to_string_lossy());
         }
-        let out = Command::new(Path::new(&self.bindir()).join(tool)).args(args).current_dir(cwd)
+        let out = Command::new(exe).args(args).current_dir(cwd)
             .env("PATH", path).env("INCLUDE", self.system_include().join(";")).env("LIB", self.lib_path().join(";"))
             .output().map_err(|e| format!("{tool}: {e}"))?;
         Ok((out.status.code().unwrap_or(-1), cp1252(&out.stdout), cp1252(&out.stderr)))
@@ -273,8 +288,6 @@ pub struct LinkJob {
     pub includes: Vec<String>,
     pub subsystem: String,
     pub rsp: String,
-    /// /FIXED:NO: an exe with its base relocations (the import tables are reordered after the link along them)
-    pub relocations: bool,
 }
 
 pub struct LinkResult {
@@ -297,8 +310,8 @@ pub fn rel_to(cwd: &str, p: &str) -> String {
 }
 
 /// LINK.EXE's arguments: /NOLOGO /OUT /OPT:REF /OPT:ICF /MAP /VERBOSE (the log names every member LINK loads and
-/// every ICF group: dcp layout icf), /FIXED:NO for an exe whose import tables are reordered, /DLL /BASE /DEF for a dll, the
-/// subsystem, the objects in link order, one /INCLUDE per function symbol, the libraries.
+/// every ICF group: dcp layout icf), /DLL /BASE /DEF for a dll, the subsystem, the objects in link order, one
+/// /INCLUDE per function symbol, the libraries.
 pub fn link_args(job: &LinkJob) -> Vec<String> {
     let rel = |p: &str| rel_to(&job.cwd, p);
     let mut args = vec!["/NOLOGO".to_string(), format!("/OUT:{}", rel(&job.out)), "/OPT:REF".into(), "/OPT:ICF".into(),
@@ -309,9 +322,6 @@ pub fn link_args(job: &LinkJob) -> Vec<String> {
         if let Some(d) = &job.def_file {
             args.push(format!("/DEF:{}", rel(d)));
         }
-    }
-    if job.relocations && !job.dll {
-        args.push("/FIXED:NO".into());
     }
     if !job.subsystem.is_empty() {
         args.push(format!("/SUBSYSTEM:{}", match job.subsystem.as_str() { "gui" => "WINDOWS", "console" => "CONSOLE", s => s }));

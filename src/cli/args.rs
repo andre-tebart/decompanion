@@ -51,6 +51,9 @@ pub enum Cmd {
     Toolchain(ToolchainArgs),
     /// the static library archives
     Libs(LibsArgs),
+    /// the target's resources: `extract` writes the image's opaque assets (icons, cursors, bitmaps, raw data) into
+    /// build/res/<target>/ for the declared resource scripts
+    Resources(ResourcesArgs),
     /// the third-party analyzer
     Analyzer(AnalyzerArgs),
     /// the data tooling: map, fix
@@ -179,6 +182,13 @@ pub enum LibsCmd {
     Candidates(LibsCandidatesArgs),
     /// declare the target's archives with --why
     Declare(LibsDeclareArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ResourcesCmd {
+    /// check the target's sha256, then write its icons (.ico), cursors (.cur), bitmaps (.bmp) and other binary
+    /// resources (.bin) into build/res/<target>/ (a file only when its content changed)
+    Extract(ResourcesExtractArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -458,6 +468,23 @@ pub struct LibsArgs {
     pub sub: LibsCmd,
 }
 
+/// `Cmd::Resources`'s arguments (its own type: clap builds and reads them in a function of their own).
+#[derive(Args, Debug)]
+pub struct ResourcesArgs {
+    #[command(subcommand)]
+    pub sub: ResourcesCmd,
+}
+
+/// `ResourcesCmd::Extract`'s arguments (its own type: clap builds and reads them in a function of their own).
+#[derive(Args, Debug)]
+pub struct ResourcesExtractArgs {
+    /// also draft the resource script that names the assets (the image's languages and names in its order;
+    /// dialogs, menus, string tables and version information as comments): written to the declared script (else
+    /// res/<target>.rc) when no file is there yet, else printed
+    #[arg(long)]
+    pub rc: bool,
+}
+
 /// `Cmd::Analyzer`'s arguments (its own type: clap builds and reads them in a function of their own).
 #[derive(Args, Debug)]
 pub struct AnalyzerArgs {
@@ -551,11 +578,11 @@ pub struct FunctionsArgs {
     /// only the functions starting in 0xLO..0xHI (HI exclusive)
     #[arg(long)]
     pub range: Option<String>,
-    /// only these grades (repeatable): byte, shape, draft, open (not run), none (no source)
-    #[arg(long, value_parser = ["byte", "shape", "draft", "open", "none"])]
+    /// only these grades (repeatable): byte, draft, open (not run), none (no source)
+    #[arg(long, value_parser = ["byte", "draft", "open", "none"])]
     pub code: Vec<String>,
-    /// only the functions below this grade (byte > shape > draft > open > none)
-    #[arg(long, value_parser = ["byte", "shape", "draft"])]
+    /// only the functions below this grade (byte > draft > open > none)
+    #[arg(long, value_parser = ["byte", "draft"])]
     pub below: Option<String>,
     /// only the readable functions
     #[arg(long, conflicts_with = "unreadable")]
@@ -569,8 +596,8 @@ pub struct FunctionsArgs {
     /// only the functions without a source (none) or with one (written)
     #[arg(long, value_parser = ["none", "written"])]
     pub source: Option<String>,
-    /// only the functions of this difference class: concrete, draft, shape, proved, byte
-    #[arg(long, value_parser = ["concrete", "draft", "shape", "proved", "byte"])]
+    /// only the functions of this difference class: concrete, draft, byte
+    #[arg(long, value_parser = ["concrete", "draft", "byte"])]
     pub risk: Option<String>,
     /// only the functions with this many attempts in the journal: N, N.., ..M or N..M
     #[arg(long, value_name = "N..M")]
@@ -841,7 +868,7 @@ pub struct DebtAddArgs {
     #[arg(value_name = "ADDR|NAME")]
     pub name: String,
     /// the experiment's outcome the entry falls to
-    #[arg(long, value_parser = ["shape", "draft"])]
+    #[arg(long, value_parser = ["draft"])]
     pub to: Option<String>,
     /// the readability falls to draft too
     #[arg(long, value_parser = ["draft"])]
@@ -932,7 +959,7 @@ pub struct DataFixArgs {
     /// only this unit's fixes
     #[arg(long)]
     pub unit: Option<String>,
-    /// apply, compile, keep only units where no byte or shape function falls (graded as G.grade grades)
+    /// apply, compile, keep only units where no byte function falls (graded as G.grade grades)
     #[arg(long)]
     pub write: bool,
     /// edits listed per check (default 40)

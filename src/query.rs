@@ -7,13 +7,13 @@
 //!   addr, name, unit, file, line      where it is (a function without a source has no file)
 //!   source                            none (no source yet) or written
 //!   analyzed                          the analyzer has a draft of it
-//!   code                              byte, shape, draft, open (not run: its unit has no object), none (no source);
+//!   code                              byte, draft, open (not run: its unit has no object), none (no source);
 //!                                     a tie-break sensitive function's source-proven grade (tiebreak.rs), `built`
 //!                                     the grade its build reached
 //!   readable                          readability readable
 //!   failing                           the failing rules with their evidence (grade.rs)
 //!   dist ins / bytes / size / orig    the instruction and byte distance, our size, the original's size
-//!   risk                              the difference class (grades::risk): concrete, draft, shape, proved, byte
+//!   risk                              the difference class (grades::risk): concrete, draft, byte
 //!   attempts, entries, last, note     the journal (journal.rs)
 
 use crate::cliread::{record, Tok};
@@ -23,9 +23,10 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
 /// The grades in rank order; `none` (no source) below `open` (not run).
-pub const CODES: [&str; 5] = ["none", "open", "draft", "shape", "byte"];
+pub const CODES: [&str; 4] = ["none", "open", "draft", "byte"];
 
 fn code_rank(code: &str) -> usize {
+    let code = crate::grade::code_of(code);
     CODES.iter().position(|c| *c == code).unwrap_or(0)
 }
 
@@ -381,7 +382,7 @@ pub fn progress_command(p: &Project, units: bool, as_json: bool) -> Result<Vec<S
                                                  ("range", r.map(|r| Tok::R(r.lo, r.hi)).unwrap_or(Tok::No)),
                                                  ("status", r.map(|r| Tok::S(r.status.clone())).unwrap_or(Tok::No)),
                                                  ("functions", Tok::I(c.functions)), ("sourced", Tok::I(c.sourced)), ("byte", Tok::I(c.n("byte").0 + c.n("byte").1)),
-                                                 ("shape", Tok::I(c.n("shape").0 + c.n("shape").1)), ("draft", Tok::I(c.n("draft").0 + c.n("draft").1)),
+                                                 ("draft", Tok::I(c.n("draft").0 + c.n("draft").1)),
                                                  ("byte_readable", Tok::I(c.done())), ("attempts", Tok::I(c.attempts))])));
         }
     }
@@ -399,7 +400,7 @@ mod tests {
     }
 
     fn rows() -> Vec<Function> {
-        vec![f(0x1000, "a", "byte", true, Some(0), 0), f(0x1010, "a", "draft", false, Some(30), 2), f(0x1020, "a", "shape", true, Some(4), 1),
+        vec![f(0x1000, "a", "byte", true, Some(0), 0), f(0x1010, "a", "draft", false, Some(30), 2), f(0x1020, "a", "draft", true, Some(4), 1),
              f(0x2000, "b", "none", false, None, 0), f(0x2010, "b", "draft", true, Some(9), 0)]
     }
 
@@ -417,11 +418,11 @@ mod tests {
         };
         assert_eq!(sel(&|s| s.unit = Some("b".into())), [0x2000, 0x2010]);
         assert_eq!(sel(&|s| s.range = Some((0x1010, 0x2000))), [0x1010, 0x1020]);
-        assert_eq!(sel(&|s| s.code = vec!["draft".into(), "none".into()]), [0x1010, 0x2000, 0x2010]);
+        assert_eq!(sel(&|s| s.code = vec!["draft".into(), "none".into()]), [0x1010, 0x1020, 0x2000, 0x2010]);
         assert_eq!(sel(&|s| s.below = Some("byte".into())), [0x1010, 0x1020, 0x2000, 0x2010]);
         assert_eq!(sel(&|s| s.below = Some("draft".into())), [0x2000]);
         assert_eq!(sel(&|s| s.readable = Some(false)), [0x1010, 0x2000]);
-        assert_eq!(sel(&|s| s.failing = Some("Q6".into())), [0x1010, 0x2010]);
+        assert_eq!(sel(&|s| s.failing = Some("Q6".into())), [0x1010, 0x1020, 0x2010]);
         assert_eq!(sel(&|s| s.source = Some(false)), [0x2000]);
         assert_eq!(sel(&|s| s.risk = Some("byte".into())), [0x1000]);
         assert_eq!(sel(&|s| s.attempts = Some((1, i64::MAX))), [0x1010, 0x1020]);

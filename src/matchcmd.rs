@@ -83,7 +83,7 @@ fn function_lines(out: &mut Vec<String>, r: &Row, verbose: bool) {
     }
 }
 
-/// `dcp grade [WHAT]`: the experiments (byte / shape / draft) and readability apart; without an argument the matrix
+/// `dcp grade [WHAT]`: the experiments (byte / draft) and readability apart; without an argument the matrix
 /// and the unit table; a unit: its functions with the failing
 /// rules; a function (name or address): its grades, the failing rules with evidence, the distance. `lint`: where the
 /// consistency calls (M7) come from.
@@ -96,7 +96,7 @@ pub fn grade_command(p: &crate::project::Project, what: Option<String>, lint: &s
         out.push(format!("{}  ({lint})", record(&[("target", s(p.target_name.clone())), ("functions", Tok::I(rows.len() as i64)),
                                                  ("units", Tok::I(units.len() as i64))])));
         out.push(format!("  {:<10} {:>7} {:>9} {:>7}", "experiment", "draft", "readable", "total"));
-        for code in ["byte", "shape", "draft", crate::grade::NOT_RUN] {
+        for code in ["byte", "draft", crate::grade::NOT_RUN] {
             let n = |rd: &str| rows.iter().filter(|r| st(r, "code") == code && st(r, "readability") == rd).count();
             let (d, rd) = (n("draft"), n("readable"));
             // open: not run (its unit has no object), listed only when there is one
@@ -120,7 +120,7 @@ pub fn grade_command(p: &crate::project::Project, what: Option<String>, lint: &s
         let why = if st(u, "readability") != "readable" && matches!(st(u, "named_by"), "guess" | "-") && all_readable { "  (unit name origin guess)" } else { "" };
         let c = |code: &str| Tok::I(fs.iter().filter(|r| st(r, "code") == code).count() as i64);
         out.push(record(&[("unit", vt(u.get("unit"))), ("functions", Tok::I(fs.len() as i64)), ("experiment", vt(u.get("code"))),
-                          ("readability", vt(u.get("readability"))), ("named_by", vt(u.get("named_by"))), ("byte", c("byte")), ("shape", c("shape")),
+                          ("readability", vt(u.get("readability"))), ("named_by", vt(u.get("named_by"))), ("byte", c("byte")),
                           ("draft", c("draft")), ("readable", Tok::I(fs.iter().filter(|r| st(r, "readability") == "readable").count() as i64))]) + why);
         return Ok((out, None, 0));
     }
@@ -134,7 +134,8 @@ pub fn grade_command(p: &crate::project::Project, what: Option<String>, lint: &s
         out.push(format!("  hunks: {}", hs.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")));
     }
     // the declaration set's part (tiebreak.rs): measured, or how to measure it while code is left to match
-    if let Some(l) = tiebreak_line(r.get("tiebreak"), st(&r, "code"), &what) {
+    let ins = r.get("dist").and_then(|d| d.get("ins")).and_then(|v| v.as_i64());
+    if let Some(l) = tiebreak_line(r.get("tiebreak"), st(&r, "code"), ins) {
         out.push(format!("  {l}"));
     }
     out.push(format!("  ({lint})"));
@@ -143,8 +144,8 @@ pub fn grade_command(p: &crate::project::Project, what: Option<String>, lint: &s
 
 /// The declaration set's part of a function's grade (tiebreak.rs), one line in plain words: its text is byte under
 /// a named declaration set (done, proven), or no declaration set makes it byte (the difference is in the text).
-/// None for a byte function.
-pub fn tiebreak_line(t: Option<&Value>, code: &str, _name: &str) -> Option<String> {
+/// None for a byte function. `ins`: the instructions apart (tiebreak::close).
+pub fn tiebreak_line(t: Option<&Value>, code: &str, ins: Option<i64>) -> Option<String> {
     if code == "byte" {
         return None;
     }
@@ -158,7 +159,7 @@ pub fn tiebreak_line(t: Option<&Value>, code: &str, _name: &str) -> Option<Strin
             let rec = crate::tiebreak::Record { witness: witness.into(), ..crate::tiebreak::Record::default() };
             Some(format!("declaration set: {}", crate::tiebreak::verdict(best, code, &set, crate::tiebreak::complete(&rec))))
         }
-        None if crate::tiebreak::close(code, None) => Some("declaration set: not swept yet (dcp build or dcp grade NAME sweeps it)".into()),
+        None if crate::tiebreak::close(ins) => Some("declaration set: not swept yet (dcp build or dcp grade NAME sweeps it)".into()),
         None => Some("declaration set: not swept (a draft beyond a few instructions): the difference is in the text".into()),
     }
 }
@@ -188,18 +189,19 @@ fn tables_tokens(t: &crate::diffclass::Tables) -> String {
 }
 
 /// The reference check's differences as asmdiff and diffclass print them: `literal:` for a string or a floating
-/// constant (M9 / M10), `ref:` for a named object (M8); `shape`: the verdict stands (the named references cross,
-/// a proof shows the effects the same).
-fn ref_lines(r: &crate::asmcmd::Reading, shape: bool) -> Vec<String> {
+/// constant (M9 / M10), `ref:` for a named object (M8); each with what the prover says of it (only named references
+/// differ and a proof shows the effects the same: the references cross).
+fn ref_lines(r: &crate::asmcmd::Reading) -> Vec<String> {
+    let proved = matches!(r.proof.0, crate::equiv::Outcome::Equal { .. }) && !r.refs.literal_differs();
     r.ref_lines.iter().map(|l| {
         let what = if l.starts_with("M8") { "ref" } else { "literal" };
-        // a crossed line says so itself (as dcp grade prints it): no meaning difference, draft for want of a proof
-        let why = if shape {
+        // a crossed line says so itself (as dcp grade prints it)
+        let why = if proved {
             "the references cross: the proof shows the effects the same"
         } else if l.ends_with(crate::refcheck::CROSSED) {
-            "no proof shows the effects the same: draft"
+            "no proof shows the effects the same"
         } else {
-            "a meaning difference: draft"
+            "a meaning difference"
         };
         format!("  {what}: {l} ({why})")
     }).collect()
@@ -484,8 +486,7 @@ fn asmdiff_render(p: &crate::project::Project, r: crate::asmcmd::Reading, name: 
         out.push("  legend: '-' ours (our object), '+' the original (the image)".into());
     }
     out.extend(r.calls_line().map(|l| format!("  {l}")));
-    let proved = matches!(r.proof.0, crate::equiv::Outcome::Equal { .. });
-    out.extend(ref_lines(&r, crate::grade::code_grade(false, r.verdict.shape, proved, &r.refs) == "shape"));
+    out.extend(ref_lines(&r));
     out.extend(contain_lines(&r));
     out.extend(open_lines);
     if !crossed.is_empty() {
@@ -606,16 +607,9 @@ pub fn diffclass_command(p: &crate::project::Project, name: &str, all: bool) -> 
     let (la, lb) = (&r.la, &r.lb);
     let row = r.row.as_object().cloned().unwrap_or_default();
     let v = &r.verdict;
-    // the code grade G.grade gives (grade::code_grade): the shape classes or a proof, and every reference of ours
-    // the original's (the reference check, refcheck.rs)
-    let proved = matches!(r.proof.0, crate::equiv::Outcome::Equal { .. });
-    let verdict = match crate::grade::code_grade(false, v.shape, proved, &r.refs) {
-        "shape" if !v.shape || r.refs.named_differs() => "shape (proved)",
-        g => g,
-    };
     let mut out = vec![record(&[("fn", Tok::I(int(&row, "addr"))), ("name", vt(row.get("name"))), ("ours", Tok::I(la.len() as i64)),
                                 ("original", Tok::I(lb.len() as i64)), ("hunks", Tok::I(r.hunks.len() as i64)), ("differing", Tok::I(v.distance as i64)),
-                                ("verdict", s(verdict))])];
+                                ("explained", s(if v.explained { "yes" } else { "no" }))])];
     if let Some((ours, orig)) = v.frame {
         out.push(format!("  frame: ours {ours:#x}, the original's {orig:#x}: the hunks of the frame-aligned diff (stack offsets masked for the alignment)"));
     }
@@ -647,7 +641,7 @@ pub fn diffclass_command(p: &crate::project::Project, name: &str, all: bool) -> 
     }
     out.push(format!("  summary: {}", v.summary_without_branches()));
     out.extend(r.calls_line().map(|l| format!("  {l}")));
-    out.extend(ref_lines(&r, verdict != "draft"));
+    out.extend(ref_lines(&r));
     out.extend(contain_lines(&r));
     out.extend(r.open_lines.iter().map(|l| format!("  open: {l}")));
     let (proof, unbound) = &r.proof;
@@ -735,8 +729,6 @@ pub fn promote_command(root: &str, projects: &[Project], accept_falls: bool) -> 
     Ok((out, None, 0))
 }
 
-const CODE: [&str; 3] = ["draft", "shape", "byte"];
-
 /// `dcp debt add FN --to GRADE --why TEXT [--waits-for WHAT]`: declare a regression: lower one
 /// function's baseline entry to the grade it fell to, its accepted column the grade before, the last witness commit,
 /// the reason and what it waits for (M1 then holds it there and lists it as debt).
@@ -748,7 +740,7 @@ pub fn debt_add_command(project: Option<&Project>, name: &str, to: Option<String
         return refuse("a reason is required (--why TEXT)".into());
     }
     if to.as_deref().unwrap_or("").is_empty() && readability.as_deref().unwrap_or("").is_empty() {
-        return refuse("--to shape|draft or --readability draft says what the entry falls to".into());
+        return refuse("--to draft or --readability draft says what the entry falls to".into());
     }
     let Some(p) = project else { return Err(err("debt_add_command: no project")) };
     let root = p.root.to_string_lossy().into_owned();
@@ -773,7 +765,7 @@ pub fn debt_add_command(project: Option<&Project>, name: &str, to: Option<String
     if !grades::at_least(st(&r, "code"), st(&r, "readability"), &grade_to) {
         return refuse(format!("{} is {grade_r} now, below {grade_to}: accept the grade it has (or fix it)", st(&r, "name")));
     }
-    let rank = |c: &str| CODE.iter().position(|x| *x == c);
+    let rank = |c: &str| crate::grade::CODE.iter().position(|x| *x == c);
     if rank(&to_code) > rank(&o.code) {
         // --readability alone never raises the code
         to_code = o.code.clone();

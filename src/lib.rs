@@ -74,6 +74,7 @@ mod query;
 mod readability;
 mod registry;
 mod rename;
+mod resources;
 mod rules;
 mod run;
 mod debugger;

@@ -211,7 +211,7 @@ fn headers_conflicts_warnings() {
     let (_, out) = dcp(&t, &["headers", "conflicts", "net", "net"]);
     for w in ["vc6_trial=unavailable", "kind=prototyped  name=setf", "safe=0 (constant arguments", "regrade=2",
               "src/net.c:12 (an integer constant to a floating parameter: re-grade)", "src/net.c:13 (expressions: re-grade)",
-              "warning=declaration-set  added=2  duplicates=1  functions=2  byte=0  shape=0"] {
+              "warning=declaration-set  added=2  duplicates=1  functions=2  byte=0"] {
         assert!(out.contains(w), "{w}: {out}");
     }
     write(&t, "include/net.h", "int add2(int a, int b);\nint add3(int a, char *s);\n");

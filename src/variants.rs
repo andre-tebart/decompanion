@@ -578,7 +578,7 @@ pub fn try_command(p: &Project, name: &str, file: Option<&str>, move_line: Optio
         table.push(Row { label: v.label.clone(), outcome, same_as });
     }
     let width = table.iter().map(|r| r.label.chars().count()).max().unwrap_or(7).clamp(7, 40);
-    let rank = |g: &str| ["draft", "shape", "byte"].iter().position(|x| *x == g);
+    let rank = |g: &str| crate::grade::CODE.iter().position(|x| *x == g);
     let ok: Vec<&Row> = table.iter().filter(|r| r.label != "control" && r.outcome.is_ok()).collect();
     let mut out = vec![record(&[("fn", s(&fmt_addr(a))), ("name", s(name)), ("unit", s(&unit)), ("built", s(&built)), ("variants", Tok::I(variants.len() as i64)),
                                 ("compiled", Tok::I(ok.len() as i64)), ("codegens", Tok::I(seen.len() as i64))])];
@@ -618,7 +618,7 @@ pub fn try_command(p: &Project, name: &str, file: Option<&str>, move_line: Optio
     // from byte is known as done
     let closest = table.iter().filter_map(|r| r.outcome.as_ref().ok().map(|o| (r, o)))
         .min_by_key(|(r, o)| (std::cmp::Reverse(rank(&o.0)), o.1, o.2, r.label != "control"));
-    if let Some((r, o)) = closest.filter(|(_, o)| o.0 != "byte" && crate::tiebreak::close(&o.0, Some(o.1 as i64))) {
+    if let Some((r, o)) = closest.filter(|(_, o)| o.0 != "byte" && crate::tiebreak::close(Some(o.1 as i64))) {
         let k = variants.iter().position(|v| v.label == r.label);
         let f = match k {
             Some(k) => texts[k].clone().ok(),

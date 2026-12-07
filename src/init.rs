@@ -22,7 +22,7 @@ const CONFIG: &str = r#"# decompanion project: {name}
 # The declarations land here with their reasons (reason.<key> = "...").
 
 # The binary built from this codebase: its path and sha256 (computed from the file), and its toolchain declaration
-# (compiler, linker, cflags, archives) once made.
+# (compiler, linker, cflags, archives) once made; resources = ["res/NAME.rc"]: its resource scripts.
 {target_block}
 [sources]
 roots = ["src"]

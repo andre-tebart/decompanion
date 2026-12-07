@@ -1,5 +1,5 @@
-//! G.grade: per sourced function the object experiment (its outcome byte / shape / draft
-//! from the compare and the instruction diff, diffclass.rs; what failed, B1..B3; the calls the consistency
+//! G.grade: per sourced function the object experiment (its outcome byte / draft from the compare and the
+//! reference check; what failed, B1 and B3, with the instruction diff's classes, diffclass.rs; the calls the consistency
 //! convention finds without a declaration, M7) as an `experiment` claim, and its readability (readability.rs:
 //! Q1..Q6, Q8) as a `readability` row, kept apart; the same per unit.
 
@@ -20,7 +20,12 @@ fn err(e: rusqlite::Error) -> Error {
     Error::runtime(e.to_string())
 }
 
-pub(crate) const CODE: [&str; 3] = ["draft", "shape", "byte"];
+pub(crate) const CODE: [&str; 2] = ["draft", "byte"];
+
+/// A code grade as a file written while there was a grade between draft and byte spells it: `shape` reads as draft.
+pub(crate) fn code_of(c: &str) -> &str {
+    if c == "shape" { "draft" } else { c }
+}
 
 /// The outcome of an experiment that did not run (its unit has no object): open, no grade, so below none of CODE
 /// and no fall; M.compile / M.compile.stale say why, M1 counts it per unit.
@@ -79,7 +84,7 @@ fn key_of(f: &crate::rules::Compiled, w: Option<&Rc<Claim>>, refs: &Refs) -> Key
 }
 
 /// A function's code size, its extent and slot, the original as the diff reads it, a byte match's reference
-/// sites (each relocation at its offset), its verdict (when asked: a byte match whose references agree needs none).
+/// sites (each relocation at its offset), its verdict (no byte match only).
 struct Held {
     size: i64,
     extent: i64,
@@ -123,19 +128,15 @@ struct Task<'a> {
     next: u32,
     whi: Option<i64>,
     matched: bool,
-    /// φ, the correspondence the references are checked against, and what the relocations refer to by it
-    phi: &'a Phi,
-    refs: &'a Refs,
 }
 
 type Computed = (i64, i64, i64, diffclass::Original, Vec<Site>, Option<Judged>);
 
-/// A function's shape verdict, its reference sites (the alignment's: refcheck::sites_aligned) and the prover's
-/// block pairs when it shows the behaviour the same.
-type Judged = (Verdict, Vec<Site>, Option<usize>, Vec<crate::slotmap::SlotDiff>);
+/// A function's verdict (the instruction diff's classes), its reference sites (the alignment's:
+/// refcheck::sites_aligned) and the accesses of a paired local at another element or field (slotmap.rs).
+type Judged = (Verdict, Vec<Site>, Vec<crate::slotmap::SlotDiff>);
 
-/// A function's code size, extent, slot, original, a byte match's sites and (no byte match, or a byte match
-/// whose named references cross) its verdict.
+/// A function's code size, extent, slot, original, a byte match's sites and (no byte match) its verdict.
 fn compute(env: &Env, t: &Task, align: i64) -> Computed {
     let (cd, cm) = t.code.code();
     let size = diffclass::code_size(env, cd, cm, t.lo as u32);
@@ -143,70 +144,24 @@ fn compute(env: &Env, t: &Task, align: i64) -> Computed {
     let slot = extent.max(t.next as i64 - t.lo);
     let o = diffclass::original(env, t.lo as u32, extent, slot, align);
     let sites = if t.matched { crate::refcheck::sites_matched(t.code, env.img, t.lo as u32) } else { vec![] };
-    let crossed = t.matched && crate::refcheck::check(t.obj, t.code, env.img, &sites, t.refs, t.phi).named_differs();
-    let v = if t.matched && !crossed { None } else { Some(verdict(env, t.obj, t.code, t.lo as u32, &o, t.refs, t.phi)) };
+    let v = if t.matched { None } else { Some(verdict(env, t.obj, t.code, t.lo as u32, &o)) };
     (size, extent, slot, o, sites, v)
 }
 
-/// A function's shape verdict, its reference sites, and where the shape check leaves it draft or a named
-/// reference of ours differs from the original's field, the prover's: the block pairs when it shows our code's
-/// behaviour the same as the original's (equiv: the same effects in the same order, the same branches, the same
-/// returns), our references bound through φ (equiv::bind). Two stores reordered pair their fields crosswise: the
-/// proof shows the effects the same all the same.
-fn verdict(env: &Env, obj: &crate::coff::Obj, code: &crate::coff::FunctionCode, lo: u32, o: &diffclass::Original, refs: &Refs,
-           phi: &Phi) -> Judged {
+/// A function's verdict, its reference sites and its slot differences.
+fn verdict(env: &Env, obj: &crate::coff::Obj, code: &crate::coff::FunctionCode, lo: u32, o: &diffclass::Original) -> Judged {
     let fc = diffclass::FunctionCompare::new(env, obj, code, lo, o);
     let sites = crate::refcheck::sites_aligned(code, env.img, lo, &fc.la, &fc.lb);
-    let theirs = env.img.read(lo, o.code.max(0) as usize);
-    let crossed = crate::refcheck::check(obj, code, env.img, &sites, refs, phi).settle_calls(obj, code, refs, &theirs, lo).named_differs();
     // slot pairing by object (slotmap.rs): another element of a paired local array
     let slots = crate::timing::phase("g.slotmap", || crate::slotmap::check(code.code().0, &env.img.read(lo, o.code.max(0) as usize), lo, &fc.la, &fc.lb));
-    let proof = if fc.verdict.shape && !crossed {
-        None
-    } else {
-        let data = env.img.read(lo, o.code.max(0) as usize);
-        let (ours, _) = crate::equiv::bind(obj, code, env.img, lo, &sites, refs, phi);
-        match crate::equiv::prove(&ours, &data, lo) {
-            crate::equiv::Outcome::Equal { pairs } => Some(pairs),
-            _ => None,
-        }
-    };
-    (fc.verdict, sites, proof, slots)
+    (fc.verdict, sites, slots)
 }
 
-/// The code grade from the structure and the reference check: byte when the bytes match and every reference
-/// agrees; shape when the bytes, the shape classes or a proof explain the code and no literal differs (a named
-/// reference that differs only with a proof: the fields cross, the effects are the same); else draft.
-pub(crate) fn code_grade(matched: bool, structural: bool, proved: bool, chk: &crate::refcheck::Check) -> &'static str {
-    if matched && chk.differs().next().is_none() {
-        "byte"
-    } else if (matched || structural || proved) && !chk.literal_differs() && (!chk.named_differs() || proved) {
-        "shape"
-    } else {
-        "draft"
-    }
-}
-
-/// The code grade of one function from its reference check and (when needed: not a byte match whose every reference
-/// agrees) its verdict. The one decision G.grade, the header trial and data fix's trial share (an
-/// experiment has one implementation).
-fn decide<'a>(is_byte: bool, chk: &crate::refcheck::Check, judged: impl Fn() -> &'a Judged) -> &'static str {
-    if is_byte {
-        if chk.differs().next().is_none() {
-            return "byte";
-        }
-        // the bytes match, a reference does not: shape only when named references cross and a proof shows the
-        // effects the same
-        let proof = if chk.literal_differs() { None } else { judged().2 };
-        code_grade(true, false, proof.is_some(), chk)
-    } else {
-        let (v, _, proof, slots) = judged();
-        let g = code_grade(false, v.shape, proof.is_some(), chk);
-        // another element or field of a paired local (slotmap.rs) is another value, whatever the hunk classes call
-        // its displacement (slots): a meaning difference, unless a proof shows the behaviour the same. Measured on
-        // gildegold: no shape function had one, four reported wrong reads graded shape had
-        if g == "shape" && proof.is_none() && !slots.is_empty() { "draft" } else { g }
-    }
+/// The code grade: byte when the bytes match (M.match's compare) and every reference agrees with the original's
+/// (the reference check, refcheck.rs), else draft. The one decision G.grade, the header trial and data fix's trial
+/// share (an experiment has one implementation).
+pub(crate) fn code_grade(matched: bool, chk: &crate::refcheck::Check) -> &'static str {
+    if matched && chk.differs().next().is_none() { "byte" } else { "draft" }
 }
 
 /// What a trial grades one compiled function against (as G.grade reads them): the image, φ, the function alignment.
@@ -221,6 +176,9 @@ impl Grader<'_> {
     /// start, `whi` the walk's or the source extent's end.
     pub(crate) fn grade(&self, obj: &crate::coff::Obj, code: &crate::coff::FunctionCode, lo: i64, next: u32, whi: Option<i64>,
                         matched: bool) -> &'static str {
+        if !matched {
+            return "draft";
+        }
         self.grade_refs(obj, code, lo, next, whi, matched).0
     }
 
@@ -229,25 +187,19 @@ impl Grader<'_> {
     pub(crate) fn grade_refs(&self, obj: &crate::coff::Obj, code: &crate::coff::FunctionCode, lo: i64, next: u32, whi: Option<i64>,
                              matched: bool) -> (&'static str, Vec<&'static str>) {
         let refs = Refs::new(obj, code, self.phi);
-        let t = Task { i: 0, code, obj, lo, next, whi, matched, phi: self.phi, refs: &refs };
+        let t = Task { i: 0, code, obj, lo, next, whi, matched };
         let (_, _, _, o, sites, v) = compute(&self.env, &t, self.align);
-        let cell = std::cell::OnceCell::new();
-        if let Some(v) = v {
-            let _ = cell.set(v);
-        }
-        let judged = || cell.get_or_init(|| verdict(&self.env, obj, code, lo as u32, &o, &refs, self.phi));
-        let chk = if matched {
-            crate::refcheck::check(obj, code, self.env.img, &sites, &refs, self.phi)
-        } else {
-            crate::refcheck::check(obj, code, self.env.img, &judged().1, &refs, self.phi)
-                .settle_calls(obj, code, &refs, &self.env.img.read(lo as u32, o.code.max(0) as usize), lo as u32)
+        let chk = match &v {
+            None => crate::refcheck::check(obj, code, self.env.img, &sites, &refs, self.phi),
+            Some(v) => crate::refcheck::check(obj, code, self.env.img, &v.1, &refs, self.phi)
+                .settle_calls(obj, code, &refs, &self.env.img.read(lo as u32, o.code.max(0) as usize), lo as u32),
         };
         // the reference rules that differ, then our references outside their object (M.contain) and the fields of one
         // record at another distance (M.layout): errors whatever the grade
         let mut rules: Vec<&'static str> = chk.differs().map(|r| r.rule).collect();
         rules.extend(refs.outside.iter().map(|_| "M.contain"));
         rules.extend(refs.layout.iter().map(|_| "M.layout"));
-        (decide(matched, &chk, judged), rules)
+        (code_grade(matched, &chk), rules)
     }
 }
 
@@ -304,7 +256,6 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
     // the functions not held (all of them after a start): computed on every core, each independent of the others
     let todo: Vec<Task> = funcs.iter().zip(&keys).enumerate().filter(|(_, (_, k))| !held.1.contains_key(*k)).map(|(i, (f, _))| Task {
         i, code: &f.code, obj: &f.obj.0, lo: f.src.lo, next: f.next, whi: walk.get(&f.src.lo).map(|w| w.hi), matched: matched.contains(&f.src.lo),
-        phi: &phi, refs: &refs[i],
     }).collect();
     let mut fresh: HashMap<usize, Rc<Held>> = HashMap::new();
     for (i, r) in crate::timing::phase("g.compute", || compute_all(&env, &todo, x.function_alignment)) {
@@ -334,7 +285,7 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
         let unit = f.src.s("unit");
         // the reference check (refcheck.rs): a byte match's sites at their offsets, else the alignment's
         let judged = || -> &Judged {
-            h.verdict.get_or_init(|| verdict(&env, &f.obj.0, &f.code, lo as u32, &h.o, &refs[i], &phi))
+            h.verdict.get_or_init(|| verdict(&env, &f.obj.0, &f.code, lo as u32, &h.o))
         };
         let chk = crate::timing::phase("g.check", || if is_byte {
             crate::refcheck::check(&f.obj.0, &f.code, &img, &h.matched_sites, &refs[i], &phi)
@@ -367,23 +318,20 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
             }
             v
         };
+        // every difference a reference names crosses (refcheck::CROSSED): both sides refer to both objects
+        let crossing = !lines.is_empty() && lines.iter().all(|l| l.ends_with(crate::refcheck::CROSSED));
+        let refs_why = |hunks: &str| format!("B3 draft: {} reference(s) differ from the original's ({rules}): {}{hunks}", lines.len(),
+                                            if crossing { "the references cross" } else { "a meaning difference" });
+        g = code_grade(is_byte, &chk).to_string();
         if is_byte && lines.is_empty() {
-            (g, why, hunks, dist_ins) = ("byte".to_string(), vec![], json!({}), 0usize);
+            (why, hunks, dist_ins) = (vec![], json!({}), 0usize);
         } else if is_byte {
-            // the bytes match, a reference does not (M8: another object, M9 / M10: other bytes): a meaning
-            // difference, unless named references only cross and a proof shows the effects the same
-            let proof = if chk.literal_differs() { None } else { judged().2 };
-            g = decide(true, &chk, judged).to_string();
+            // the bytes match, a reference does not (M8: another object, M9 / M10: other bytes)
             (hunks, dist_ins) = (json!({}), 0usize);
             why = shown("B1 byte: the bytes match; ");
-            why.push(match proof {
-                Some(pairs) => format!("B2 shape: the same behaviour, proved ({pairs} block pairs) with every reference at φ's address: the \
-                                        references cross ({rules})"),
-                None => format!("B3 draft: {} reference(s) differ from the original's ({rules}): a meaning difference", lines.len()),
-            });
+            why.push(refs_why(""));
         } else {
-            let (v, _, proof, _) = judged();
-            g = decide(false, &chk, judged).to_string();
+            let (v, _, _) = judged();
             hunks = v.hunks_json();
             dist_ins = v.distance;
             nbytes = v.bytes as i64;
@@ -393,28 +341,20 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
                 w.push(format!("B1 byte: {c_why}"));
             }
             // the reference differences first: a meaning difference, whatever else the code has
-            w.extend(shown(if v.shape || proof.is_some() { "B2 shape: " } else { "B3 draft: " }));
-            if g == "shape" && !lines.is_empty() {
-                w.push(format!("B2 shape: the same behaviour, proved ({} block pairs) with every reference at φ's address: the references \
-                                cross ({rules}); the hunks: {}", proof.unwrap_or(0), v.summary()));
-            } else if g == "draft" && v.shape && proof.is_none() && !judged().3.is_empty() && chk.differs().next().is_none() {
-                // the hunks are shape, a read of a paired local is at another element or field
-                w.push(format!("B3 draft: {} access(es) of a paired local read another element or field (M.slotmap): a meaning difference; the hunks: {}", judged().3.len(), v.summary()));
-            } else if g == "draft" && (v.shape || proof.is_some()) {
-                // the code is shape, a reference it makes is not the original's
-                w.push(format!("B3 draft: {} reference(s) differ from the original's ({rules}): a meaning difference; the hunks: {}",
-                               lines.len(), v.summary()));
-            } else if g == "draft" {
-                let lead = match (v.code.is_empty(), v.fpu) {
-                    (true, 0) => "B3 draft: ".to_string(),
-                    (true, _) => "B3 draft: the FPU code differs and no proof shows its values the same: ".to_string(),
-                    (false, _) => "B3 draft: unexplained code hunks: ".to_string(),
+            w.extend(shown("B3 draft: "));
+            if !lines.is_empty() && v.explained {
+                // the classes explain every hunk, a reference it makes is not the original's
+                w.push(refs_why(&format!("; the hunks: {}", v.summary())));
+            } else {
+                // what the instruction diff's classes say of the hunks (diffclass.rs): explained ones (order,
+                // renaming, slots, frame) or code the classes do not explain
+                let lead = match (v.explained, v.code.is_empty(), v.fpu) {
+                    (true, ..) => "B3 draft: the classes explain every hunk: ",
+                    (false, true, 0) => "B3 draft: ",
+                    (false, true, _) => "B3 draft: the FPU code differs: ",
+                    (false, false, _) => "B3 draft: unexplained code hunks: ",
                 };
                 w.push(format!("{lead}{}", v.summary()));
-            } else if let (false, Some(pairs)) = (v.shape, proof) {
-                w.push(format!("B2 shape: the same behaviour, proved ({pairs} block pairs); the hunks: {}", v.summary()));
-            } else {
-                w.push(format!("B2 shape: {}", v.summary()));
             }
             why = w;
         }
@@ -423,7 +363,7 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
         // first)
         let name = f.src.s("symbol").unwrap_or("");
         if !is_byte {
-            for d in &judged().3 {
+            for d in &judged().2 {
                 why.push(format!("slotmap: {}", d.line()));
                 let site = lo + d.off as i64;
                 out.finding("warn", "M.slotmap", site, site + 4, format!("{name} at {lo:#x}: {}", d.line()), &f.src.by);
@@ -557,7 +497,7 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
         let sensitive = tb.is_some_and(|t| t.value["sensitive"].as_bool() == Some(true));
         if let Some(t) = tb {
             e["tiebreak"] = t.value.clone();
-            let best = t.s("best").unwrap_or("");
+            let best = code_of(t.s("best").unwrap_or(""));
             if sensitive && r.code != NOT_RUN && CODE.contains(&best) && rank(best) > rank(&r.code) {
                 e["proven"] = json!(best);
                 raised.entry(unit.clone()).or_default().push((s.lo, name.to_string(), r.code.clone(), best.to_string()));

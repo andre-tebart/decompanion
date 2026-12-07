@@ -179,7 +179,7 @@ pub enum Role {
     /// φ: an object of ours (or of the toolchain's libraries, or a name the image itself holds) at an address of the original
     /// (`name`): phi.rs
     Phi,
-    /// an experiment's result over one object (`experiment`: G.grade, the outcome byte / shape / draft; `tiebreak`:
+    /// an experiment's result over one object (`experiment`: G.grade, the outcome byte / draft; `tiebreak`:
     /// M.tiebreak, the declaration-set probe of a function, tiebreak.rs)
     Experiment,
     /// our source against its own standard (`readability`: G.grade), no claim about the original

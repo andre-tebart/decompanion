@@ -24,8 +24,8 @@
 //! elements, several declarators) is listed as `manual` with the reason.
 //!
 //! `--write` trial-compiles each unit's edits first (Trial): the unit's edited text into build/trial/, one compiler
-//! run into build/obj/trial/, every byte or shape function of the unit graded as G.grade grades it (grade::Grader:
-//! the compare, the reference check against φ, the shape classes, the prover). A unit's edits are accepted together
+//! run into build/obj/trial/, every byte function of the unit graded as G.grade grades it (grade::Grader: the
+//! compare, the reference check against φ). A unit's edits are accepted together
 //! when the unit compiles and no function falls below its grade; else each group is tried alone and the
 //! groups that pass on their own are tried together, then added one at a time while the unit stays whole.
 //! Positions are in characters.
@@ -667,11 +667,10 @@ fn apply(files: &mut Files, edits: &[&Edit]) -> BTreeMap<String, Vec<char>> {
     out
 }
 
-/// address -> unit of every function graded byte.
-/// The functions graded byte or shape (the ones a fix can make fall): address -> (unit, code grade).
+/// The functions graded byte (the ones a fix can make fall): address -> (unit, code grade).
 fn graded_functions(db: &str) -> Result<HashMap<i64, (String, String)>> {
     let fs = crate::with_db(db, |c| store::claims_of(c, db, "experiment", None, |f| {
-        f.s("of") == Some("function") && matches!(f.s("outcome"), Some("byte" | "shape"))
+        f.s("of") == Some("function") && f.s("outcome") == Some("byte")
     }))?;
     Ok(fs.iter().map(|f| (f.lo, (f.s("unit").unwrap_or("").to_string(), f.s("outcome").unwrap_or("").to_string()))).collect())
 }
@@ -715,7 +714,7 @@ struct Trial<'a> {
     relocs: Option<Vec<u32>>,
     starts: Vec<u32>,
     sources: HashMap<String, Vec<Rc<Claim>>>,
-    /// per unit: its byte and shape functions with their grade
+    /// per unit: its byte functions with their grade
     graded: HashMap<String, HashMap<i64, String>>,
     forms: Vec<Vec<u8>>,
     fill_forms: Vec<Vec<u8>>,
@@ -836,7 +835,7 @@ impl<'a> Trial<'a> {
         Ok(out)
     }
 
-    /// The code grade G.grade would give each byte or shape function of the unit with the object at obj.
+    /// The code grade G.grade would give each byte function of the unit with the object at obj.
     fn grades(&self, unit: &str, obj: &str) -> Result<HashMap<i64, &'static str>, String> {
         let data = std::fs::read(obj).map_err(|e| format!("{obj}: {e}"))?;
         let o = crate::coff::Obj::parse(&data)?;

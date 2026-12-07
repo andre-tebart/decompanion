@@ -989,11 +989,10 @@ fn needed_lines(lines: &[&str], idx: &[usize], words: &HashSet<String>, glue: &H
     items.iter().zip(keep).filter(|x| x.1).flat_map(|x| x.0 .1.iter().map(|&i| lines[i].to_string())).collect()
 }
 
-/// The grade order (draft < shape < byte; none lowest).
+/// The grade order (draft < byte; none lowest).
 fn grade_rank(c: Option<&str>) -> usize {
     match c {
-        Some("byte") => 3,
-        Some("shape") => 2,
+        Some("byte") => 2,
         Some("draft") => 1,
         _ => 0,
     }

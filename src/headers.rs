@@ -37,13 +37,12 @@
 //! that is not safe) and a warning:
 //!   declaration-set  the includes add declarations to the unit, or --write drops head duplicates: under VC6 /O2 the
 //!                    declaration set of a unit alone moves code generation (seen: removing uncalled prototypes
-//!                    flipped byte matches to shape), so every function of the unit is re-graded, byte ones first
+//!                    flipped byte matches to draft), so every function of the unit is re-graded, byte ones first
 //! The tool reads only; `--write` inserts the includes and drops the `duplicate` declarations of the head (a line
 //! whose names are all duplicates goes, comment and all; a multi-name extern line keeps its other declarators), and
 //! only when the trial without them has no new error at all (clang's or VC6's). `--trial` compiles the unit as --write
 //! would leave it (build/obj/trial/, removed after) and grades every function of the unit against the original as
-//! G.grade grades its code (byte by M.match's compare, else shape / draft by the instruction diff over the extent and
-//! slot of its grade row): the falls (exit 1) and the rises, the declaration set's effect itself; nothing is written.
+//! G.grade grades its code (byte by M.match's compare and the reference check, else draft): the falls (exit 1) and the rises, the declaration set's effect itself; nothing is written.
 //! Positions are in characters.
 
 use crate::error::{Error, Result};
@@ -1098,8 +1097,8 @@ fn resolve_header(root: &str, h: &str) -> Option<String> {
 
 /// --trial: the unit's text with the includes (and without the head's duplicates, as --write would leave it)
 /// compiled by the toolchain into build/obj/trial/ (the files removed after), and each function of the unit graded
-/// against the original as G.grade grades its code: byte when M.match's compare matches, else shape or draft by the
-/// instruction diff over the extent and slot its grade row read. (address, name, code grade now, in the trial), or
+/// against the original as G.grade grades its code: byte when M.match's compare matches and every reference agrees,
+/// else draft. (address, name, code grade now, in the trial), or
 /// the compiler's first error.
 #[allow(clippy::type_complexity)]
 fn trial_grades(p: &Project, unit: &crate::plan::Tu, text: &str) -> Result<Result<Vec<TrialGrade>, String>> {
@@ -1230,7 +1229,7 @@ pub fn headers_conflicts(p: &crate::project::Project, unit: &str, headers: Vec<S
     let dropped = count("duplicate");
     if an.added > 0 || dropped > 0 {
         // VC6 /O2: the declaration set of a unit alone moves code generation (seen: removing uncalled prototypes
-        // flipped byte matches to shape)
+        // flipped byte matches to draft)
         let mut fns = vec![];
         for (addr, name) in &an.unit.functions {
             if let Some(addr) = addr {
@@ -1238,14 +1237,14 @@ pub fn headers_conflicts(p: &crate::project::Project, unit: &str, headers: Vec<S
                 fns.push((*addr, name.clone(), r.and_then(|r| r.get("code").and_then(|v| v.as_str()).map(|v| v.to_string()))));
             }
         }
-        fns.sort_by_key(|f| (match f.2.as_deref() { Some("byte") => 0, Some("shape") => 1, _ => 2 }, f.0));
+        fns.sort_by_key(|f| (f.2.as_deref() != Some("byte"), f.0));
         let n = |c: &str| fns.iter().filter(|f| f.2.as_deref() == Some(c)).count() as i64;
         out.push(record(&[("warning", s("declaration-set")), ("added", Tok::I(an.added as i64)), (if write { "dropped" } else { "duplicates" }, Tok::I(dropped)),
-                          ("functions", Tok::I(fns.len() as i64)), ("byte", Tok::I(n("byte"))), ("shape", Tok::I(n("shape")))])
+                          ("functions", Tok::I(fns.len() as i64)), ("byte", Tok::I(n("byte")))])
                  + "  (the unit's declaration set changes: VC6 /O2 can move code by it alone; re-grade every function of the unit, byte ones first; \
-                    the byte and shape ones follow; --trial grades them)");
+                    the byte ones follow; --trial grades them)");
         for (addr, name, code) in &fns {
-            if matches!(code.as_deref(), Some("byte" | "shape")) {
+            if code.as_deref() == Some("byte") {
                 out.push(format!("  {}", record(&[("fn", Tok::I(*addr)), ("name", s(name.clone())), ("code", os(code.clone()))])));
             }
         }
@@ -1274,7 +1273,7 @@ pub fn headers_conflicts(p: &crate::project::Project, unit: &str, headers: Vec<S
                 falls += 1;
             }
             Ok(gs) => {
-                let rank = |c: &str| ["none", "draft", "shape", "byte"].iter().position(|x| *x == c).unwrap_or(0);
+                let rank = |c: &str| ["none", "draft", "byte"].iter().position(|x| *x == c).unwrap_or(0);
                 let lower = gs.iter().filter(|g| rank(&g.trial) < rank(&g.now)).count();
                 let higher = gs.iter().filter(|g| rank(&g.trial) > rank(&g.now)).count();
                 // the falls the trial brings: below the baseline and changed by it (one from before is dcp check's already)

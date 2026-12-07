@@ -89,6 +89,19 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
             Some(ToolchainCmd::Probe(ToolchainProbeArgs { verbose })) => probe(io, sel, verbose),
             Some(ToolchainCmd::Declare(ToolchainDeclareArgs { pairs, why })) => toolchain_declare(io, sel, pairs, why),
         },
+        Cmd::Resources(ResourcesArgs { sub: ResourcesCmd::Extract(ResourcesExtractArgs { rc }) }) => {
+            let p = glue::config(sel, None)?;
+            match crate::resources::extract(&p, rc) {
+                Ok(x) => {
+                    io.report("resources extract", &x.lines, None, 0);
+                    for l in &x.rc {
+                        io.say(l);
+                    }
+                    Ok(0)
+                }
+                Err(e) => Ok(io.report("resources extract", &[], Some(&e), 2)),
+            }
+        }
         Cmd::Libs(LibsArgs { sub }) => match sub {
             LibsCmd::Candidates(LibsCandidatesArgs { force, verbose }) => {
                 let p = open(sel, None)?;
@@ -428,6 +441,17 @@ fn setup(io: &mut Io, sel: &Sel, verbose: bool, force: bool, all_targets: bool, 
         }
         let p = open(sel, name.as_deref())?;
         refresh(io, &p, verbose, force)?;
+        // the opaque assets of the image's resources for the build (resources.rs); an image without any says nothing
+        match crate::resources::extract(&p, false) {
+            Ok(x) if x.none => {}
+            Ok(x) => {
+                io.report("setup", &x.lines, None, 0);
+            }
+            Err(e) => {
+                io.warn(&format!("resources: {e}"));
+                failed = true;
+            }
+        }
         if !no_analyzer {
             let (out, errs, ok, exported) = crate::analyzers::analyzer_step(&p, analyzer_force)?;
             io.report("setup", &out, None, 0);

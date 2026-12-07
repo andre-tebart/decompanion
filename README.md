@@ -15,7 +15,7 @@ What it does:
   libraries placed from their archives), imports and data, from the image itself and from your declarations.
 - **Drafts**: writes a first C version of a function from Ghidra's pseudocode, with the names the project
   already knows.
-- **Matching**: compiles each unit with the original toolchain and grades every function (byte, shape, draft) and
+- **Matching**: compiles each unit with the original toolchain and grades every function (byte or draft) and
   its readability; `asmdiff`, `diffclass` and `frame` show why a function differs, `try` compiles variants.
 - **The gate**: `dcp check` builds, links the whole program and fails on errors and on any grade that fell below
   the baseline (`ledger/grades.tsv`); regressions you want are declared as debt.
@@ -79,6 +79,16 @@ dcp toolchain declare compiler="cl 12.00.9044" linker="link 6.00.8447" cflags="/
 dcp libs declare LIBC.LIB --why "no MSVCRT import; LIBC places 157 members"
 ```
 
+A target with resources builds them from a resource script: `dcp setup` (or `dcp resources extract`) checks the
+binary's sha256 and writes its opaque assets (icons, cursors, bitmaps, raw data) into `build/res/<target>/`, which
+is not committed; `--rc` drafts the script once:
+
+```
+dcp resources extract --rc                  # writes res/<target>.rc when none is there yet, else prints the draft
+```
+
+Commit the script, declare it (`resources = ["res/game.rc"]`) and `dcp link` runs RC on it and links the `.res`.
+
 Then the work is layout (`dcp layout units`, `dcp unit new`, `dcp draft ADDR`) and matching (`dcp build`,
 `dcp grade`, `dcp asmdiff NAME`, `dcp try`), with `dcp check` as the gate before each commit. `dcp <command> -h`
 describes each command.
@@ -90,7 +100,7 @@ describes each command.
 ```
 dcp functions --source none --unit net             # the functions of unit net without a source yet
 dcp functions --below byte --sort dist -n 10       # the ten closest functions that are not byte yet
-dcp functions --code shape --readable --json       # every shape + readable function, one json object per line
+dcp functions --code draft --readable --json       # every draft + readable function, one json object per line
 dcp functions --failing M8 --sort size --desc      # the largest functions with a reference difference
 dcp functions --attempts 3.. --sort attempts       # the functions tried at least three times
 dcp functions --below byte --shard 1/4 --count     # how many of the work shard 1 of 4 holds (a stable split)
@@ -115,6 +125,7 @@ compiler = "cl 12.00.9044"
 linker = "link 6.00.8447"
 cflags = ["/O2", "/Gy"]
 archives = ["{toolchain.root}/VC98/Lib/LIBC.LIB"]
+resources = ["res/game.rc"]        # the resource scripts RC compiles for the link
 reason.compiler = "..."            # every declaration carries its reason
 
 [toolchain]
@@ -132,6 +143,25 @@ dxsdk = "C:/Tools/DXSDK61"
 ghidra = "C:/Tools/ghidra_12.1.4_PUBLIC"
 ```
 
+### Resources
+
+`resources` names the target's resource scripts (committed). The full link (`dcp link`, `dcp build`, `dcp check`)
+runs the toolchain's `RC.EXE` (`Common/MSDev98/Bin`) on each in `build/res/<target>/`, with `/i` that directory
+and the script's own, and links the `.res` files; LINK runs CVTRES. A script names its assets by file name:
+
+```
+LANGUAGE 7, 1
+101 ICON "icon_101.ico"
+```
+
+The assets come from the binary only: `dcp resources extract` writes them after checking the declared sha256 (an
+icon group as `icon_<name>.ico`, a cursor group as `cursor_<name>.cur`, a bitmap as `bitmap_<name>.bmp`, any other
+binary resource as `<type>_<name>.bin`; `_<language>` when a name has several). An asset missing from
+`build/res/<target>/` is a link error naming `dcp resources extract`. Dialogs, menus, string tables and version
+information are written in the script as text; the draft lists them as comments. The link report compares the
+linked `.rsrc` block with the binary's, the data entries taken relative to the block: `resources: the image's`
+means byte for byte.
+
 ### Several binaries from one source tree
 
 A project can hold more than one target: the binaries that were built from the same sources (a game's executable,
@@ -147,7 +177,7 @@ path = "{game}/Game.exe"
 [[target]]
 name = "server"
 path = "{game}/server/server.dll"
-...                                # its own compiler, linker, cflags, archives, each with its reason
+...                                # its own compiler, linker, cflags, archives, resources, each with its reason
 ```
 
 - `dcp --target NAME <command>` works on that target; without it a command works on the default one. `dcp toolchain`,

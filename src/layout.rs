@@ -844,6 +844,8 @@ pub fn m1_baseline(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
             f.push(String::new());
         }
         let Some(a) = int16(&f[1]) else { continue };
+        // a baseline of the gone shape grade: draft (grades::parse_baseline)
+        f[4] = crate::grade::code_of(&f[4]).to_string();
         if f[0] == target {
             base.insert(a, f);
         }

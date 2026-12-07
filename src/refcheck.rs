@@ -634,12 +634,6 @@ impl Check {
         self.refs.iter().filter(|r| matches!(r.state, State::Open | State::Datum(_)))
     }
 
-    /// Whether a symbol of ours (no literal) refers elsewhere than the original's field: the one difference a
-    /// proof may still explain (two stores reordered pair the fields crosswise).
-    pub fn named_differs(&self) -> bool {
-        self.refs.iter().any(|r| r.state == State::Differs && r.rule == "M8")
-    }
-
     /// Whether a literal differs (its bytes): a meaning difference whatever the code does.
     pub fn literal_differs(&self) -> bool {
         self.refs.iter().any(|r| r.differs() && r.rule != "M8")
@@ -1075,7 +1069,7 @@ mod tests {
         assert_eq!(c.differs().count(), 0);
         assert_eq!(c.open().map(|r| r.ours.as_str()).collect::<Vec<_>>(), ["g_c"]);
         assert!(c.open_lines(&p, VA)[0].starts_with("M8 at +0x11: g_c has no address in φ"), "{:?}", c.open_lines(&p, VA));
-        assert_eq!(crate::grade::code_grade(true, false, false, &c), "byte");
+        assert_eq!(crate::grade::code_grade(true, &c), "byte");
         // the original's field is where φ names our symbol decorated (a library function, an import's slot): checked
         // by the name, not open; another name there stays open
         for n in ["_g_c", "_g_c@4", "__imp__g_c@8"] {
@@ -1085,26 +1079,25 @@ mod tests {
         assert_eq!(run(&img, &phi(&[(C, "_g_d")])).open().count(), 1);
         assert!(!same_symbol("g_c", "_g_cd") && !same_symbol("", "_") && same_symbol("strupr", "_strupr"));
         // the two loads swapped (a match-base report: v1a4 / v1a0, the bytes equal at this layout): two concrete
-        // differences naming both targets; draft, unless a proof shows the effects the same
+        // differences naming both targets; draft
         let c = run(&image(B, A, VA + 0x40), &p);
-        assert!(c.named_differs() && !c.literal_differs());
+        assert!(c.differs().all(|r| r.rule == "M8") && !c.literal_differs());
         let lines = c.lines(&p, VA, None);
         assert_eq!(lines[0], format!("M8 at +0x0: ours refers to g_a ({A:#x}), the original's field to {B:#x} (g_b)"));
         assert_eq!(lines.len(), 2);
-        assert_eq!(crate::grade::code_grade(true, false, false, &c), "draft");
-        assert_eq!(crate::grade::code_grade(true, false, true, &c), "shape");
+        assert_eq!(crate::grade::code_grade(true, &c), "draft");
         assert_eq!(c.refs[0].pair(), format!("g_a {A:#x} | {B:#x}"));
     }
 
     #[test]
     fn a_literal_is_checked_by_its_bytes_and_is_no_datum() {
         let p = phi(&[]);
-        // the original's constant is 2.0: a meaning difference, a proof does not lift it
+        // the original's constant is 2.0: a meaning difference
         let c = run(&image(A, B, VA + 0x44), &p);
-        assert!(c.literal_differs() && !c.named_differs());
+        assert!(c.literal_differs() && c.differs().all(|r| r.rule != "M8"));
         assert_eq!(c.lines(&p, VA, None), [format!("M10 at +0xb: our constant 1.0 (__real@3f800000) where the original's field refers to 2.0 at {:#x}",
                                                    VA + 0x44)]);
-        assert_eq!(crate::grade::code_grade(true, true, true, &c), "draft");
+        assert_eq!(crate::grade::code_grade(true, &c), "draft");
         // the bytes agree, but φ gives the address one of our data objects: the original loads the datum, or the
         // datum is a literal of the original's: open (no binding), listed
         let p = phi(&[(VA + 0x40, "one")]);

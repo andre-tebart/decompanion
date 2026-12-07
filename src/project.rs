@@ -3,7 +3,7 @@
 //! the named external inputs.
 //!
 //! decompanion.toml
-//!   [[target]]     name, path, sha256; compiler, linker, cflags, archives; reason.<key> (or reason = "..." for every
+//!   [[target]]     name, path, sha256; compiler, linker, cflags, archives, resources; reason.<key> (or reason = "..." for every
 //!                  key of the table). One table per binary built from this source tree; the first is the default
 //!                  one, `--target NAME` selects another. The name (the store's file name, the ledgers' first
 //!                  column, `target=` in the output, the prefix of an address: `NAME:0x...`) defaults to the
@@ -30,8 +30,8 @@ pub const LOCAL_CONFIG_NAME: &str = "decompanion.local.toml";
 /// The placeholders other code expands (run.rs: {root}): no path name may take them.
 const RESERVED_NAMES: [&str; 1] = ["root"];
 const TOOLCHAIN_KEYS: [&str; 3] = ["compiler", "linker", "cflags"];
-const TARGET_KEYS: [&str; 8] = ["name", "path", "sha256", "archives", "compiler", "linker", "cflags", "reason"];
-const REASON_KEYS: [&str; 5] = ["compiler", "linker", "cflags", "archives", "root"];
+const TARGET_KEYS: [&str; 9] = ["name", "path", "sha256", "archives", "resources", "compiler", "linker", "cflags", "reason"];
+const REASON_KEYS: [&str; 6] = ["compiler", "linker", "cflags", "archives", "resources", "root"];
 
 pub(crate) fn cfg_err(msg: String) -> Error {
     Error::config(msg)
@@ -120,6 +120,8 @@ pub struct Target {
     pub sha256: String,
     pub toolchain: Vec<(String, Value)>, // compiler, linker, cflags as the table declares them
     pub archives: Option<Vec<String>>,
+    /// the resource scripts (`resources`, paths as written): RC compiles each for the full link (resources.rs)
+    pub resources: Vec<String>,
     pub reasons: Vec<(String, String)>,
 }
 
@@ -256,6 +258,12 @@ impl Project {
             Some(a) => (Some(a.clone()), "target", t.reasons.iter().find(|(k, _)| k == "archives").map(|(_, r)| r.clone()).unwrap_or_default()),
             None => (None, "missing", String::new()),
         }
+    }
+
+    /// The resource-script declaration: the scripts as written (empty when the target declares none), the reason.
+    pub fn resources_decl(&self) -> (Vec<String>, String) {
+        let t = &self.target;
+        (t.resources.clone(), t.reasons.iter().find(|(k, _)| k == "resources").map(|(_, r)| r.clone()).unwrap_or_default())
     }
 
     /// The target's library archives (expanded; each must exist).
@@ -606,6 +614,12 @@ fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> 
             Some(toml::Value::Array(a)) if a.iter().all(|x| x.is_str()) => Some(a.iter().map(|x| x.as_str().unwrap().to_string()).collect()),
             Some(_) => return Err(format!("{CONFIG_NAME}: target {rn}: archives is not a list of paths")),
         };
+        let resources = match tab.get("resources") {
+            None => vec![],
+            Some(toml::Value::Array(a)) if a.iter().all(|x| x.as_str().is_some_and(|s| s.to_lowercase().ends_with(".rc"))) =>
+                a.iter().map(|x| x.as_str().unwrap().to_string()).collect(),
+            Some(_) => return Err(format!("{CONFIG_NAME}: target {rn}: resources is not a list of resource scripts (\"res/NAME.rc\")")),
+        };
         match tab.get("reason") {
             Some(toml::Value::Table(r)) => {
                 let mut bad: Vec<&str> = r.keys().map(|k| k.as_str()).filter(|k| !REASON_KEYS.contains(k)).collect();
@@ -618,9 +632,9 @@ fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> 
             Some(_) => return Err(format!("{CONFIG_NAME}: target {rn}: reason is neither a string nor reason.<key> = ...")),
         }
         let toolchain = TOOLCHAIN_KEYS.iter().filter_map(|k| tab.get(*k).map(|v| (k.to_string(), toml_json(v)))).collect();
-        let reasons = ["compiler", "linker", "cflags", "archives"].iter()
+        let reasons = ["compiler", "linker", "cflags", "archives", "resources"].iter()
             .filter_map(|k| Some(reason_of(Some(tab), k)).filter(|r| !r.is_empty()).map(|r| (k.to_string(), r))).collect();
-        out.push(Target { name, sha256: tab.get("sha256").and_then(|v| v.as_str()).unwrap_or("").to_string(), path, toolchain, archives, reasons });
+        out.push(Target { name, sha256: tab.get("sha256").and_then(|v| v.as_str()).unwrap_or("").to_string(), path, toolchain, archives, resources, reasons });
     }
     Ok(out)
 }

@@ -210,49 +210,93 @@ impl Image {
 }
 
 /// The image's resources as one block: the bytes of the section the resource directory opens (its virtual size, as
-/// the linker laid out the directory tree and the data), its VA, and the offsets in it of every data entry's
-/// OffsetToData (an RVA, the only field of the tree that is not relative to the block).
+/// the linker laid out the directory tree and the data), its VA, and the tree's resources in the tree's order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resources {
     pub va: u32,
     pub bytes: Vec<u8>,
-    pub data_rvas: Vec<u32>,
+    pub entries: Vec<Resource>,
 }
 
-/// The offsets of the data entries of the resource tree in block (which lies at rva0): the tree's directory offsets
-/// are relative to the block, a data entry's OffsetToData is an RVA that must stay inside it.
-pub fn resource_data_entries(bytes: &[u8], rva0: u32) -> Result<Vec<u32>, String> {
+/// One resource of the tree: its path (type / name / language, each `#<id>` or the directory entry's name), its
+/// data as (offset in the block, size) and the offset of its data entry in the block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resource {
+    pub path: Vec<String>,
+    pub at: u32,
+    pub size: u32,
+    pub entry: u32,
+}
+
+impl Resources {
+    /// Resources.data: the bytes of one resource.
+    pub fn data(&self, r: &Resource) -> &[u8] {
+        &self.bytes[r.at as usize..(r.at + r.size) as usize]
+    }
+
+    /// Resources.data_bytes: the size of every resource's data together.
+    pub fn data_bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.size as u64).sum()
+    }
+
+    /// Resources.relative: the block with every data entry's OffsetToData taken relative to the block (the data's
+    /// offset in it): the block as it reads at any address.
+    pub fn relative(&self) -> Vec<u8> {
+        let mut b = self.bytes.clone();
+        for e in &self.entries {
+            if let Some(w) = b.get_mut(e.entry as usize..e.entry as usize + 4) {
+                w.copy_from_slice(&e.at.to_le_bytes());
+            }
+        }
+        b
+    }
+}
+
+/// The resources of the tree in block (which lies at rva0), depth first in the directories' entry order: the tree's
+/// directory offsets (and the names) are relative to the block, a data entry's OffsetToData is an RVA that must stay
+/// inside it.
+pub fn resource_entries(bytes: &[u8], rva0: u32) -> Result<Vec<Resource>, String> {
     let len = bytes.len() as u32;
     let at = |o: u32, n: u32| -> Result<usize, String> {
         if o.checked_add(n).is_some_and(|e| e <= len) { Ok(o as usize) } else { Err(format!("the resource tree points past its block at +{o:#x}")) }
     };
-    let mut data_rvas = vec![];
-    let mut todo = vec![(0u32, 0u32)];
+    let mut out = vec![];
+    let mut todo: Vec<(u32, Vec<String>)> = vec![(0, vec![])];
     let mut seen = std::collections::HashSet::new();
-    while let Some((off, depth)) = todo.pop() {
-        if depth > 8 || !seen.insert(off) {
+    while let Some((off, path)) = todo.pop() {
+        if path.len() > 8 || !seen.insert(off) {
             return Err(format!("the resource tree loops at +{off:#x}"));
         }
         let o = at(off, 16)?;
         let n = u16_at(bytes, o + 12) as u32 + u16_at(bytes, o + 14) as u32;
         at(off + 16, 8 * n)?;
+        let mut subdirs = vec![];
         for i in 0..n as usize {
-            let target = u32_at(bytes, o + 16 + 8 * i + 4);
+            let (id, target) = (u32_at(bytes, o + 16 + 8 * i), u32_at(bytes, o + 16 + 8 * i + 4));
+            let key = if id & 0x8000_0000 != 0 {
+                let s = at(id & 0x7fff_ffff, 2)?;
+                let units = u16_at(bytes, s) as u32;
+                let s = at(s as u32 + 2, 2 * units)?;
+                String::from_utf16_lossy(&(0..units as usize).map(|k| u16_at(bytes, s + 2 * k)).collect::<Vec<_>>())
+            } else {
+                format!("#{id}")
+            };
+            let mut p = path.clone();
+            p.push(key);
             if target & 0x8000_0000 != 0 {
-                todo.push((target & 0x7fff_ffff, depth + 1));
+                subdirs.push((target & 0x7fff_ffff, p));
             } else {
                 let e = at(target, 16)?;
                 let (rva, size) = (u32_at(bytes, e), u32_at(bytes, e + 4));
                 if rva < rva0 || rva.checked_add(size).is_none_or(|end| end > rva0 + len) {
                     return Err(format!("the resource data at rva {rva:#x} ({size:#x} bytes) lies outside its block"));
                 }
-                data_rvas.push(target);
+                out.push(Resource { path: p, at: rva - rva0, size, entry: target });
             }
         }
+        todo.extend(subdirs.into_iter().rev());
     }
-    data_rvas.sort_unstable();
-    data_rvas.dedup();
-    Ok(data_rvas)
+    Ok(out)
 }
 
 impl Image {
@@ -269,8 +313,8 @@ impl Image {
             return Err(format!("the resource directory ({:#x} bytes) is larger than its section {} ({len:#x})", dir.size, s.name));
         }
         let bytes = self.read(s.va, len as usize);
-        let data_rvas = resource_data_entries(&bytes, s.va - self.base).map_err(|e| format!("{e} (section {})", s.name))?;
-        Ok(Some(Resources { va: s.va, bytes, data_rvas }))
+        let entries = resource_entries(&bytes, s.va - self.base).map_err(|e| format!("{e} (section {})", s.name))?;
+        Ok(Some(Resources { va: s.va, bytes, entries }))
     }
 
     /// Image.section_data: the file bytes of a section (its raw data, without the zero tail the loader adds).
@@ -826,6 +870,35 @@ mod tests {
         assert_eq!(i.relocations(), vec![BASE + TEXT + 0x21, BASE + TEXT + 0x31, BASE + TEXT + 0x36, BASE + TEXT + 0x51, BASE + DATA + 0x40]);
         // basereloc is a region of its own; import, export and iat are walked by their rules
         assert_eq!(i.directory_regions(), vec![("pe.basereloc".to_string(), BASE + RELOC, BASE + RELOC + 0x1c)]);
+    }
+
+    /// A tree of one resource: root -> type 3 -> name "AB" -> data entry at +0x30 -> 4 bytes at +0x40, the block at
+    /// rva 0x5000.
+    fn resource_block() -> Vec<u8> {
+        let mut b = vec![0u8; 0x50];
+        b[14..16].copy_from_slice(&1u16.to_le_bytes());
+        b[16..20].copy_from_slice(&3u32.to_le_bytes());
+        b[20..24].copy_from_slice(&0x8000_0018u32.to_le_bytes());
+        b[0x18 + 12..0x18 + 14].copy_from_slice(&1u16.to_le_bytes());
+        b[0x18 + 16..0x18 + 20].copy_from_slice(&0x8000_0044u32.to_le_bytes());
+        b[0x18 + 20..0x18 + 24].copy_from_slice(&0x30u32.to_le_bytes());
+        b[0x30..0x34].copy_from_slice(&0x5040u32.to_le_bytes());
+        b[0x34..0x38].copy_from_slice(&4u32.to_le_bytes());
+        b[0x40..0x44].copy_from_slice(b"ICON");
+        b[0x44..0x4a].copy_from_slice(&[2, 0, b'A', 0, b'B', 0]);
+        b
+    }
+
+    #[test]
+    fn resource_tree_entries() {
+        let b = resource_block();
+        let e = resource_entries(&b, 0x5000).unwrap();
+        assert_eq!(e, [Resource { path: vec!["#3".into(), "AB".into()], at: 0x40, size: 4, entry: 0x30 }]);
+        let r = Resources { va: 0x40_5000, bytes: b.clone(), entries: e };
+        assert_eq!((r.data(&r.entries[0]), r.data_bytes()), (&b"ICON"[..], 4));
+        let rel = r.relative();
+        assert_eq!((&rel[0x30..0x34], &rel[..0x30], &rel[0x34..]), (&0x40u32.to_le_bytes()[..], &b[..0x30], &b[0x34..]));
+        assert!(resource_entries(&b, 0x6000).unwrap_err().contains("outside"));
     }
 
     #[test]

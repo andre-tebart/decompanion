@@ -411,7 +411,9 @@ pub struct Tables {
 
 #[derive(Clone, Debug)]
 pub struct Verdict {
-    pub shape: bool,
+    /// the classes explain every hunk: no code hunk (or only moved instructions, or one function-wide renaming), no
+    /// table or branch difference, no fpu hunk
+    pub explained: bool,
     pub hunks: Vec<(String, i64)>, // class -> instructions, in first-seen order
     pub moved: bool,
     pub renamed: bool,
@@ -422,7 +424,7 @@ pub struct Verdict {
     pub branches: Vec<String>,
     /// The jumps whose targets do not correspond for a code hunk's sake: one line per hunk, the hunk's difference.
     pub into_code: Vec<String>,
-    /// the instructions of the fpu hunks: no shape without a proof
+    /// the instructions of the fpu hunks: never explained by the classes alone
     pub fpu: usize,
     /// the bytes of the differing instructions: per hunk the longer side's (a positional count takes every byte
     /// after one instruction of another length as differing)
@@ -880,12 +882,12 @@ fn judge(la: &[Line], lb: &[Line], hs: &[Hunk], tables: Option<&Tables>) -> Verd
         bump(&mut weight, "branch", branches.len() as i64);
     }
     // an fpu hunk says where the FPU code differs, not that it computes the same values (an x87 stack index is a
-    // position, not a name): no shape by itself, the prover decides (he_SetLifeByAge: the x87 stack carried another
+    // position, not a name): not explained by itself, the prover decides (he_SetLifeByAge: the x87 stack carried another
     // value across a branch and _ftol, the loop started from it, graded shape by its fpu 22)
     let fpu: usize = hs.iter().filter(|h| h.4 == "fpu").map(|h| h.1 - h.0 + h.3 - h.2).sum();
-    let shape = (code.is_empty() || moved || renamed) && !bad && branches.is_empty() && fpu == 0;
+    let explained = (code.is_empty() || moved || renamed) && !bad && branches.is_empty() && fpu == 0;
     code.truncate(6);
-    Verdict { shape, hunks: weight, moved, renamed, code, distance: distance(&a, &b), tables: tables.cloned(), frame: None,
+    Verdict { explained, hunks: weight, moved, renamed, code, distance: distance(&a, &b), tables: tables.cloned(), frame: None,
               branches: branches.into_iter().take(12).collect(), into_code, fpu, bytes: hunk_bytes(la, lb, hs) }
 }
 
@@ -896,13 +898,13 @@ fn hunk_bytes(la: &[Line], lb: &[Line], hs: &[Hunk]) -> usize {
 }
 
 /// diffclass.analyse: (the hunks, the verdict) of two listings: the plain diff, or the frame-aligned one when the
-/// frames differ in size and the plain diff is no shape.
+/// frames differ in size and the classes do not explain the plain diff.
 pub fn analyse(la: &[Line], lb: &[Line], tables: Option<&Tables>) -> (Vec<Hunk>, Verdict) {
     let hs = classify_hunks(la, lb);
     let mut v = judge(la, lb, &hs, tables);
     let (sa, sb) = (shapes(la), shapes(lb));
     let frame = shape::frame_delta(&sa, &sb);
-    if v.shape {
+    if v.explained {
         // the distance as asmdiff counts it whenever the frames differ
         if let Some(f) = frame {
             v.distance = frame_distance(&sa, &sb, f);
@@ -1238,7 +1240,7 @@ mod tests {
     /// he_SetLifeByAge (gildegold, 0x56fbc0): the original loads f018 before the `fnum <= f020` branch and keeps it
     /// on the x87 stack across the branch and `_ftol` (which pops only the step count), so its loop starts from
     /// f018; ours started from fnum - f020 (`fld st(0)` before `_ftol`). Every differing line is an FPU one (fpu 22),
-    /// and that class was shape by itself: graded shape with the meaning bug in. Now an fpu hunk needs a proof, and
+    /// and that class alone explained them: graded with the meaning bug in. Now an fpu hunk is never explained by itself, and
     /// the prover does not show the two the same.
     /// One differing instruction 6 bytes long against our 3 (bug report try-bytes-column-counts-shift): the
     /// verdict's bytes are that instruction's (the longer side), not every byte its length shifts.
@@ -1279,15 +1281,15 @@ mod tests {
         let list = |b: &[u8]| x86::strip_fill(x86::listing(b, va, None, (0x400000, 0x600000), &fills));
         let (hs, v) = analyse(&list(&ours), &list(&theirs), None);
         assert!(!hs.is_empty() && hs.iter().all(|h| h.4 == "fpu"), "{hs:?}");
-        assert!(!v.shape && v.fpu == 22, "{:?}", v.hunks);
+        assert!(!v.explained && v.fpu == 22, "{:?}", v.hunks);
         assert!(!matches!(crate::equiv::prove(&ours, &theirs, va), crate::equiv::Outcome::Equal { .. }));
         // the fix (the original's code): no hunk
-        assert!(verdict(&list(&theirs), &list(&theirs), None).shape);
+        assert!(verdict(&list(&theirs), &list(&theirs), None).explained);
         // the same FPU instructions with other stack indices: another value added, an fpu hunk all the same
         let a = lines(&["fld dword ptr [ecx]", "fld dword ptr [edx]", "fld dword ptr [eax]", "fadd st(0), st(1)", "fstp dword ptr [eax]", "ret"]);
         let b = lines(&["fld dword ptr [ecx]", "fld dword ptr [edx]", "fld dword ptr [eax]", "fadd st(0), st(2)", "fstp dword ptr [eax]", "ret"]);
         let (hs, v) = analyse(&a, &b, None);
-        assert!(hs.iter().any(|h| h.4 == "fpu" && h.5 == "same FPU instructions, other stack order") && !v.shape, "{hs:?}");
+        assert!(hs.iter().any(|h| h.4 == "fpu" && h.5 == "same FPU instructions, other stack order") && !v.explained, "{hs:?}");
     }
 
     #[test]
@@ -1296,7 +1298,7 @@ mod tests {
         let a = lines(&["mov edx, 1", "push edx", "push 0x101", "call 0x500000", "ret"]);
         let b = lines(&["mov edx, 1", "push 0x101", "push edx", "call 0x500000", "ret"]);
         assert_eq!(classes(&a, &b), ["code"]);
-        assert!(!verdict(&a, &b, None).shape);
+        assert!(!verdict(&a, &b, None).explained);
         // a load moved past a push: scheduling
         let a = lines(&["mov eax, 1", "push 2", "call 0x500000", "ret"]);
         let b = lines(&["push 2", "mov eax, 1", "call 0x500000", "ret"]);
@@ -1306,7 +1308,7 @@ mod tests {
         let a = lines(&["push 4", "push 1", "push 2", "call 0x500000", "push eax", "call 0x500100", "add esp, 0x10", "ret"]);
         let b = lines(&["push 4", "push 1", "push 2", "call 0x500000", "add esp, 8", "push eax", "call 0x500100", "add esp, 8", "ret"]);
         let v = verdict(&a, &b, None);
-        assert!(!v.moved && !v.shape, "{:?}", v.hunks);
+        assert!(!v.moved && !v.explained, "{:?}", v.hunks);
     }
 
     #[test]
@@ -1317,7 +1319,7 @@ mod tests {
         assert_eq!(hs.len(), 1);
         assert_eq!(hs[0].4, "regs");
         assert!(hs[0].5.contains("esi->edi"));
-        assert!(verdict(&a, &b, None).shape);
+        assert!(verdict(&a, &b, None).explained);
         assert_eq!(classes(&lines(&["mov eax, 1", "mov ecx, 2", "ret"]), &lines(&["mov ecx, 2", "mov eax, 1", "ret"])), ["order"]);
         let c = classes(&lines(&["mov eax, dword ptr [esp + 4]", "mov ecx, dword ptr [esp + 8]", "ret"]),
                         &lines(&["mov eax, dword ptr [esp + 8]", "mov ecx, dword ptr [esp + 4]", "ret"]));
@@ -1327,7 +1329,7 @@ mod tests {
         let (a, b) = (lines(&["mov eax, 1", "ret"]), lines(&["mov eax, 2", "ret"]));
         let v = verdict(&a, &b, None);
         assert_eq!(classes(&a, &b), ["code"]);
-        assert!(!v.shape && v.distance == 2);
+        assert!(!v.explained && v.distance == 2);
         assert_eq!(weight(&verdict(&lines(&["ret", "nop", "nop"]), &lines(&["ret", "int3"]), None), "fill"), Some(3));
     }
 
@@ -1345,7 +1347,7 @@ mod tests {
         let a = to_lines((0..11).flat_map(|k| body(k % 3, "0x10", "edx")).chain(["ret".to_string()]).collect());
         let b = to_lines((0..11).flat_map(|k| body(k % 3, if k == 5 { "0x10" } else { "0x18" }, "edx")).chain(["ret".to_string()]).collect());
         let v = verdict(&a, &b, None);
-        assert!(v.shape && v.distance == 20 && v.hunks == [("slots".to_string(), 20)], "{:?} {}", v.hunks, v.distance);
+        assert!(v.explained && v.distance == 20 && v.hunks == [("slots".to_string(), 20)], "{:?} {}", v.hunks, v.distance);
         // two copies whose differences are fewer than 5 lines apart join into one hunk; each copy has its own
         // register allocation (ours edx in both, the original's ecx in the first, ebx in the second). Each copy
         // starts by loading the register, so the renaming is renewed there and one hunk reads regs as a whole
@@ -1355,7 +1357,7 @@ mod tests {
         let hs = classify_hunks(&a, &b);
         assert!(hs.iter().all(|h| h.4 == "regs"), "{hs:?}");
         assert!(hs.iter().any(|h| h.5.contains("edx->ecx")) && hs.iter().any(|h| h.5.contains("edx->ebx")), "{hs:?}");
-        assert!(verdict(&a, &b, None).shape);
+        assert!(verdict(&a, &b, None).explained);
         // a piece no class explains stays code beside the explained ones
         let mut c = [body(0, "0x10", "ecx"), body(1, "0x10", "ebx"), vec!["ret".to_string()]].concat();
         c[13] = "push ebx".into();
@@ -1375,7 +1377,7 @@ mod tests {
         let (hs, v) = analyse(&ours, &theirs, None);
         assert_eq!(hs.iter().map(|h| h.4.as_str()).collect::<Vec<_>>(), ["tail"], "{hs:?}");
         assert!(hs[0].5.contains("ours jumps to a shared block at +0x5 (4 instructions) the original has inline at +0x3"), "{hs:?}");
-        assert!(v.shape, "{}", v.summary());
+        assert!(v.explained, "{}", v.summary());
         // the other way round
         let (hs, _) = analyse(&theirs, &ours, None);
         assert!(hs[0].4 == "tail" && hs[0].5.starts_with("the original jumps to a shared block"), "{hs:?}");
@@ -1403,16 +1405,16 @@ mod tests {
         };
         let st = "mov dword ptr [esp + 0x14], ecx";
         let (a, b) = (f("0xcc", "0xd0", "0x7c", st), f("0xc8", "0xcc", "0x78", st));
-        assert!(!judge(&a, &b, &classify_hunks(&a, &b), None).shape);
+        assert!(!judge(&a, &b, &classify_hunks(&a, &b), None).explained);
         let (hs, v) = analyse(&a, &b, None);
-        assert!(v.shape && v.frame == Some((0xcc, 0xc8)) && hs.iter().all(|h| h.4 == "frame"));
+        assert!(v.explained && v.frame == Some((0xcc, 0xc8)) && hs.iter().all(|h| h.4 == "frame"));
         assert_eq!(v.distance, 0); // the frame-aligned count, as asmdiff's (a report: dist counted the shifted lines)
         assert!(hs[0].5.contains("shifted by 0x4 (frame 0xcc vs 0xc8)") && v.summary().contains("frame 0xcc vs 0xc8"));
         let (hs, v) = analyse(&a, &f("0xc8", "0xcc", "0x78", "mov dword ptr [esp + 0x14], 0"), None);
-        assert!(!v.shape && v.distance == 2, "{}", v.distance);
+        assert!(!v.explained && v.distance == 2, "{}", v.distance);
         assert_eq!(hs.iter().filter(|h| h.4 == "code").map(|h| (h.0, h.1)).collect::<Vec<_>>(), [(8, 9)]);
         let (hs, v) = analyse(&a, &f("0xc8", "0xc4", "0x78", st), None);
-        assert!(!v.shape && hs.iter().any(|h| h.4 == "code"));
+        assert!(!v.explained && hs.iter().any(|h| h.4 == "code"));
         let (_, v) = analyse(&f("0xcc", "0xd0", "0x7c", st), &f("0xcc", "0xd4", "0x7c", st), None);
         assert!(v.frame.is_none());
     }
@@ -1426,14 +1428,14 @@ mod tests {
         let body = [("test eax, eax", None), ("je X", Some(4)), ("mov eax, 1", None), ("jmp X", Some(5)), ("xor eax, eax", None),
                     ("pop esi", None), ("ret", None)];
         let a = jumps(&body);
-        assert!(verdict(&a, &jumps(&body), None).shape);
+        assert!(verdict(&a, &jumps(&body), None).explained);
         let mut b = body.to_vec();
         b[1] = ("je X", Some(2));
         let v = verdict(&a, &jumps(&b), None);
-        assert!(!v.shape && v.hunks == [("branch".to_string(), 1)] && v.branches[0].contains("je at +0x1: ours to +0x4 (xor eax, eax), the original's to +0x2 (mov eax, 1); the alignment puts ours' target at the original's +0x4"), "{:?}", v.branches);
+        assert!(!v.explained && v.hunks == [("branch".to_string(), 1)] && v.branches[0].contains("je at +0x1: ours to +0x4 (xor eax, eax), the original's to +0x2 (mov eax, 1); the alignment puts ours' target at the original's +0x4"), "{:?}", v.branches);
         let renamed: Vec<(String, Option<u32>)> = body.iter().map(|(t, g)| (t.replace("eax", "ecx"), *g)).collect();
         let renamed: Vec<(&str, Option<u32>)> = renamed.iter().map(|(t, g)| (t.as_str(), *g)).collect();
-        assert!(verdict(&a, &jumps(&renamed), None).shape);
+        assert!(verdict(&a, &jumps(&renamed), None).explained);
         let dup = [("test eax, eax", None), ("je X", Some(6)), ("mov eax, 1", None), ("pop esi", None), ("ret", None), ("int3", None),
                    ("pop esi", None), ("ret", None)];
         let ours = jumps(&[dup[0], ("je X", Some(3)), dup[2], dup[3], dup[4]]);
@@ -1460,12 +1462,12 @@ mod tests {
                       ("cmp dword ptr [edx], -1", None), ("je X", Some(10)), ("mov eax, edx", None), ("inc ecx", None), ("jmp X", Some(12)),
                       ("mov eax, ecx", None), ("shl eax, 4", None), ("ret", None)];
         let v = verdict(&jumps(&ours), &jumps(&theirs), None);
-        assert!(v.shape && v.branches.is_empty() && v.hunks.iter().all(|h| h.0 == "order"), "{:?} {:?}", v.branches, v.hunks);
+        assert!(v.explained && v.branches.is_empty() && v.hunks.iter().all(|h| h.0 == "order"), "{:?} {:?}", v.branches, v.hunks);
         // the same hunk with the je going elsewhere in the original is still a branch difference
         let mut other = theirs.to_vec();
         other[6] = ("je X", Some(11));
         let v = verdict(&jumps(&ours), &jumps(&other), None);
-        assert!(!v.shape && v.branches.len() == 1 && v.branches[0].contains("je at +0x6: ours to +0xa (mov eax, edx), the original's to +0xb (shl eax, 4)"), "{:?}", v.branches);
+        assert!(!v.explained && v.branches.len() == 1 && v.branches[0].contains("je at +0x6: ours to +0xa (mov eax, edx), the original's to +0xb (shl eax, 4)"), "{:?}", v.branches);
         // the epilogue's pops in another order (a match-base report: "jg at +0x35: ours to +0x76, the original's to
         // +0x76"): the je goes to the cut inside the order hunk after the same two movs on
         // both sides, though the instructions at the target differ
@@ -1474,12 +1476,12 @@ mod tests {
         let theirs = [("test eax, eax", None), ("je X", Some(4)), ("mov edx, 2", None), ("mov ecx, 1", None), ("pop edi", None),
                       ("pop ebx", None), ("ret", None)];
         let v = verdict(&jumps(&ours), &jumps(&theirs), None);
-        assert!(v.shape && v.branches.is_empty() && v.into_code.is_empty(), "{:?} {:?}", v.branches, v.hunks);
+        assert!(v.explained && v.branches.is_empty() && v.into_code.is_empty(), "{:?} {:?}", v.branches, v.hunks);
         // into the same hunk after other prefixes: a real difference, both target instructions named
         let mut other = theirs.to_vec();
         other[1] = ("je X", Some(3));
         let v = verdict(&jumps(&ours), &jumps(&other), None);
-        assert!(!v.shape && v.branches.len() == 1, "{:?}", v.branches);
+        assert!(!v.explained && v.branches.len() == 1, "{:?}", v.branches);
         assert!(v.branches[0].contains("ours to +0x4 (pop ebx), the original's to +0x3 (mov ecx, 1)"), "{:?}", v.branches);
         // one inserted instruction shifts every later target (a match-base report: ~12 "targets differ" lines for
         // one epilogue): the targets in equal runs correspond by position
@@ -1506,7 +1508,7 @@ mod tests {
         let mut other = body.to_vec();
         other[1] = ("je X", Some(6));
         let v = verdict(&jumps(&body), &jumps(&other), None);
-        assert!(v.shape && v.branches.is_empty(), "{:?}", v.branches);
+        assert!(v.explained && v.branches.is_empty(), "{:?}", v.branches);
         // the original's je skips the zeroing its tail does (`je` past `xor eax, eax`, eax differs at the return): a
         // real difference
         let ours = [("test ecx, ecx", None), ("je X", Some(3)), ("inc edx", None), ("pop edi", None), ("pop esi", None), ("xor eax, eax", None),
@@ -1514,25 +1516,25 @@ mod tests {
         let theirs = [("test ecx, ecx", None), ("je X", Some(4)), ("inc edx", None), ("xor eax, eax", None), ("pop edi", None), ("pop esi", None),
                       ("ret", None)];
         let v = verdict(&jumps(&ours), &jumps(&theirs), None);
-        assert!(!v.shape && v.branches.len() == 1 && v.branches[0].contains("ours to +0x3 (pop edi), the original's to +0x4 (pop edi)"), "{:?} {:?}", v.branches, v.hunks);
+        assert!(!v.explained && v.branches.len() == 1 && v.branches[0].contains("ours to +0x3 (pop edi), the original's to +0x4 (pop edi)"), "{:?} {:?}", v.branches, v.hunks);
         // the same where the je is taken on eax zero: the zeroing it skips is redundant on its path, the same jump
         let zero = |t: &[(&'static str, Option<u32>)]| -> Vec<(&'static str, Option<u32>)> {
             t.iter().map(|&(x, g)| (if x == "test ecx, ecx" { "test eax, eax" } else { x }, g)).collect()
         };
         let v = verdict(&jumps(&zero(&ours)), &jumps(&zero(&theirs)), None);
-        assert!(v.shape && v.branches.is_empty(), "{:?} {:?}", v.branches, v.hunks);
+        assert!(v.explained && v.branches.is_empty(), "{:?} {:?}", v.branches, v.hunks);
         // the original zeroes eax before its jump, ours on the path
         let ours = [("test esi, esi", None), ("je X", Some(4)), ("xor eax, eax", None), ("inc edx", None), ("pop edi", None),
                     ("xor eax, eax", None), ("ret", None)];
         let theirs = [("xor eax, eax", None), ("test esi, esi", None), ("je X", Some(5)), ("inc edx", None), ("xor eax, eax", None),
                       ("pop edi", None), ("ret", None)];
         let v = verdict(&jumps(&ours), &jumps(&theirs), None);
-        assert!(v.shape && v.branches.is_empty() && v.into_code.is_empty(), "{:?} {:?}", v.branches, v.hunks);
+        assert!(v.explained && v.branches.is_empty() && v.into_code.is_empty(), "{:?} {:?}", v.branches, v.hunks);
         // the same where the original's eax is not zero at the jump: its path returns eax as it was
         let (mut o, mut t) = (ours.to_vec(), theirs.to_vec());
         (o[2], t[0]) = (("mov eax, ecx", None), ("mov eax, ecx", None));
         let v = verdict(&jumps(&o), &jumps(&t), None);
-        assert!(!v.shape && v.branches.len() == 1, "{:?} {:?}", v.branches, v.hunks);
+        assert!(!v.explained && v.branches.len() == 1, "{:?} {:?}", v.branches, v.hunks);
         // the zeroing earlier in the jump's block
         let ours = [("xor eax, eax", None), ("test edi, edi", None), ("je X", Some(5)), ("inc edx", None), ("xor eax, eax", None),
                     ("pop edi", None), ("pop esi", None), ("ret", None)];
@@ -1596,11 +1598,11 @@ mod tests {
         };
         let (t, v) = check([0x10, 0x16, 0x1c]);
         assert_eq!((t.entries, t.bytes, t.diffs.len()), (3, 0, 0));
-        assert!(v.shape && v.summary().contains("switch tables equal (3 entries, 0 index bytes)"));
+        assert!(v.explained && v.summary().contains("switch tables equal (3 entries, 0 index bytes)"));
         let (t, v) = check([0x16, 0x10, 0x1c]);
         assert_eq!(t.diffs.len(), 2);
         assert!(t.diffs[0].contains("entry +0x0: ours to +0x10, the original's to +0x16"));
-        assert!(!v.shape && v.hunks == [("table".to_string(), 2)] && v.summary().contains("switch tables differ"));
+        assert!(!v.explained && v.hunks == [("table".to_string(), 2)] && v.summary().contains("switch tables differ"));
         // a relocated field of ours reads X, as the image address of the original does
         let code = [0xa1u8, 0, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3];
         let mask = [0u8, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0];

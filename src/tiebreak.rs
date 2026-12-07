@@ -1,6 +1,6 @@
 //! Declaration-set tie-breaks: VC6 /O2 breaks ties in its register allocation
 //! by the declaration set a unit sees, so a change in a widely included header (a union member, a field, an unused
-//! typedef) moves functions that never use the changed type between byte, shape and draft. That is the headers'
+//! typedef) moves functions that never use the changed type between byte and draft. That is the headers'
 //! business, not the function's: the object experiment would be reporting on something else.
 //!
 //! The mechanism (measured on a VC6 project): the allocator frees unreferenced constant candidates in a 64-bucket
@@ -15,8 +15,8 @@
 //! and before the function in combination, 64 x 64 states) and shifts between two other declarations; a function
 //! the original reached only so stays below byte, and nothing is counted done that no compile showed.
 //!
-//! Where it runs, so that no worker has to: `dcp try` on its closest variant when that is close (shape, or at most
-//! CLOSE_INS instructions) and below byte, `dcp grade NAME` and `dcp build` on a close function below byte that the
+//! Where it runs, so that no worker has to: `dcp try` on its closest variant when that is close (at most CLOSE_INS
+//! differing instructions) and below byte, `dcp grade NAME` and `dcp build` on a close function below byte that the
 //! tree changed, and `dcp build` on every function that fell below the baseline (to the grade it had); each stops
 //! at the first compile that reaches its goal. `dcp headers sweep NAME` runs it whole, `dcp headers probe UNIT` at
 //! the unit's start for every function of the unit at once.
@@ -52,6 +52,7 @@ fn err(e: impl std::fmt::Display) -> Error {
 }
 
 fn rank(c: &str) -> Option<usize> {
+    let c = crate::grade::code_of(c);
     crate::grade::CODE.iter().position(|x| *x == c)
 }
 
@@ -79,7 +80,7 @@ pub fn parse(text: &str) -> Vec<Record> {
             return None;
         }
         Some(Record { target: f[0].into(), addr: crate::layout::int16(f[1])?, name: f[2].into(), unit: f[3].into(), text: f[4].into(),
-                      sensitive: f[5] == "yes", best: f[6].into(), witness: f[7].into(), inputs: f.get(8).map(|x| x.to_string()).unwrap_or_default() })
+                      sensitive: f[5] == "yes", best: crate::grade::code_of(f[6]).into(), witness: f[7].into(), inputs: f.get(8).map(|x| x.to_string()).unwrap_or_default() })
     }).collect()
 }
 
@@ -282,7 +283,7 @@ impl Bench {
             f.s("skind") == Some("func") && matches!(&*f.rule, "S.codewalk" | "L.src.extent")
         }))?.iter().map(|f| (f.lo, f.hi)).collect();
         // the next start as M.match reads it (rules::compiled_functions): the starts of the rules M.match needs, not
-        // an analyzer's (seen: Ghidra's start inside a function cut its compare short, byte read as shape)
+        // an analyzer's (seen: Ghidra's start inside a function cut its compare short, a byte match read as none)
         let needed: Vec<String> = crate::engine::resolve_needs(crate::engine::rule("M.match")?)?.iter().map(|s| s.to_string()).collect();
         let mut starts: Vec<i64> = crate::with_db(&db, |c| {
             let mut v = store::los(c, &db, "start", &needed, |_| true)?;
@@ -404,12 +405,12 @@ pub(crate) fn compile(p: &Project, jobs: &[Job]) -> Result<Vec<std::result::Resu
 /// The functions a build sweeps at most (each costs up to 2 x 63 compiles of its unit); the rest the next build.
 const BUILD_MAX: usize = 8;
 
-/// A function close enough to its original that the declaration set may be all that is left: shape, or at most
-/// CLOSE_INS differing instructions.
+/// A function close enough to its original that the declaration set may be all that is left: at most CLOSE_INS
+/// differing instructions.
 pub const CLOSE_INS: i64 = 24;
 
-pub fn close(code: &str, ins: Option<i64>) -> bool {
-    code == "shape" || ins.is_some_and(|d| d <= CLOSE_INS)
+pub fn close(ins: Option<i64>) -> bool {
+    ins.is_some_and(|d| d <= CLOSE_INS)
 }
 
 /// The sweeps of texts that are not (or not yet) the tree's: `dcp try`'s variants, the texts a build swept before
@@ -648,7 +649,7 @@ pub fn build_sweeps(p: &Project, compiled: &[String]) -> Result<Vec<String>> {
     let cands: Vec<&str> = rows.iter().filter(|r| {
         let (unit, code, name) = (r["unit"].as_str().unwrap_or(""), r["code"].as_str().unwrap_or(""), r["name"].as_str().unwrap_or(""));
         let ins = r.get("dist").and_then(|d| d.get("ins")).and_then(|v| v.as_i64());
-        compiled.iter().any(|u| u == unit) && code != "byte" && code != crate::grade::NOT_RUN && close(code, ins) && !wants.iter().any(|w| w.name == name)
+        compiled.iter().any(|u| u == unit) && code != "byte" && code != crate::grade::NOT_RUN && close(ins) && !wants.iter().any(|w| w.name == name)
     }).map(|r| r["name"].as_str().unwrap_or("")).collect();
     if !cands.is_empty() {
         let ch = crate::cause::Changes::since(&root, "HEAD");
@@ -726,7 +727,7 @@ pub fn grade_sweep(p: &Project, name: &str) -> Result<Option<String>> {
     let Some(r) = rows.iter().find(|r| r["name"].as_str() == Some(name)) else { return Ok(None) };
     let code = r["code"].as_str().unwrap_or("");
     let ins = r.get("dist").and_then(|d| d.get("ins")).and_then(|v| v.as_i64());
-    if code == "byte" || code == crate::grade::NOT_RUN || !close(code, ins) {
+    if code == "byte" || code == crate::grade::NOT_RUN || !close(ins) {
         return Ok(None);
     }
     let (ms, _) = measure(p, &[Want { name: name.into(), goal: "byte" }], 1)?;
@@ -1424,7 +1425,7 @@ pub fn sample_function(p: &Project, name: &str, n: usize, seed: u64) -> Result<s
     let c0 = control.function_code(k0);
     let g0 = bench.grade(control, &c0, a);
     // the preprocessed text alone (the same declarations, another form: #line directives, expanded macros) may move
-    // a function: that is a codegen of its own and proof of sensitivity (seen: built draft, preprocessed shape); a
+    // a function: that is a codegen of its own and proof of sensitivity (seen: built draft, preprocessed byte); a
     // stale build shows the same way, so the line says both
     let form_moved = g0 != built;
     let where_at = |at: usize| -> String {
@@ -1626,19 +1627,22 @@ mod tests {
     #[test]
     fn records_round_trip_and_merge() {
         let r = |t: &str, a: i64, u: &str, s: bool| Record { target: t.into(), addr: a, name: format!("f{a:x}"), unit: u.into(), text: "ab".into(),
-                                                            sensitive: s, best: "byte".into(), witness: "control=shape p1=byte*".into(), inputs: "i".into() };
+                                                            sensitive: s, best: "byte".into(), witness: "control=draft p1=byte*".into(), inputs: "i".into() };
         let recs = vec![r("exe", 0x401000, "a", true), r("exe", 0x402000, "b", false)];
         assert_eq!(parse(&render(&recs)), recs);
         // a record of an older dcp (8 columns) has no inputs: it answers for no build's inputs
-        let old = parse("target\taddress\tname\tunit\ttext\tsensitive\tbest\twitness\nexe\t0x00401000\tf\ta\tab\tyes\tbyte\tcontrol=shape p1=byte*\n");
+        let old = parse("target\taddress\tname\tunit\ttext\tsensitive\tbest\twitness\nexe\t0x00401000\tf\ta\tab\tyes\tbyte\tcontrol=draft p1=byte*\n");
         assert_eq!(old[0].inputs, "");
+        // a best of the gone shape grade reads as draft
+        let gone = parse("target\taddress\tname\tunit\ttext\tsensitive\tbest\twitness\nexe\t0x00401000\tf\ta\tab\tyes\tshape\tw\n");
+        assert_eq!(gone[0].best, "draft");
         let tb = json!({"best": "byte", "inputs": "", "file": "x.c", "comment": 1, "end": 2});
         let ch = crate::cause::Changes::of("abc", &[]);
         assert_eq!(declaration_move(".", &ch, &tb, "x.c", "byte", "abc"), None);
         // a record under other inputs, or below the grade the function had, excuses no fall
         let tb = json!({"best": "byte", "inputs": "i1", "file": "x.c", "comment": 1, "end": 2});
         assert_eq!(declaration_move(".", &ch, &tb, "x.c", "byte", "i2"), None);
-        let tb = json!({"best": "shape", "inputs": "i1", "file": "x.c", "comment": 1, "end": 2});
+        let tb = json!({"best": "draft", "inputs": "i1", "file": "x.c", "comment": 1, "end": 2});
         assert_eq!(declaration_move(".", &ch, &tb, "x.c", "byte", "i1"), None);
     }
 
@@ -1652,17 +1656,17 @@ mod tests {
         assert_eq!(Shift::Before(5, "f".into()).words(), "5 unused typedefs before f");
         assert_eq!(Shift::Start(1).words(), "1 unused typedef at the unit's start");
         // the two answers a worker gets: done by proof, or the text
-        let v = verdict("byte", "shape", "5 unused typedefs before f", true);
+        let v = verdict("byte", "draft", "5 unused typedefs before f", true);
         assert!(v.contains("byte under a declaration set (5 unused typedefs before f): done"), "{v}");
-        let v = verdict("shape", "shape", "", true);
+        let v = verdict("draft", "draft", "", true);
         assert!(v.starts_with("no declaration set makes this text byte") && v.ends_with("the difference is in the text"), "{v}");
-        assert!(!verdict("shape", "draft", "", false).contains("sensitive"));
+        assert!(!verdict("draft", "draft", "", false).contains("sensitive"));
         // complete: a full sweep; one stopped at its goal or of the unit's start only is not
         let rec = |w: &str| Record { witness: w.into(), ..Record::default() };
-        assert!(complete(&rec("sweep control=shape best=shape by the build's declarations; codegens=2 compiled=127")));
-        assert!(!complete(&rec("sweep control=shape best=byte by 3 unused typedefs before f; codegens=2 compiled=12 (stopped at the goal)")));
-        assert!(!complete(&rec("control=shape p1=byte*")));
-        assert!(close("shape", None) && close("draft", Some(24)) && !close("draft", Some(25)) && !close("draft", None));
+        assert!(complete(&rec("sweep control=draft best=draft by the build's declarations; codegens=2 compiled=127")));
+        assert!(!complete(&rec("sweep control=draft best=byte by 3 unused typedefs before f; codegens=2 compiled=12 (stopped at the goal)")));
+        assert!(!complete(&rec("control=draft p1=byte*")));
+        assert!(close(Some(24)) && !close(Some(25)) && !close(None));
     }
 
     /// A record of a function's same text under other inputs (another function of its unit changed) goes to NOW,
@@ -1672,13 +1676,13 @@ mod tests {
         let r = |text: &str, inputs: &str, best: &str| Record { target: "t".into(), addr: 0x401000, name: "f".into(), unit: "u".into(), text: text.into(),
                                                               sensitive: true, best: best.into(), witness: "w".into(), inputs: inputs.into() };
         let ledger = vec![r("ab", "i1", "byte")];
-        assert!(!to_ledger(&ledger, &r("ab", "i2", "shape"), false));
-        assert!(to_ledger(&ledger, &r("cd", "i2", "shape"), true));
+        assert!(!to_ledger(&ledger, &r("ab", "i2", "draft"), false));
+        assert!(to_ledger(&ledger, &r("cd", "i2", "draft"), true));
         assert!(to_ledger(&ledger, &r("ab", "i1", "byte"), false));
-        assert!(to_ledger(&[], &r("ab", "i2", "shape"), false));
+        assert!(to_ledger(&[], &r("ab", "i2", "draft"), false));
         let mut other = r("ab", "i1", "byte");
         other.addr = 0x402000;
-        assert!(to_ledger(&[other], &r("ab", "i2", "shape"), false));
+        assert!(to_ledger(&[other], &r("ab", "i2", "draft"), false));
     }
 
     /// he_RunSecretRoom (bug report tiebreak-row-rewritten-after-note): its text changed in an earlier commit (a
@@ -1707,8 +1711,8 @@ mod tests {
         let r = |text: &str, inputs: &str, best: &str| Record { target: "exe".into(), addr: 0x56e5b0, name: "room".into(), unit: "he_b".into(), text: text.into(),
                                                               sensitive: false, best: best.into(), witness: "sweep".into(), inputs: inputs.into() };
         let th = text_hash(&room_now);
-        let ledger = vec![r("bfa7a700d3f8d72e", "i0", "shape")];
-        let measured = r(&th, "i1", "shape");
+        let ledger = vec![r("bfa7a700d3f8d72e", "i0", "draft")];
+        let measured = r(&th, "i1", "draft");
         assert!(!to_ledger(&ledger, &measured, false));
         assert_eq!(tiebreak_of(ledger.first(), Some(&measured), &th).unwrap()["inputs"], "i1");
         assert!(tiebreak_of(ledger.first(), None, &th).is_none());
@@ -1717,7 +1721,7 @@ mod tests {
         crate::fsmemo::new_epoch(); // a new command: the file is read again
         let room_edit = fn_text(&root, "src/he_b.c", 1, 5).unwrap();
         assert!(edited_since_head(&root, &ch, &mut heads, "src/he_b.c", &room_edit));
-        assert!(to_ledger(&ledger, &r(&text_hash(&room_edit), "i2", "shape"), true));
+        assert!(to_ledger(&ledger, &r(&text_hash(&room_edit), "i2", "draft"), true));
         let _ = std::fs::remove_dir_all(&d);
     }
 
