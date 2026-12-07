@@ -23,7 +23,8 @@ const CONFIG: &str = r#"# decompanion project: {name}
 
 # The binary built from this codebase: its path and sha256 (computed from the file), and its toolchain declaration
 # (compiler, linker, cflags, archives) once made; resources = ["res/NAME.rc"]: its resource scripts;
-# import_defs = ["lib/NAME.def"]: module definitions of the import libraries no SDK has.
+# import_defs = ["lib/NAME.def"]: module definitions of the import libraries no SDK has; library_order = ["a.lib", ...]:
+# the libraries' search order where the binary does not decide it; link_time = "0x...": the link's time stamp.
 {target_block}
 [sources]
 roots = ["src"]

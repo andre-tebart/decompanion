@@ -9,6 +9,10 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::LazyLock;
 
+/// The environment variables the declared toolchain reads as hooks (README: the toolchain contract): LNKCRT_TIME,
+/// the time stamp the patched LINK's LNKCRT.dll returns for time() (hex `0x...` or decimal seconds).
+pub const TOOL_ENV: [&str; 1] = ["LNKCRT_TIME"];
+
 /// One compiler or linker message: the file and line it names ('' / 0 for the command line), its severity (error /
 /// warning; a fatal error is an error), the tool's code (C2065, D4002, LNK2001) and the text.
 #[derive(Clone, Debug)]
@@ -88,24 +92,30 @@ impl Tools {
     /// Run a tool of VC98/Bin in cwd: (exit code, stdout, stderr), decoded as cp1252 (Windows' ANSI code page; an
     /// undecodable byte replaced).
     pub fn run(&self, tool: &str, args: &[String], cwd: &str) -> Result<(i32, String, String), String> {
-        self.run_exe(&Path::new(&self.bindir()).join(tool).to_string_lossy(), args, cwd)
+        self.run_exe(&Path::new(&self.bindir()).join(tool).to_string_lossy(), args, cwd, &[])
     }
 
     /// Run RC.EXE (Common/MSDev98/Bin) in cwd, in the environment of the other tools.
     pub fn run_rc(&self, args: &[String], cwd: &str) -> Result<(i32, String, String), String> {
-        self.run_exe(&Path::new(&self.msdev_bindir()).join("RC.EXE").to_string_lossy(), args, cwd)
+        self.run_exe(&Path::new(&self.msdev_bindir()).join("RC.EXE").to_string_lossy(), args, cwd, &[])
     }
 
-    fn run_exe(&self, exe: &str, args: &[String], cwd: &str) -> Result<(i32, String, String), String> {
+    /// The tool in the toolchain's environment, with `env` set on top. The toolchain's own variables (TOOL_ENV) are
+    /// taken from `env` only, never from dcp's environment: a link stays a function of its declared inputs.
+    fn run_exe(&self, exe: &str, args: &[String], cwd: &str, env: &[(String, String)]) -> Result<(i32, String, String), String> {
         let tool = Path::new(exe).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut path = format!("{};{}", self.bindir(), self.msdev_bindir());
         if let Some(old) = std::env::var_os("PATH") {
             path.push(';');
             path.push_str(&old.to_string_lossy());
         }
-        let out = Command::new(exe).args(args).current_dir(cwd)
-            .env("PATH", path).env("INCLUDE", self.system_include().join(";")).env("LIB", self.lib_path().join(";"))
-            .output().map_err(|e| format!("{tool}: {e}"))?;
+        let mut cmd = Command::new(exe);
+        cmd.args(args).current_dir(cwd).env("PATH", path).env("INCLUDE", self.system_include().join(";")).env("LIB", self.lib_path().join(";"));
+        for v in TOOL_ENV {
+            cmd.env_remove(v);
+        }
+        cmd.envs(env.iter().map(|(k, v)| (k, v)));
+        let out = cmd.output().map_err(|e| format!("{tool}: {e}"))?;
         Ok((out.status.code().unwrap_or(-1), cp1252(&out.stdout), cp1252(&out.stderr)))
     }
 
@@ -259,6 +269,45 @@ pub fn diagnostics(text: &str) -> (Vec<Diag>, Vec<String>) {
 mod tests {
     use super::*;
 
+    /// The test dll's bytes with `from` replaced by `to` (padded with NULs to its length).
+    fn patched(mut d: Vec<u8>, edits: &[(&[u8], &[u8])]) -> crate::pe::Image {
+        for (from, to) in edits {
+            let at = memchr::memmem::find(&d, from).unwrap();
+            let mut v = to.to_vec();
+            v.resize(from.len(), 0);
+            d[at..at + from.len()].copy_from_slice(&v);
+        }
+        crate::pe::Image::parse(d).unwrap()
+    }
+
+    #[test]
+    fn link_time_hook_of_the_toolchain() {
+        use crate::pe::testpe::build;
+        // "LINK.EXE": the test dll imports GetTickCount from KERNEL32.dll; as time from LNKCRT.dll
+        let stock = patched(build(None), &[(b"GetTickCount", b"time")]);
+        let link = patched(build(None), &[(b"KERNEL32.dll", b"LNKCRT.dll"), (b"GetTickCount", b"time")]);
+        // "LNKCRT.dll": exports Start (its own code) and Fwd (a forwarder to K32.Sleep)
+        let own = patched(build(None), &[(b"Start", b"time")]);
+        let fwd = patched(build(None), &[(b"Fwd\0", b"time"), (b"K32.Sleep", b"msvcrt.ti")]);
+        assert_eq!(link_time_hook(&link, Some(&own)), Ok(()));
+        assert_eq!(link_time_hook(&link, Some(&fwd)).unwrap_err(),
+                   "LNKCRT.dll forwards time to msvcrt.ti: it has no time export of its own that reads LNKCRT_TIME");
+        assert_eq!(link_time_hook(&link, Some(&stock)).unwrap_err(), "LNKCRT.dll exports no time");
+        assert_eq!(link_time_hook(&link, None).unwrap_err(), "LINK.EXE imports time() from LNKCRT.dll, which VC98/Bin lacks");
+        assert_eq!(link_time_hook(&stock, Some(&own)).unwrap_err(), "LINK.EXE imports time() from KERNEL32.dll, not from a LNKCRT.dll of the toolchain");
+        assert_eq!(link_time_hook(&own, Some(&own)).unwrap_err(), "LINK.EXE imports no time()");
+    }
+
+    /// The installed patched toolchain (read only; run by hand: cargo test --release -- --ignored installed_lnkcrt).
+    #[test]
+    #[ignore]
+    fn installed_lnkcrt() {
+        let t = Tools { root: Some("C:/Tools/MSVC600-SP5PP-qsort".into()), extra_include: vec![], extra_lib: vec![] };
+        eprintln!("{:?}", t.link_time_hook());
+        let stock = Tools { root: Some("C:/Tools/MSVC600-SP5PP".into()), extra_include: vec![], extra_lib: vec![] };
+        eprintln!("{:?}", stock.link_time_hook());
+    }
+
     #[test]
     fn diagnostics_of_cl_and_link() {
         let (d, r) = diagnostics("net.c\nsrc\\net.c(12) : error C2065: 'x' : undeclared identifier\n\
@@ -277,6 +326,8 @@ mod tests {
 
 /// What one link reads and writes: paths as the link names them (relative to cwd where they lie below it).
 pub struct LinkJob {
+    /// the variables of the toolchain's hooks for this link (TOOL_ENV: LNKCRT_TIME)
+    pub env: Vec<(String, String)>,
     pub cwd: String,
     pub out: String,
     pub objects: Vec<String>,
@@ -341,7 +392,8 @@ impl Tools {
             let _ = std::fs::create_dir_all(d);
         }
         std::fs::write(&rsp_abs, args.join("\n") + "\n").map_err(|e| format!("{rsp_abs}: {e}"))?;
-        let (code, out, err) = self.run("LINK.EXE", &[format!("@{}", rel_to(&job.cwd, &rsp_abs))], &job.cwd)?;
+        let exe = Path::new(&self.bindir()).join("LINK.EXE").to_string_lossy().into_owned();
+        let (code, out, err) = self.run_exe(&exe, &[format!("@{}", rel_to(&job.cwd, &rsp_abs))], &job.cwd, &job.env)?;
         let log = format!("{out}{err}").replace("\r\n", "\n");
         static UNRESOLVED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"unresolved external symbol\s+(\S+)").unwrap());
         let unresolved: std::collections::BTreeSet<String> = UNRESOLVED.captures_iter(&log).map(|m| m[1].to_string()).collect();
@@ -351,7 +403,8 @@ impl Tools {
     }
 
     /// LIB.EXE /OUT:lib lib obj...: the archive with the objects added (a member of the same name replaced); the
-    /// failure, else None.
+    /// failure, else None. LIB stamps the member headers with the clock and the archive stays as LIB wrote it: LINK
+    /// copies no stamp of an archive into the image, and the caller runs LIB again only when its inputs changed.
     pub fn add_library_members(&self, lib: &str, objects: &[String]) -> Result<Option<String>, String> {
         let p = Path::new(lib);
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -361,9 +414,6 @@ impl Tools {
         if code != 0 {
             return Ok(Some(format!("LIB.EXE failed: {}", format!("{out}{err}").trim().chars().take(300).collect::<String>())));
         }
-        let mut data = std::fs::read(p).map_err(|e| format!("{lib}: {e}"))?;
-        crate::coff::archive_without_times(&mut data);
-        std::fs::write(p, data).map_err(|e| format!("{lib}: {e}"))?;
         Ok(None)
     }
 
@@ -383,6 +433,50 @@ impl Tools {
             return Err(format!("the entry stub does not compile:\n{}", r.log));
         }
         Ok(Some(native_path(&format!("{out_dir}/entry.obj"))))
+    }
+
+    /// Whether this toolchain's LINK.EXE honours LNKCRT_TIME (link_time_hook on VC98/Bin's LINK.EXE and
+    /// LNKCRT.dll); Err names what the toolchain lacks. Memoised by the files' content hashes.
+    pub fn link_time_hook(&self) -> Result<(), String> {
+        static MEMO: LazyLock<std::sync::Mutex<std::collections::HashMap<(String, String), Result<(), String>>>> = LazyLock::new(Default::default);
+        let bin = self.bindir();
+        let (link, crt) = (native_path(&format!("{bin}/LINK.EXE")), native_path(&format!("{bin}/LNKCRT.dll")));
+        let lh = crate::fsmemo::sha256(&link).map_err(|e| format!("{link}: {e}"))?;
+        let ch = crate::fsmemo::sha256(&crt).unwrap_or_else(|_| "missing".into());
+        if let Some(r) = MEMO.lock().unwrap().get(&(lh.clone(), ch.clone())) {
+            return r.clone();
+        }
+        let r = (|| {
+            let l = crate::pe::Image::parse(crate::fsmemo::read_bytes(&link).map_err(|e| format!("{link}: {e}"))?.to_vec())?;
+            let c = match crate::fsmemo::read_bytes(&crt) {
+                Ok(b) => Some(crate::pe::Image::parse(b.to_vec()).map_err(|e| format!("{crt}: {e}"))?),
+                Err(_) => None,
+            };
+            link_time_hook(&l, c.as_ref())
+        })();
+        MEMO.lock().unwrap().insert((lh, ch), r.clone());
+        r
+    }
+}
+
+/// The toolchain contract of LNKCRT_TIME: LINK.EXE imports `time` from LNKCRT.dll (the patched LINK's CRT beside
+/// it), and LNKCRT.dll exports `time` from its own code (an RVA, not the forwarder `msvcrt.time`), which returns
+/// LNKCRT_TIME when it is set. Err: what the toolchain lacks.
+pub fn link_time_hook(link: &crate::pe::Image, lnkcrt: Option<&crate::pe::Image>) -> Result<(), String> {
+    let imports = link.imports();
+    let Some(i) = imports.iter().find(|i| i.name.as_deref() == Some("time")) else {
+        return Err("LINK.EXE imports no time()".into());
+    };
+    if !i.dll.eq_ignore_ascii_case("LNKCRT.dll") {
+        return Err(format!("LINK.EXE imports time() from {}, not from a LNKCRT.dll of the toolchain", i.dll));
+    }
+    let Some(c) = lnkcrt else { return Err("LINK.EXE imports time() from LNKCRT.dll, which VC98/Bin lacks".into()) };
+    match c.exports().into_iter().find(|e| e.name.as_deref() == Some("time")) {
+        None => Err("LNKCRT.dll exports no time".into()),
+        Some(e) => match e.forwarder {
+            Some(f) => Err(format!("LNKCRT.dll forwards time to {f}: it has no time export of its own that reads LNKCRT_TIME")),
+            None => Ok(()),
+        },
     }
 }
 

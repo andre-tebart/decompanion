@@ -127,6 +127,8 @@ cflags = ["/O2", "/Gy"]
 archives = ["{toolchain.root}/VC98/Lib/LIBC.LIB"]
 resources = ["res/game.rc"]        # the resource scripts RC compiles for the link
 import_defs = ["lib/mss32.def"]    # module definitions LIB /DEF makes import libraries of, for DLLs no SDK has
+library_order = ["dxguid.lib", "ddraw.lib"]  # the search order of these libraries (see Library order)
+link_time = "0x3f7a867a"           # the link's time stamp, through the toolchain's LNKCRT_TIME (see Link time stamp)
 reason.compiler = "..."            # every declaration carries its reason
 
 [toolchain]
@@ -189,6 +191,62 @@ LIB makes of an entry: `NAME` is the symbol `_NAME` importing `NAME` (name type 
 an import by name, so `_f@4` is the symbol `__f@4` importing `_f@4`); `NAME @N` imports by ordinal N; the hint of
 `NAME` is its index among the file's names sorted byte by byte (NONAME entries left out). A definition therefore
 gives the DLL's own hints only when it lists the DLL's whole export name table.
+
+### Data libraries
+
+The declared archives that are no import library link unchanged. A member that holds COMDAT data only (a GUID
+library's `dxguid.obj`) is compared after the link with the data the binary holds: `data of strmiids.lib
+(strmiids.obj): 7 of the image's 7 linked, 1 at the image's addresses, 6 in the image's order; first out of order:
+CLSID_FilgraphManager at 0x5eeef0 (the image's 0x5eef40); the member's section order is the image's with
+CLSID_FilterGraph for CLSID_FilgraphManager (the same bytes); Rich 28.9178 the image's`. LINK places the data of one
+object in its section order, so the binary's order comes from the objects that define the data: the names the
+sources reference (two names of the same bytes are two sections), the build of the library (its Rich entry against
+the binary's), or a unit of ours that defines them in the binary's order (INITGUID / DEFINE_GUID: VC6 places a
+unit's data in definition order). `the image's N at the image's addresses` means placed as in the binary.
+
+### Library order
+
+LINK searches the libraries in command-line order, and that order shows in the binary: the import directory holds
+the DLLs' descriptors in the order LINK searched their import libraries, library code and data lie in search order,
+and the Rich header lists the comp ids in reverse order of the first object that carried each. dcp's link line is
+the import libraries in the import directory's order, then the declared archives, sorted where the binary's
+sections order their first contributions (`library order from the image: ...`). Where the binary decides nothing
+(a GUID library and an import library contribute nothing to the same section), declare the order:
+`library_order = ["dxguid.lib", "ddraw.lib"]` with `reason.library_order`, library file names, import libraries
+and archives mixed, case-insensitive. The named libraries are searched as one block in the declared order, from the
+place the first of them has in the computed order; the others keep their computed order around the block
+(`library order declared: dxguid.lib < ddraw.lib (computed: ddraw.lib < dxguid.lib)`). A name the link does not
+search, and import libraries named against the import directory's descriptor order, are link errors.
+
+After the link, when our Rich entries are the binary's in another order, the report names the order the binary's
+Rich header implies for the libraries with a comp id of their own: `Rich order: ours ...; the image's ...; read
+backwards as LINK's load order, the comp ids only one library carries give the image's search order mss32.lib <
+dxguid.lib < ddraw.lib < strmiids.lib (ours: ...): library_order can declare it`.
+
+### Aliases
+
+A datum the sources name twice (two `extern` names with one address comment) links through `aliases.obj`, one weak
+external per name an object references that no object defines, to the defined one. It is a generated object, no
+source, and LINK counts it in the Rich header (0.0 +1), so the report names the names that needed it
+(`aliases.obj: 1 name(s) the objects reference resolve to another name of their datum: _xW -> _x; ...`): one name
+per datum in the sources (`dcp rename`) or a view (`#define xW (*(int *)&x)`) makes it unnecessary. A view is a
+macro and never an alias; no aliases.obj is written when nothing references an alias name.
+
+### Link time stamp
+
+LINK 6 stamps the file header's TimeDateStamp with `time(NULL)`, the clock, and has no option for it. The
+toolchain contract: when the toolchain's `VC98/Bin/LINK.EXE` imports `time` from `LNKCRT.dll` (the patched LINK's
+CRT beside it) and that `LNKCRT.dll` exports `time` from its own code (not the forwarder `msvcrt.time`), its
+`time()` returns the environment variable `LNKCRT_TIME` when set (`0x` hex or decimal seconds since 1970), else
+the clock. The state it removes: the clock. Declare `link_time = "0x3f7a867a"` with `reason.link_time` (the
+binary's file header); the link runs LINK with `LNKCRT_TIME` set to it. A toolchain that cannot honour it is a link
+error naming what it lacks (`LNKCRT.dll forwards time to msvcrt.time: ...`). dcp never passes its own environment's
+`LNKCRT_TIME` to a tool.
+
+The report compares the linked image's headers (the DOS header and stub, the Rich header, the PE file and optional
+headers, the section table: the bytes up to SizeOfHeaders) with the binary's: `header: the image's (1024 bytes byte
+for byte)`, else the fields that differ (`header: 6 of 1024 bytes differ: Rich entry order, TimeDateStamp (ours
+0x675a1b2c, the image's 0x3f7a867a)`).
 
 ### Several binaries from one source tree
 

@@ -3,7 +3,8 @@
 //! the named external inputs.
 //!
 //! decompanion.toml
-//!   [[target]]     name, path, sha256; compiler, linker, cflags, archives, resources, import_defs; reason.<key> (or reason = "..." for every
+//!   [[target]]     name, path, sha256; compiler, linker, cflags, archives, resources, import_defs, library_order, link_time;
+//!                  reason.<key> (or reason = "..." for every
 //!                  key of the table). One table per binary built from this source tree; the first is the default
 //!                  one, `--target NAME` selects another. The name (the store's file name, the ledgers' first
 //!                  column, `target=` in the output, the prefix of an address: `NAME:0x...`) defaults to the
@@ -30,8 +31,9 @@ pub const LOCAL_CONFIG_NAME: &str = "decompanion.local.toml";
 /// The placeholders other code expands (run.rs: {root}): no path name may take them.
 const RESERVED_NAMES: [&str; 1] = ["root"];
 const TOOLCHAIN_KEYS: [&str; 3] = ["compiler", "linker", "cflags"];
-const TARGET_KEYS: [&str; 10] = ["name", "path", "sha256", "archives", "resources", "import_defs", "compiler", "linker", "cflags", "reason"];
-const REASON_KEYS: [&str; 7] = ["compiler", "linker", "cflags", "archives", "resources", "import_defs", "root"];
+const TARGET_KEYS: [&str; 12] = ["name", "path", "sha256", "archives", "resources", "import_defs", "library_order", "link_time", "compiler", "linker",
+                                 "cflags", "reason"];
+const REASON_KEYS: [&str; 9] = ["compiler", "linker", "cflags", "archives", "resources", "import_defs", "library_order", "link_time", "root"];
 
 pub(crate) fn cfg_err(msg: String) -> Error {
     Error::config(msg)
@@ -125,6 +127,11 @@ pub struct Target {
     /// the module definitions of import libraries (`import_defs`, paths as written): LIB /DEF makes each for the full
     /// link (implib.rs)
     pub import_defs: Vec<String>,
+    /// the libraries' search order (`library_order`, file names as written): the link searches the named ones in this
+    /// order (link.rs apply_library_order)
+    pub library_order: Vec<String>,
+    /// the link's time stamp (`link_time`, seconds since 1970): LINK gets it as LNKCRT_TIME (link.rs)
+    pub link_time: Option<u32>,
     pub reasons: Vec<(String, String)>,
 }
 
@@ -274,6 +281,19 @@ impl Project {
     pub fn import_defs_decl(&self) -> (Vec<String>, String) {
         let t = &self.target;
         (t.import_defs.clone(), t.reasons.iter().find(|(k, _)| k == "import_defs").map(|(_, r)| r.clone()).unwrap_or_default())
+    }
+
+    /// The library search order declaration: the library file names as written (empty when the target declares
+    /// none), the reason.
+    pub fn library_order_decl(&self) -> (Vec<String>, String) {
+        let t = &self.target;
+        (t.library_order.clone(), t.reasons.iter().find(|(k, _)| k == "library_order").map(|(_, r)| r.clone()).unwrap_or_default())
+    }
+
+    /// The link time stamp declaration: the seconds (None when the target declares none), the reason.
+    pub fn link_time_decl(&self) -> (Option<u32>, String) {
+        let t = &self.target;
+        (t.link_time, t.reasons.iter().find(|(k, _)| k == "link_time").map(|(_, r)| r.clone()).unwrap_or_default())
     }
 
     /// The target's library archives (expanded; each must exist).
@@ -590,6 +610,15 @@ fn find_target<'a>(targets: &'a [Target], name: &str) -> Result<&'a Target, Stri
     })
 }
 
+/// A time stamp as written: `0x` hex or decimal seconds.
+pub fn parse_seconds(s: &str) -> Option<u32> {
+    let s = s.trim();
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u32::from_str_radix(h, 16).ok(),
+        None => s.parse().ok(),
+    }
+}
+
 /// The targets of a configuration: its `[[target]]` tables in order, or the one `[target]` table.
 fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> {
     if cfg.contains_key("queue") {
@@ -636,6 +665,19 @@ fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> 
                 a.iter().map(|x| x.as_str().unwrap().to_string()).collect(),
             Some(_) => return Err(format!("{CONFIG_NAME}: target {rn}: import_defs is not a list of module definitions (\"lib/NAME.def\")")),
         };
+        let library_order = match tab.get("library_order") {
+            None => vec![],
+            Some(toml::Value::Array(a)) if a.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty() && !s.contains(['/', '\\']))) =>
+                a.iter().map(|x| x.as_str().unwrap().to_string()).collect(),
+            Some(_) => return Err(format!("{CONFIG_NAME}: target {rn}: library_order is not a list of library file names (\"kernel32.lib\")")),
+        };
+        let link_time = match tab.get("link_time") {
+            None => None,
+            Some(v) => match v.as_str().and_then(parse_seconds).or_else(|| v.as_integer().and_then(|i| u32::try_from(i).ok())) {
+                Some(t) => Some(t),
+                None => return Err(format!("{CONFIG_NAME}: target {rn}: link_time is no time stamp (seconds since 1970: \"0x3f7a867a\" or 1065977466)")),
+            },
+        };
         match tab.get("reason") {
             Some(toml::Value::Table(r)) => {
                 let mut bad: Vec<&str> = r.keys().map(|k| k.as_str()).filter(|k| !REASON_KEYS.contains(k)).collect();
@@ -648,9 +690,10 @@ fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> 
             Some(_) => return Err(format!("{CONFIG_NAME}: target {rn}: reason is neither a string nor reason.<key> = ...")),
         }
         let toolchain = TOOLCHAIN_KEYS.iter().filter_map(|k| tab.get(*k).map(|v| (k.to_string(), toml_json(v)))).collect();
-        let reasons = ["compiler", "linker", "cflags", "archives", "resources", "import_defs"].iter()
+        let reasons = ["compiler", "linker", "cflags", "archives", "resources", "import_defs", "library_order", "link_time"].iter()
             .filter_map(|k| Some(reason_of(Some(tab), k)).filter(|r| !r.is_empty()).map(|r| (k.to_string(), r))).collect();
-        out.push(Target { name, sha256: tab.get("sha256").and_then(|v| v.as_str()).unwrap_or("").to_string(), path, toolchain, archives, resources, import_defs, reasons });
+        out.push(Target { name, sha256: tab.get("sha256").and_then(|v| v.as_str()).unwrap_or("").to_string(), path, toolchain, archives, resources, import_defs,
+                         library_order, link_time, reasons });
     }
     Ok(out)
 }
