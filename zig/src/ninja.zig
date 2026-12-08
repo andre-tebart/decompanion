@@ -1,7 +1,7 @@
 //! The client's build as Ninja knows it, read from `ninja -t compdb` (every command with its directory, input and
 //! output) and `ninja -t commands <output>` (the commands one target's image needs, the link last). Per target: the
 //! link (LINK.EXE, its words, directory, the variables the command sets before it), the objects in link order, the
-//! map file of /MAP; per object the compile (its command, directory, source file, /D).
+//! map file of /MAP; per object the compile (its command, directory, source file).
 //!
 //! A command is read the way Ninja runs it: its text goes to CreateProcess in the build directory, the words split
 //! as CommandLineToArgvW splits them; `cmd /C "..."` is read through, and a command of segments (`&&`, `&`, `||`)
@@ -151,8 +151,6 @@ pub const Unit = struct {
     /// the compile's directory and command as the build runs them
     dir: []const u8,
     command: []const u8,
-    /// the /D of the command
-    defines: []const []const u8,
     /// on the link line (else an input of a library the build makes: a library unit)
     linked: bool,
 };
@@ -169,7 +167,6 @@ pub const Target = struct {
     map: ?[]const u8, // absolute, the link's /MAP
     units: []const Unit, // on the link line in its order, then those the image gets through a library the build makes
     inputs: []const []const u8, // every input of the link line in its order (absolute): objects, resources, libraries
-    defines: []const []const u8, // the /D every unit compiles with, in the first unit's order
 
     pub fn unit(t: Target, file: []const u8) ?Unit {
         for (t.units) |u| if (std.mem.eql(u8, u.file, file)) return u;
@@ -193,7 +190,7 @@ const CompdbEntry = struct { directory: []const u8, command: []const u8, file: [
 /// The compile of a compdb entry; null for a command that runs no CL.EXE.
 fn compileOf(arena: std.mem.Allocator, root: []const u8, e: CompdbEntry) !?Unit {
     const w = try words(arena, e.command);
-    const seg = toolSegment(w, "cl") orelse return null;
+    _ = toolSegment(w, "cl") orelse return null;
     const source = try abs(arena, e.directory, e.file);
     const root_n = try abs(arena, root, ".");
     const file = if (source.len > root_n.len + 1 and std.ascii.startsWithIgnoreCase(source, root_n) and source[root_n.len] == '\\') blk: {
@@ -201,15 +198,6 @@ fn compileOf(arena: std.mem.Allocator, root: []const u8, e: CompdbEntry) !?Unit 
         std.mem.replaceScalar(u8, r, '\\', '/');
         break :blk r;
     } else source;
-    var defines: std.ArrayList([]const u8) = .empty;
-    var k = seg.tool + 1;
-    while (k < seg.end) : (k += 1) {
-        const d = opt(w[k].v, "D") orelse continue;
-        if (d.len > 0) try defines.append(arena, d) else if (k + 1 < seg.end) {
-            k += 1;
-            try defines.append(arena, w[k].v);
-        }
-    }
     return .{
         .file = file,
         .source = source,
@@ -217,7 +205,6 @@ fn compileOf(arena: std.mem.Allocator, root: []const u8, e: CompdbEntry) !?Unit 
         .output = e.output,
         .dir = try abs(arena, e.directory, "."),
         .command = e.command,
-        .defines = defines.items,
         .linked = false,
     };
 }
@@ -307,15 +294,6 @@ fn targetOf(arena: std.mem.Allocator, root: []const u8, build_dir: []const u8, o
         msg.* = try std.fmt.allocPrint(arena, "{s} compiles {s} and {s}: one target's units have distinct names (a unit is its file's stem)", .{ output, v.file, u.file });
         return error.Build;
     };
-    var defines: std.ArrayList([]const u8) = .empty;
-    if (sorted.len > 0) for (sorted[0].defines) |d| {
-        const all = for (sorted) |u| {
-            if (!for (u.defines) |x| {
-                if (std.mem.eql(u8, x, d)) break true;
-            } else false) break false;
-        } else true;
-        if (all) try defines.append(arena, d);
-    };
     return .{
         .output = output,
         .image = img,
@@ -327,7 +305,6 @@ fn targetOf(arena: std.mem.Allocator, root: []const u8, build_dir: []const u8, o
         .map = map,
         .units = sorted,
         .inputs = inputs.items,
-        .defines = defines.items,
     };
 }
 
@@ -537,7 +514,7 @@ test "command lines: CommandLineToArgvW words, cmd /C read through, Ninja's FAIL
     try testing.expectEqualStrings("\\\\srv\\share\\x", try abs(a, "C:\\p", "//srv/share/x"));
 }
 
-test "the model: units in link order (a library's unit after), /D, the link's directory, variables, inputs, map" {
+test "the model: units in link order (a library's unit after), the link's directory, variables, inputs, map" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -552,8 +529,6 @@ test "the model: units in link order (a library's unit after), /D, the link's di
     }
     try testing.expectEqualStrings("C:\\p\\out\\CMakeFiles\\exe.dir\\src\\bio.c.obj", t.units[0].object);
     try testing.expectEqualStrings("C:\\p\\out", t.units[0].dir);
-    try testing.expectEqual(@as(usize, 2), t.defines.len);
-    try testing.expectEqualStrings("LEVEL=2", t.defines[1]);
     try testing.expectEqualStrings("C:\\p\\out\\Game.exe", t.image);
     try testing.expectEqualStrings("C:\\p\\out\\Game.map", t.map.?);
     try testing.expectEqualStrings("C:\\vc6\\VC98\\Bin\\LINK.EXE", t.linker);

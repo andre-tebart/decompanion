@@ -59,6 +59,31 @@ pub const SymbolsAt = struct {
     }
 };
 
+/// Our objects' symbols by their undecorated names (an address table's names, addrs.zig).
+pub const Names = struct {
+    m: Map,
+    first: std.StringHashMapUnmanaged(u32) = .empty, // the first symbol of a name, one of ours before a library's
+
+    pub fn init(arena: std.mem.Allocator, m: Map) !Names {
+        var n: Names = .{ .m = m };
+        for (m.symbols, 0..) |s, k| {
+            const g = try n.first.getOrPut(arena, undecorate(s.name));
+            if (!g.found_existing or (s.ours() and !m.symbols[g.value_ptr.*].ours())) g.value_ptr.* = @intCast(k);
+        }
+        return n;
+    }
+
+    /// The symbol of a name (ours, a common, a library's); with a unit, the one of the unit's object (`unit.obj`,
+    /// `unit.c.obj`, `lib:unit.c.obj`).
+    pub fn get(n: Names, name: []const u8, unit: ?[]const u8) ?Symbol {
+        const k = n.first.get(name) orelse return null;
+        const u = unit orelse return n.m.symbols[k];
+        for (n.m.symbols) |s| if (std.mem.eql(u8, undecorate(s.name), name) and
+            s.object.len > u.len and std.mem.startsWith(u8, s.object, u) and s.object[u.len] == '.') return s;
+        return null;
+    }
+};
+
 /// A C name as the source spells it (coff.zig).
 pub const undecorate = @import("coff.zig").undecorate;
 
@@ -186,4 +211,10 @@ test "a VC6 map: header, sections, publics, statics, entry point" {
     var at = m.at(0x100069b0);
     try std.testing.expectEqualStrings("_init_block", at.next().?.name);
     try std.testing.expect(at.next() == null);
+    const n = try Names.init(a.allocator(), m);
+    try std.testing.expectEqual(@as(u32, 0x10002740), n.get("err_ExceptionFilter", null).?.va);
+    try std.testing.expectEqual(@as(u32, 0x100069b0), n.get("init_block", "trees").?.va);
+    try std.testing.expect(n.get("init_block", "tree") == null);
+    try std.testing.expectEqualStrings("<common>", n.get("ai_EffectState", null).?.object);
+    try std.testing.expectEqualStrings("LIBCMT", n.get("UnwindDown1", null).?.lib.?);
 }

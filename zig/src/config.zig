@@ -4,7 +4,7 @@
 //!                 command (a list of words; default `<ninja> -C <dir> -k 0`)
 //!   [[target]]    name (default: the binary's stem), path (the original binary), sha256, output (the build's output
 //!                 that is the target's image; default: the binary's file name). The first target is the default
-//!                 one: its addresses in the sources need no `name:` prefix.
+//!                 one.
 //!   [paths]       name = "directory": `{name}` in the values above stands for it; decompanion.local.toml (beside it,
 //!                 one machine's, [paths] only) overrides them.
 //!

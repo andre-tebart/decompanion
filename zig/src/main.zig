@@ -9,7 +9,8 @@
 //!   dcp replay <target> <unit> [file]      the unit's compile replayed (with the text of `file`): its object
 //!                                          against the build's
 //!   dcp map <target>                       the target's /MAP (the build's, else the link replayed with /MAP)
-//!   dcp addrs [target]                     the address comments of the sources: address, kind, name, file:line
+//!   dcp addrs [target]                     the address table (addrs/<target>.txt) joined with the map: the
+//!                                          original's address, the name, ours, f or data, the object
 
 const std = @import("std");
 pub const pe = @import("pe.zig");
@@ -112,9 +113,6 @@ fn projectCommand(init: std.process.Init, w: *std.Io.Writer, root_arg: ?[]const 
         for (p.targets, targets) |pt, t| {
             try w.print("target={s}  output={s}  image={s}  units={d}  map={s}\n  link dir={s}  linker={s}\n", .{ pt.name, t.output, t.image, t.units.len, t.map orelse "-", t.dir, t.linker });
             for (t.env) |v| try w.print("  env {s}={s}\n", .{ v.name, v.value });
-            try w.print("  defines", .{});
-            for (t.defines) |d| try w.print(" {s}", .{d});
-            try w.writeAll("\n");
             for (t.units) |u| try w.print("  unit {s}  linked={}  object={s}\n", .{ u.file, u.linked, u.object });
         }
         try w.print("ninja_ms={d} parse_ms={d} cached={} total_ms={d:.1}\n", .{ timing.ninja_ms, timing.parse_ms, timing.cached, ms(io, t0) });
@@ -154,28 +152,26 @@ fn projectCommand(init: std.process.Init, w: *std.Io.Writer, root_arg: ?[]const 
         };
         try w.print("map={s}  module={s}  base=0x{x}  sections={d}  symbols={d}  ours={d}  functions={d}  ms={d:.1}\n", .{ path, m.module, m.base, m.sections.len, m.symbols.len, ours, funcs, ms(io, t0) });
     } else if (std.mem.eql(u8, cmd, "addrs")) {
-        const views = try arena.alloc(addrs.TargetView, p.targets.len);
-        for (p.targets, targets, views) |pt, t, *v| {
-            const units = try arena.alloc([]const u8, t.units.len);
-            for (t.units, units) |u, *x| x.* = u.file;
-            v.* = .{ .name = pt.name, .defines = t.defines, .units = units };
-        }
-        const t1 = std.Io.Timestamp.now(io, .awake);
-        const srcs = try addrs.readSources(arena, io, p.root);
-        const lex_ms = ms(io, t1);
-        const t2 = std.Io.Timestamp.now(io, .awake);
-        const entries = try addrs.resolve(arena, srcs, views);
-        const resolve_ms = ms(io, t2);
-        for (p.targets, entries) |pt, es| {
+        for (p.targets, targets) |pt, t| {
             if (args.len >= 2 and !std.mem.eql(u8, args[1], pt.name)) continue;
-            var counts: [5]usize = @splat(0);
+            const es = addrs.load(arena, io, p.root, pt.name, &msg) catch |e| return failMsg(w, e, msg);
+            const path = client.mapFile(arena, io, pt.name, t, work, &msg) catch |e| return failMsg(w, e, msg);
+            const m = try map.parse(arena, try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited));
+            const names = try map.Names.init(arena, m);
+            var n: struct { functions: usize = 0, data: usize = 0, moved: usize = 0, missing: usize = 0 } = .{};
             for (es) |e| {
-                counts[@backingInt(e.kind)] += 1;
-                try w.print("{s} 0x{x:0>8} {s} {s} {s}:{d}\n", .{ pt.name, e.addr, @tagName(e.kind), e.name, e.file, e.line });
+                const s = names.get(e.symbol(), e.unit()) orelse {
+                    n.missing += 1;
+                    try w.print("0x{x:0>8} {s}  -\n", .{ e.addr, e.name });
+                    continue;
+                };
+                if (s.function) n.functions += 1 else n.data += 1;
+                if (s.va != e.addr) n.moved += 1;
+                try w.print("0x{x:0>8} {s}  0x{x:0>8} {s} {s}\n", .{ e.addr, e.name, s.va, if (s.function) "f" else "data", s.object });
             }
-            try w.print("target={s} functions={d} data={d} extern={d} views={d} removed={d}\n", .{ pt.name, counts[0], counts[1], counts[2], counts[3], counts[4] });
+            try w.print("target={s} entries={d} functions={d} data={d} elsewhere={d} not_in_map={d}\n", .{ pt.name, es.len, n.functions, n.data, n.moved, n.missing });
         }
-        try w.print("files={d} lex_ms={d:.1} resolve_ms={d:.1} total_ms={d:.1}\n", .{ srcs.len, lex_ms, resolve_ms, ms(io, t0) });
+        try w.print("ms={d:.1}\n", .{ms(io, t0)});
     } else return fail(w, usage);
 }
 

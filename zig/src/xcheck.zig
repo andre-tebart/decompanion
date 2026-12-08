@@ -8,10 +8,11 @@
 //!   displacement or immediate field;
 //! - the first few of our compiled functions (`dcp disasm --ours`) decoded from our object: text and relocations.
 //! And the project's mapping inputs (dcp's own files in the system temp, nothing written to the project):
-//! - every function's address comment (address, name, file, line) with `dcp functions --json`, every name the
-//!   sources give an address with the Rust dcp's store (its `src:` name claims, read with Python's sqlite3);
-//! - the /MAP: each symbol of our objects at its section's address in the image, each function of the address
-//!   comments a function symbol of the map at that address with that name;
+//! - the /MAP: each symbol of our objects at its section's address in the image;
+//! - the address table (addrs/<target>.txt): each entry a symbol of the map at the table's address (the project's
+//!   images are the originals'), a static datum (no symbol of a VC6 map) placed there by its object; its functions
+//!   those of `dcp functions --json`, its data the Rust dcp's store's `src:` definitions (read with Python's
+//!   sqlite3), the store's other names of the sources counted (views);
 //! - a replay of a unit's compile, unchanged and with its text pinned: the build's object.
 
 const std = @import("std");
@@ -22,6 +23,7 @@ const config = @import("config.zig");
 const client = @import("client.zig");
 const map = @import("map.zig");
 const addrs = @import("addrs.zig");
+const ninja = @import("ninja.zig");
 
 const gpa = std.testing.allocator;
 const io = std.testing.io;
@@ -332,68 +334,14 @@ test "cross-check the mapping inputs against the Rust dcp" {
     const work = try std.fmt.allocPrint(arena, "{s}/dcp-xcheck", .{tmp});
     var timing: client.Timing = .{};
     const targets = try client.model(arena, io, p, work, &timing, &msg);
-    const views = try arena.alloc(addrs.TargetView, p.targets.len);
-    for (p.targets, targets, views) |pt, t, *v| {
-        const units = try arena.alloc([]const u8, t.units.len);
-        for (t.units, units) |u, *x| x.* = u.file;
-        v.* = .{ .name = pt.name, .defines = t.defines, .units = units };
-    }
-    const per = try addrs.resolve(arena, try addrs.readSources(arena, io, p.root), views);
-    for (p.targets, targets, per) |pt, t, es| {
-        // the functions (`dcp functions` gives the comment's line)
-        const out = try rust(e, &.{ "--target", pt.name, "functions", "--json" });
-        defer gpa.free(out);
-        var funcs: std.StringHashMapUnmanaged(void) = .empty;
-        var lines = std.mem.tokenizeScalar(u8, out, '\n');
-        while (lines.next()) |line| {
-            const F = struct { addr: u32, name: []const u8, file: []const u8, line: u32 };
-            const f = try std.json.parseFromSliceLeaky(F, arena, line, .{ .ignore_unknown_fields = true });
-            try funcs.put(arena, try std.fmt.allocPrint(arena, "{x} {s} {s}:{d}", .{ f.addr, f.name, f.file, f.line }), {});
-        }
-        var nf: usize = 0;
-        for (es) |x| if (x.kind == .function) {
-            nf += 1;
-            const k = try std.fmt.allocPrint(arena, "{x} {s} {s}:{d}", .{ x.addr, x.name, x.file, x.comment }); // its line: the comment's
-            if (!funcs.contains(k)) std.debug.print("{s}: ours only: {s}\n", .{ pt.name, k });
-            try std.testing.expect(funcs.contains(k));
+    for (p.targets, targets) |pt, t| {
+        const es = addrs.load(arena, io, p.root, pt.name, &msg) catch |x| {
+            std.debug.print("{s}\n", .{msg});
+            return x;
         };
-        try std.testing.expectEqual(funcs.count(), nf);
+        try std.testing.expect(es.len > 0);
 
-        // the names and the definitions (with the definition's line): the Rust dcp's store (`functions` above
-        // refreshed it)
-        const script =
-            \\import sqlite3, json, sys
-            \\c = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)
-            \\q = "select lo, kind, value from claim where by like 'src:%' and kind in ('name', 'source')"
-            \\out = set()
-            \\for lo, k, v in c.execute(q):
-            \\    v = json.loads(v)
-            \\    out.add('%x %s' % (lo, v['name']) if k == 'name' else '%x %s %s %s:%d' % (lo, v['symbol'], v['what'], v['file'], v['line']))
-            \\print('\n'.join(sorted(out)))
-        ;
-        const store = try std.fmt.allocPrint(arena, "{s}/build/{s}.sqlite", .{ p.root, pt.name });
-        const py = try std.process.run(arena, io, .{ .argv = &.{ "python", "-I", "-c", script, store } });
-        var names: std.StringHashMapUnmanaged(void) = .empty;
-        for (es) |x| {
-            if (x.kind == .removed) continue;
-            try names.put(arena, try std.fmt.allocPrint(arena, "{x} {s}", .{ x.addr, x.name }), {});
-            if (x.kind == .function or x.kind == .data) {
-                const what = if (x.kind == .function) "func" else "data";
-                try names.put(arena, try std.fmt.allocPrint(arena, "{x} {s} {s} {s}:{d}", .{ x.addr, x.name, what, x.file, x.line }), {});
-            }
-        }
-        var nr: usize = 0;
-        lines = std.mem.tokenizeScalar(u8, py.stdout, '\n');
-        while (lines.next()) |line| {
-            const l = std.mem.trimEnd(u8, line, "\r");
-            if (!names.contains(l)) std.debug.print("{s}: the Rust dcp's only: {s}\n", .{ pt.name, l });
-            try std.testing.expect(names.contains(l));
-            nr += 1;
-        }
-        try std.testing.expect(nr > 0);
-        try std.testing.expectEqual(nr, names.count());
-
-        // the map against the image and the address comments
+        // the map against the image
         const img = try pe.Image.parse(try std.Io.Dir.cwd().readFileAlloc(io, t.image, arena, .unlimited));
         const map_path = try client.mapFile(arena, io, pt.name, t, work, &msg);
         const m = try map.parse(arena, try std.Io.Dir.cwd().readFileAlloc(io, map_path, arena, .unlimited));
@@ -404,16 +352,92 @@ test "cross-check the mapping inputs against the Rust dcp" {
             try std.testing.expectEqual(img.section(sym.section - 1).va + sym.offset, sym.va);
             ours += 1;
         };
-        var mapped: usize = 0;
-        for (es) |x| if (x.kind == .function) {
-            var it = m.at(x.addr);
-            const hit = while (it.next()) |sym| {
-                if (sym.function and std.mem.eql(u8, map.undecorate(sym.name), x.name)) break true;
-            } else false;
-            if (!hit) std.debug.print("{s}: 0x{x} {s}: no such function in the map\n", .{ pt.name, x.addr, x.name });
-            try std.testing.expect(hit);
-            mapped += 1;
-        };
+
+        // every entry a symbol of ours at its address (the images are the originals'), or a static datum (VC6
+        // maps list none) its object places there; the entries by kind as `addr name`
+        const names = try map.Names.init(arena, m);
+        const objs = try arena.alloc(?coff.Obj, t.units.len);
+        for (t.units, objs) |u, *o| o.* = if (std.Io.Dir.cwd().readFileAlloc(io, u.object, arena, .unlimited)) |d| try coff.Obj.parse(d) else |_| null;
+        var funcs: std.StringHashMapUnmanaged(void) = .empty;
+        var data: std.StringHashMapUnmanaged(void) = .empty;
+        var statics: usize = 0;
+        var unplaced: usize = 0;
+        var unlinked: usize = 0;
+        for (es) |x| {
+            const key = try std.fmt.allocPrint(arena, "{x} {s}", .{ x.addr, x.symbol() });
+            if (names.get(x.symbol(), x.unit())) |s| {
+                if (s.va != x.addr) std.debug.print("{s}: {s} is at 0x{x}, the table says 0x{x}\n", .{ pt.name, x.name, s.va, x.addr });
+                try std.testing.expectEqual(x.addr, s.va);
+                try (if (s.function) &funcs else &data).put(arena, key, {});
+                continue;
+            }
+            const found = units: for (t.units, objs) |u, o| {
+                const obj = o orelse continue;
+                if (x.unit()) |un| if (!std.ascii.eqlIgnoreCase(ninja.stem(u.file), un)) continue;
+                var it = obj.symbols();
+                while (it.next()) |s| if (s.cls == coff.sym_class.static and s.secnum > 0 and std.mem.eql(u8, coff.undecorate(s.name), x.symbol()))
+                    break :units .{ obj, ninja.stem(u.file), s };
+            } else null;
+            try data.put(arena, key, {});
+            const f = found orelse {
+                std.debug.print("{s}: 0x{x} {s}: no symbol of our link (in neither the map nor a static of an object)\n", .{ pt.name, x.addr, x.name });
+                unlinked += 1;
+                continue;
+            };
+            if (staticVa(img, names, f[0], f[1], f[2])) |va| {
+                if (va != x.addr) std.debug.print("{s}: {s}: its object places it at 0x{x}, the table says 0x{x}\n", .{ pt.name, x.name, va, x.addr });
+                try std.testing.expectEqual(x.addr, va);
+                statics += 1;
+            } else {
+                std.debug.print("{s}: {s}: a static datum no placed section of its object refers to\n", .{ pt.name, x.name });
+                unplaced += 1;
+            }
+        }
+
+        // the functions as `dcp functions` lists them
+        const out = try rust(e, &.{ "--target", pt.name, "functions", "--json" });
+        defer gpa.free(out);
+        var nf: usize = 0;
+        var lines = std.mem.tokenizeScalar(u8, out, '\n');
+        while (lines.next()) |line| : (nf += 1) {
+            const F = struct { addr: u32, name: []const u8 };
+            const f = try std.json.parseFromSliceLeaky(F, arena, line, .{ .ignore_unknown_fields = true });
+            const k = try std.fmt.allocPrint(arena, "{x} {s}", .{ f.addr, f.name });
+            if (!funcs.contains(k)) std.debug.print("{s}: not a function of the table: {s}\n", .{ pt.name, k });
+            try std.testing.expect(funcs.contains(k));
+        }
+        try std.testing.expectEqual(nf, funcs.count());
+
+        // the data as the Rust dcp's store defines them (its `src:` definitions; `functions` above refreshed it), and
+        // its names of the sources: the table's but the views'
+        const script =
+            \\import sqlite3, json, sys
+            \\c = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)
+            \\for lo, k, v in c.execute("select lo, kind, value from claim where by like 'src:%' and kind in ('name', 'source')"):
+            \\    v = json.loads(v)
+            \\    if k == 'source' and v['what'] == 'data': print('data %x %s' % (lo, v['symbol']))
+            \\    if k == 'name': print('%s %x %s' % ('view' if 'view' in v else 'name', lo, v['name']))
+        ;
+        const store = try std.fmt.allocPrint(arena, "{s}/build/{s}.sqlite", .{ p.root, pt.name });
+        const py = try std.process.run(arena, io, .{ .argv = &.{ "python", "-I", "-c", script, store } });
+        var nd: usize = 0;
+        var nviews: usize = 0;
+        var others: std.StringHashMapUnmanaged(void) = .empty;
+        lines = std.mem.tokenizeScalar(u8, py.stdout, '\n');
+        while (lines.next()) |raw| {
+            const l = std.mem.trimEnd(u8, raw, "\r");
+            const k = l[std.mem.indexOfScalar(u8, l, ' ').? + 1 ..];
+            if (std.mem.startsWith(u8, l, "data ")) {
+                if (!data.contains(k)) std.debug.print("{s}: not a datum of the table: {s}\n", .{ pt.name, k });
+                try std.testing.expect(data.contains(k));
+                nd += 1;
+            } else if (std.mem.startsWith(u8, l, "view ")) {
+                nviews += 1;
+            } else if (!funcs.contains(k) and !data.contains(k) and !(try others.getOrPut(arena, k)).found_existing) {
+                std.debug.print("{s}: a name of the sources the table does not hold: {s}\n", .{ pt.name, k });
+            }
+        }
+        try std.testing.expectEqual(nd, data.count());
 
         // the link replayed with /MAP into our directory: the build's image, the build's map's symbols
         const l = try client.replayLink(arena, io, t, try std.fmt.allocPrint(arena, "{s}/link-x/{s}", .{ work, pt.name }));
@@ -438,8 +462,32 @@ test "cross-check the mapping inputs against the Rust dcp" {
             const obj = try std.Io.Dir.cwd().readFileAlloc(io, r.object, arena, .unlimited);
             try std.testing.expect(client.sameObject(obj, built, x != null));
         }
-        std.debug.print("xcheck {s}: {d} functions and {d} names and definitions as the Rust dcp's; map: {d} symbols of our objects " ++
-            "at their image addresses, {d} functions at their comments' addresses; replay of {s} unchanged and " ++
-            "pinned: the build's object\n", .{ pt.name, nf, nr, ours, mapped, u.file });
+        std.debug.print("xcheck {s}: table {d} entries, each one placed at its address in our image: {d} functions (= dcp functions), {d} data (= the store's " ++
+            "definitions; {d} static data placed by their objects, {d} not placeable, {d} no symbol of our link); the store's " ++
+            "names not in the table: {d} views, {d} other; map: {d} symbols of our objects at their image addresses; replay " ++
+            "of {s} unchanged and pinned: the build's object\n", .{ pt.name, es.len, funcs.count(), data.count(), statics, unplaced, unlinked, nviews, others.count(), ours, u.file });
     }
+}
+
+/// Our address of a static datum of an object (VC6 maps list no static data): its section's placement read from a
+/// DIR32 field to that section in a section of the object the map places (by a symbol of it the map lists).
+fn staticVa(img: pe.Image, names: map.Names, obj: coff.Obj, unit: []const u8, datum: coff.Symbol) ?u32 {
+    for (1..obj.nsections + 1) |k| {
+        const sec = obj.section(k);
+        if (sec.nrelocs == 0) continue;
+        const base = placed: {
+            var it = obj.symbols();
+            while (it.next()) |s| if (s.secnum == @as(i16, @intCast(k))) if (names.get(coff.undecorate(s.name), unit)) |m| break :placed m.va - s.value;
+            continue;
+        };
+        for (0..sec.nrelocs) |j| {
+            const r = sec.reloc(j);
+            const s = obj.symbol(r.symbol);
+            if (r.typ != coff.rel.dir32 or s.secnum != datum.secnum) continue;
+            const at = img.fileBytes(base + r.offset) orelse continue;
+            if (at.len < 4) continue;
+            return std.mem.readInt(u32, at[0..4], .little) -% sec.addend(r) -% s.value +% datum.value;
+        }
+    }
+    return null;
 }
