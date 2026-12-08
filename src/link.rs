@@ -29,6 +29,112 @@ pub struct LinkReport {
     /// the linked game objects (unit, path) and the link map: the record layout check reads them (layoutcheck.rs)
     pub linked: Vec<(String, String)>,
     pub map: String,
+    /// what the target's view of its units compiles that its image has no address of (unaddressed)
+    pub unaddressed: Vec<Unaddressed>,
+    /// the functions of `unaddressed` our link kept (kept_lines)
+    pub kept: Vec<String>,
+}
+
+/// One unit's part of what the target's compile holds and the target's image does not: the functions and data its
+/// view of the unit's file defines without an address of the target (a datum no other declaration maps either).
+#[derive(Default, Debug, PartialEq)]
+pub struct Unaddressed {
+    pub unit: String,
+    pub file: String,
+    pub functions: Vec<String>,
+    pub data: Vec<String>,
+}
+
+/// The per-target fact: for each unit of the target (plan.rs), the functions its view of the file defines without an
+/// address of the target (an unlinked one excepted: its comment says so) and the data it defines without one whose
+/// name no other declaration of the target maps (`mapped`). Units with none are left out.
+pub fn unaddressed(scan: &crate::frontend::Scan, tus: &[crate::plan::Tu], target: &str, default: &str, mapped: &HashSet<String>) -> Vec<Unaddressed> {
+    let by_file: HashMap<&str, &crate::srcscan::FilePart> = scan.parts.iter().map(|p| (p.rel.as_str(), &**p)).collect();
+    let addr = |a: &[(Option<String>, u64)]| a.iter().any(|(t, _)| t.as_deref().unwrap_or(default) == target);
+    let mut out = vec![];
+    for t in tus {
+        let Some(part) = by_file.get(t.file.as_str()) else { continue };
+        let functions: Vec<String> = part.functions.iter()
+            .filter(|f| crate::srcscan::held_by(&f.1 .3, target) && !f.0 .5 && !addr(&f.0 .4)).map(|f| f.0 .3.clone()).collect();
+        let data: Vec<String> = part.data.iter()
+            .filter(|d| d.4 == "def" && crate::srcscan::held_by(&d.10, target) && !addr(&d.5) && !mapped.contains(&d.3)).map(|d| d.3.clone()).collect();
+        if !functions.is_empty() || !data.is_empty() {
+            out.push(Unaddressed { unit: t.unit.clone(), file: t.file.clone(), functions, data });
+        }
+    }
+    out
+}
+
+/// After a link: the functions of `unaddressed` the link map holds in their unit's object (something references
+/// them, so /OPT:REF kept them): code the target's image does not have. `unit_of`: object file name -> unit.
+pub fn kept_lines(map_text: &str, unaddressed: &[Unaddressed], unit_of: &dyn Fn(&str) -> Option<String>, target: &str) -> Vec<String> {
+    let mut linked: HashMap<(String, String), u32> = HashMap::new();
+    for (va, _, name, obj) in crate::debugger::map_rows(map_text).0 {
+        if let Some(u) = unit_of(&obj) {
+            linked.entry((u, crate::debugger::c_name(&name))).or_insert(va);
+        }
+    }
+    let mut out = vec![];
+    for u in unaddressed {
+        for f in &u.functions {
+            if let Some(va) = linked.get(&(u.unit.clone(), f.clone())) {
+                out.push(format!("{f} ({}): linked at {va:#010x}, something of ours references it; {target}'s image has no address of it", u.file));
+            }
+        }
+    }
+    out
+}
+
+/// The units a target's image holds, from the address comments of every unit file: (file, the evidence: `code` at the
+/// least function address of the target, else `data` at the least datum address), in the image's order: the units
+/// with code by that address, a unit of data only after the last unit whose data lies before its own.
+pub fn image_units(scan: &crate::frontend::Scan, target: &str, default: &str) -> Vec<(String, &'static str, i64)> {
+    let addr = |a: &[(Option<String>, u64)]| a.iter().find(|(t, _)| t.as_deref().unwrap_or(default) == target).map(|x| x.1 as i64);
+    let mut code: Vec<(String, i64, Option<i64>)> = vec![];
+    let mut data_only: Vec<(String, i64)> = vec![];
+    for part in scan.parts.iter().filter(|p| p.rel.starts_with("src/") && p.rel.ends_with(".c")) {
+        let c = part.functions.iter().filter_map(|f| addr(&f.0 .4)).min();
+        let d = part.data.iter().filter(|d| d.4 == "def").filter_map(|d| addr(&d.5)).min();
+        match (c, d) {
+            (Some(c), d) => code.push((part.rel.clone(), c, d)),
+            (None, Some(d)) => data_only.push((part.rel.clone(), d)),
+            _ => {}
+        }
+    }
+    code.sort_by_key(|x| x.1);
+    data_only.sort_by_key(|x| x.1);
+    let mut out: Vec<(String, &'static str, i64, Option<i64>)> = code.into_iter().map(|(f, c, d)| (f, "code", c, d)).collect();
+    for (f, d) in data_only {
+        let at = out.iter().rposition(|x| x.3.is_some_and(|x| x < d)).map(|k| k + 1).unwrap_or(0);
+        out.insert(at, (f, "data", d, Some(d)));
+    }
+    out.into_iter().map(|(f, k, a, _)| (f, k, a)).collect()
+}
+
+/// The notes of a target's units against its image (image_units): a declared unit the image shows no trace of, a
+/// unit the image holds that the declaration does not name, and the proposal of the `units` line in the image's
+/// order when the declaration differs (always for a target other than the default one that declares none).
+pub fn units_notes(image: &[(String, &'static str, i64)], declared: Option<&[String]>, target: &str, default_target: bool) -> Vec<String> {
+    let mut out = vec![];
+    let held: Vec<&str> = image.iter().map(|x| x.0.as_str()).collect();
+    if let Some(d) = declared {
+        for f in d.iter().filter(|f| !held.contains(&f.as_str())) {
+            out.push(format!("units: {target}'s image shows no trace of {f} (no function or datum of it has an address of {target})"));
+        }
+        for (f, kind, a) in image.iter().filter(|x| !d.contains(&x.0)) {
+            out.push(format!("units: {target}'s image holds {kind} of {f} (at {a:#010x}); the declared units do not name it"));
+        }
+        let order: Vec<&str> = d.iter().map(|s| s.as_str()).filter(|f| held.contains(f)).collect();
+        if out.is_empty() && order == held {
+            return out;
+        }
+    } else if default_target || image.is_empty() {
+        return out;
+    }
+    let line = held.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(", ");
+    let evidence = image.iter().map(|(f, k, a)| format!("{f} {k} {a:#x}")).collect::<Vec<_>>().join(", ");
+    out.push(format!("units = [{line}]  (proposed from {target}'s image, in its order; evidence: {evidence})"));
+    out
 }
 
 fn name_of(p: &str) -> String {
@@ -431,8 +537,8 @@ pub fn removed_but_linked(p: &Project, map_path: &str) -> Result<Vec<String>, St
     let src = p.input_hash("src")?.unwrap_or_default();
     let scan = crate::frontend::scan(&p.root.to_string_lossy(), Some(&src))?;
     let mut removed: Vec<(String, String, i64)> = vec![];
-    for ((file, line, _, name, _, unlinked, what), _) in scan.functions() {
-        if *unlinked && crate::srcscan::REMOVED.is_match(what) {
+    for ((file, line, _, name, _, unlinked, what), (_, _, _, ts)) in scan.functions() {
+        if *unlinked && crate::srcscan::REMOVED.is_match(what) && crate::srcscan::held_by(ts, &p.target_name) {
             removed.push((name.clone(), file.clone(), *line));
         }
     }
@@ -1053,9 +1159,26 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
         None => native_path(&format!("{root}/build/link/{}", p.target_name)),
     };
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    // the per-target fact and the units the image holds, from the target's plan and the scan
+    let src = p.input_hash("src")?.unwrap_or_default();
+    let scan = crate::frontend::scan(&root, Some(&src))?;
+    let plan = crate::plan::plan(p)?;
+    let default = p.targets[0].name.clone();
+    let mapped: HashSet<String> = x.facts("name")?.iter().filter_map(|f| f.s("name").map(|n| n.to_string())).collect();
+    rep.unaddressed = unaddressed(&scan, &plan, &p.target_name, &default, &mapped);
+    let (declared_units, units_reason) = p.units_decl();
+    if declared_units.is_some() && units_reason.is_empty() {
+        rep.errors.push("units is declared without a reason (reason.units)".into());
+    }
+    if !p.target.defines.is_empty() && p.defines_decl().1.is_empty() {
+        rep.errors.push("defines is declared without a reason (reason.defines)".into());
+    }
+    rep.notes.extend(units_notes(&image_units(&scan, &p.target_name, &default), declared_units.as_deref(), &p.target_name, p.is_default_target()));
     let tus = crate::compile::tu_rows(&db).map_err(|e| e.to_string())?;
     let mut builds = x.facts("build")?;
-    builds.sort_by(|a, b| (a.lo, a.s("tu")).cmp(&(b.lo, b.s("tu"))));
+    // the objects in the target's declared units' order, else by the least address of their functions
+    let order = |f: &Claim| f.value.get("order").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
+    builds.sort_by(|a, b| (order(a), a.lo, a.s("tu")).cmp(&(order(b), b.lo, b.s("tu"))));
     let ok = |f: &Claim| f.value.get("ok").and_then(|v| v.as_bool()) == Some(true);
     let failed: Vec<&str> = builds.iter().filter(|f| !ok(f)).filter_map(|f| f.s("tu")).collect();
     if !failed.is_empty() {
@@ -1296,6 +1419,11 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
         rep.notes.extend(lines(&h["iat"]).into_iter().chain(lines(&h["hints"])).chain(lines(&h["rsrc"])).chain(lines(&h["data"]))
             .chain(lines(&h["header"])).chain(lines(&h["exports"])).chain(lines(&h["rich"])));
         rep.dropped = lines(&h["dropped"]);
+        if h["link_ok"].as_bool() == Some(true) {
+            let unit_of: HashMap<String, String> = objs.iter().map(|(u, o)| (name_of(o).to_lowercase(), u.clone())).collect();
+            let map_text = std::fs::read_to_string(&job.map_file).unwrap_or_default();
+            rep.kept = kept_lines(&map_text, &rep.unaddressed, &|o| unit_of.get(&o.to_lowercase()).cloned(), &p.target_name);
+        }
         rep.errors.extend(lines(&h["errors"]));
         rep.errors.extend(unresolved_imports(&raw, &imports, &lib_of_dll, &found));
         settle(&mut rep, h["link_ok"].as_bool() == Some(true), !raw.is_empty());
@@ -1334,6 +1462,10 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     let unit_of: HashMap<String, String> = objs.iter().map(|(u, o)| (name_of(o).to_lowercase(), u.clone())).collect();
     let addr_of: HashMap<&str, i64> = src_names.iter().map(|(a, n)| (n.as_str(), *a)).collect();
     rep.dropped = dropped_lines(&res.log, &|o| unit_of.get(&o.to_lowercase()).cloned(), &|n| addr_of.get(n).copied());
+    if res.ok {
+        let map_text = std::fs::read_to_string(&job.map_file).unwrap_or_default();
+        rep.kept = kept_lines(&map_text, &rep.unaddressed, &|o| unit_of.get(&o.to_lowercase()).cloned(), &p.target_name);
+    }
     rep.unresolved = x.classify(&res.unresolved)?;
     add_open_exports(&mut rep.unresolved, &open_exports);
     rep.errors.extend(res.errors.iter().cloned());
@@ -1567,6 +1699,36 @@ mod tests {
         assert!(entry_errors(&[(0x401000, "WinMain".into())], &src).is_empty());
         // no source at the entry yet: LINK's unresolved name says it
         assert!(entry_errors(&[(0x402000, "DllMain".into())], &src).is_empty());
+    }
+
+    /// The units notes: a declared unit without trace, an undeclared unit the image holds, the proposal in the image's
+    /// order; nothing when the declaration is the image's; the default target without a declaration gets none.
+    #[test]
+    fn units_against_the_image() {
+        let image = vec![("src/srv/ai.c".to_string(), "code", 0x10001000), ("src/gs.c".to_string(), "data", 0x10003000), ("src/cm.c".to_string(), "code", 0x10002000)];
+        let d = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(units_notes(&image, Some(&d(&["src/srv/ai.c", "src/x.c", "src/gs.c", "src/cm.c"])), "server", false)
+            == ["units: server's image shows no trace of src/x.c (no function or datum of it has an address of server)",
+                "units = [\"src/srv/ai.c\", \"src/gs.c\", \"src/cm.c\"]  (proposed from server's image, in its order; evidence: src/srv/ai.c code 0x10001000, \
+                 src/gs.c data 0x10003000, src/cm.c code 0x10002000)"]);
+        let n = units_notes(&image, Some(&d(&["src/cm.c", "src/srv/ai.c"])), "server", false);
+        assert_eq!(n[0], "units: server's image holds data of src/gs.c (at 0x10003000); the declared units do not name it");
+        assert!(n[1].starts_with("units = [\"src/srv/ai.c\", \"src/gs.c\", \"src/cm.c\"]"));
+        assert!(units_notes(&image, Some(&d(&["src/srv/ai.c", "src/gs.c", "src/cm.c"])), "server", false).is_empty());
+        assert_eq!(units_notes(&image, None, "server", false).len(), 1);
+        assert!(units_notes(&image, None, "exe", true).is_empty());
+    }
+
+    /// The unaddressed functions the link map holds in their unit's object are kept; one another object defines is not.
+    #[test]
+    fn kept_by_the_link() {
+        let map = " 0001:00000000       _ai_Think                  10001000 f   a1.obj\n 0001:00000040       _gs_Step                   10001040 f   b2.obj\n\
+                   \x200001:00000080       _cm_Exe                    10001080 f   LIBC.LIB\n";
+        let un = [Unaddressed { unit: "gs".into(), file: "src/gs.c".into(), functions: vec!["gs_Step".into(), "gs_Other".into()], data: vec![] },
+                  Unaddressed { unit: "cm".into(), file: "src/cm.c".into(), functions: vec!["cm_Exe".into()], data: vec![] }];
+        let unit = |o: &str| match o { "a1.obj" => Some("ai".to_string()), "b2.obj" => Some("gs".to_string()), _ => None };
+        assert_eq!(kept_lines(map, &un, &unit, "server"),
+                   ["gs_Step (src/gs.c): linked at 0x10001040, something of ours references it; server's image has no address of it"]);
     }
 
     #[test]

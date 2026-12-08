@@ -254,7 +254,7 @@ fn draft(x: &Ctx, a: i64, unit: Option<&str>) -> Result<Result<Draft, String>> {
         return Ok(Err(format!("no function starts at {a:#x} (dcp layout starts; declare one with `ADDR start -- why`)")));
     }
     let name = x.function_name(&tu, a);
-    let rel = format!("src/{tu}.c");
+    let rel = crate::plan::unit_file(x.p, &tu);
     let head = native_path(&format!("{root}/{rel}"));
     let header = native_path(&format!("{root}/include/{tu}.h"));
     let Some(e) = x.entries.get(&a).filter(|e| !e.body.trim().is_empty()) else {
@@ -291,7 +291,13 @@ fn draft(x: &Ctx, a: i64, unit: Option<&str>) -> Result<Result<Draft, String>> {
     let lead: String = lead_comments(&text).iter().map(|c| format!("{c}\n")).collect();
     let block = format!("/* {tag}, {name} */\n{lead}{sig}\n{}\n", body.trim_matches('\n'));
     d.uses = uses.len();
-    let block = if target != default { format!("#if defined({})\n{block}#endif\n", crate::frontend::target_macro(&target)) } else { block };
+    // a file another target compiles too (a shared unit) gets the block under the target's macro; a file of this
+    // target alone (its declared units') takes it as it is
+    let shared = x.p.targets.iter().filter(|t| t.name != target).any(|t| match &t.units {
+        Some(us) => us.contains(&rel),
+        None => !rel[4..].contains('/'),
+    });
+    let block = if target != default && shared { format!("#if defined({})\n{block}#endif\n", crate::frontend::target_macro(&target)) } else { block };
     let next = scan.functions().filter(|f| f.0 .0 == rel)
         .filter_map(|f| f.0 .4.iter().find(|(t, _)| t.as_deref().unwrap_or(&default) == target).map(|(_, x)| (*x as i64, f.1 .0)))
         .filter(|(x, _)| *x > a).min().map(|m| m.1);

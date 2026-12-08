@@ -760,8 +760,9 @@ fn m_data_draft(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
 }
 
 /// match_data.text_position: (file, line) -> its place in the order the unit's translation unit defines things.
-fn text_position(root: &str, unit: &str) -> impl Fn(&str, i64) -> (i64, i64) {
-    let text = std::fs::read(format!("{root}/src/{unit}.c"))
+/// `own`: the unit's file (src/<unit>.c, or the target's declared file of the unit).
+fn text_position(root: &str, own: &str) -> impl Fn(&str, i64) -> (i64, i64) {
+    let text = std::fs::read(format!("{root}/{own}"))
         .map(|b| String::from_utf8_lossy(&b).replace("\r\n", "\n").replace('\r', "\n"))
         .unwrap_or_default();
     let mut inc: HashMap<String, i64> = HashMap::new();
@@ -786,7 +787,7 @@ fn text_position(root: &str, unit: &str) -> impl Fn(&str, i64) -> (i64, i64) {
         }
         line += 1;
     }
-    let own = format!("src/{unit}.c");
+    let own = own.to_string();
     move |file: &str, line: i64| {
         if file == own {
             (line, 0)
@@ -1118,7 +1119,10 @@ fn d_data(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
         }
     }
     for ((unit, kind), fs) in &per {
-        let at = text_position(&ctx.root, unit);
+        // the unit's own file: the .c file of its data named alike (a target's declared file, src/srv/ai.c), else src/<unit>.c
+        let own = fs.iter().filter_map(|d| d.f.s("file")).find(|f| f.ends_with(".c") && crate::project::unit_stem(f) == unit)
+            .map(|f| f.to_string()).unwrap_or_else(|| format!("src/{unit}.c"));
+        let at = text_position(&ctx.root, &own);
         let mut order: Vec<&&DataObj> = fs.iter().collect();
         order.sort_by_key(|d| at(d.f.s("file").unwrap_or(""), d.f.value.get("line").and_then(|v| v.as_i64()).unwrap_or(0)));
         for w in order.windows(2) {

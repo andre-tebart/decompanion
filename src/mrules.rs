@@ -41,8 +41,11 @@ pub fn m_compile(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
         let at = a.first_addr().filter(|&x| in_image(x)).unwrap_or(base);
         let flags = plan::compile_flags(&p, &a.target, &a.unit).map_err(err)?;
         let Some(row) = rows.get(&a.unit) else {
-            out.claim(at, at + 1, "build", json!({"tu": a.unit, "ok": false, "stale": true, "errors": ["not compiled"], "warnings": 0,
-                                                 "functions": a.functions.len()}), OBSERVED);
+            let mut v = json!({"tu": a.unit, "ok": false, "stale": true, "errors": ["not compiled"], "warnings": 0, "functions": a.functions.len()});
+            if let Some(k) = a.order {
+                v["order"] = json!(k);
+            }
+            out.claim(at, at + 1, "build", v, OBSERVED);
             if tools.available() {
                 out.finding("error", "M.compile.stale", at, at + 1, format!("unit {} is not compiled (dcp build)", a.unit), "");
             } else {
@@ -57,6 +60,9 @@ pub fn m_compile(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
         let stale = row.src_hash != a.src_hash || row.flags != flags;
         let mut v = json!({"tu": a.unit, "ok": row.ok, "stale": stale, "flags": row.flags.join(" "), "warnings": warnings,
                            "functions": a.functions.len(), "file": a.file});
+        if let Some(k) = a.order {
+            v["order"] = json!(k); // the declared units' order: the link's
+        }
         if row.ok {
             v["obj"] = json!(row.obj_hash.chars().take(16).collect::<String>());
         }

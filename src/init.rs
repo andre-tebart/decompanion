@@ -27,6 +27,9 @@ const CONFIG: &str = r#"# decompanion project: {name}
 # the libraries of the link in their search order, import libraries included (dcp link proposes one from the binary); link_time = "0x...": the link's time stamp;
 # kind = "gui" | "console" | "dll": LINK's /SUBSYSTEM or /DLL; base = "0x...": LINK's /BASE; exports_def = "src/NAME.def": a DLL's
 # exports, LINK's /DEF (dcp exports def drafts it). Nothing of the link line comes from the binary.
+# units = ["src/a.c", ...]: the binary's units in its link order (without it the files src/<unit>.c its address comments
+# name; dcp link proposes the line from the binary); defines = ["NAME", ...]: macros its compiles define besides
+# DCP_TARGET_<name>.
 {target_block}
 [sources]
 roots = ["src"]

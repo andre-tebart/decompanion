@@ -564,8 +564,8 @@ fn run_symbols(p: &Project, map: &str, out: &str, variant: Option<&str>) -> Resu
     let scan = crate::frontend::scan(&root, Some(&src))?;
     let default = p.targets[0].name.clone();
     let mut source: HashMap<(String, String), (i64, Option<u32>)> = HashMap::new();
-    for f in scan.functions() {
-        let Some(unit) = f.0 .0.strip_prefix("src/").and_then(|r| r.strip_suffix(".c")) else { continue };
+    for f in scan.functions().filter(|f| crate::srcscan::held_by(&f.1 .3, &p.target_name)) {
+        let unit = &f.0 .2;
         let orig = f.0 .4.iter().find(|(t, _)| t.as_deref().unwrap_or(&default) == p.target_name).map(|x| x.1 as u32);
         source.entry((unit.to_string(), f.0 .3.clone())).or_insert((f.0 .1, orig));
     }

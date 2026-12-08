@@ -4,7 +4,9 @@
 //!
 //! decompanion.toml
 //!   [[target]]     name, path, sha256; compiler, linker, cflags, archives, resources, import_defs, library_order, link_time,
-//!                  kind, base, exports_def;
+//!                  kind, base, exports_def; units (the target's units, source files in its link order; without
+//!                  it the units its address comments name, in address order: plan.rs), defines (the macros its
+//!                  compiles define besides DCP_TARGET_<name>);
 //!                  reason.<key> (or reason = "..." for every
 //!                  key of the table). One table per binary built from this source tree; the first is the default
 //!                  one, `--target NAME` selects another. The name (the store's file name, the ledgers' first
@@ -32,13 +34,13 @@ pub const LOCAL_CONFIG_NAME: &str = "decompanion.local.toml";
 /// The placeholders other code expands (run.rs: {root}): no path name may take them.
 const RESERVED_NAMES: [&str; 1] = ["root"];
 const TOOLCHAIN_KEYS: [&str; 3] = ["compiler", "linker", "cflags"];
-const TARGET_KEYS: [&str; 15] = ["name", "path", "sha256", "archives", "resources", "import_defs", "library_order", "link_time", "kind", "base",
-                                 "exports_def", "compiler", "linker", "cflags", "reason"];
+const TARGET_KEYS: [&str; 17] = ["name", "path", "sha256", "archives", "resources", "import_defs", "library_order", "link_time", "kind", "base",
+                                 "exports_def", "units", "defines", "compiler", "linker", "cflags", "reason"];
 /// The target's own declarations that carry a reason (reason.<key>).
-const TARGET_REASONS: [&str; 11] = ["compiler", "linker", "cflags", "archives", "resources", "import_defs", "library_order", "link_time", "kind", "base",
-                                    "exports_def"];
-const REASON_KEYS: [&str; 12] = ["compiler", "linker", "cflags", "archives", "resources", "import_defs", "library_order", "link_time", "kind", "base",
-                                 "exports_def", "root"];
+const TARGET_REASONS: [&str; 13] = ["compiler", "linker", "cflags", "archives", "resources", "import_defs", "library_order", "link_time", "kind", "base",
+                                    "exports_def", "units", "defines"];
+const REASON_KEYS: [&str; 14] = ["compiler", "linker", "cflags", "archives", "resources", "import_defs", "library_order", "link_time", "kind", "base",
+                                 "exports_def", "units", "defines", "root"];
 /// The kinds of binary a target declares (`kind`), each with LINK's options for it.
 pub const KINDS: [(&str, &str); 3] = [("gui", "/SUBSYSTEM:WINDOWS"), ("console", "/SUBSYSTEM:CONSOLE"), ("dll", "/DLL")];
 
@@ -146,6 +148,11 @@ pub struct Target {
     pub base: Option<u32>,
     /// the module definition of a DLL's exports (`exports_def`, the path as written): LINK's /DEF
     pub exports_def: Option<String>,
+    /// the target's units (`units`, project-relative source files as written, "src/NAME.c"), in its link order: each
+    /// is compiled with the target's defines and flags and linked (plan.rs); None: the units its address comments name
+    pub units: Option<Vec<String>>,
+    /// the macros the target's compiles define besides DCP_TARGET_<name> (`defines`: "NAME" or "NAME=VALUE")
+    pub defines: Vec<String>,
     pub reasons: Vec<(String, String)>,
 }
 
@@ -219,7 +226,17 @@ impl Project {
 
     /// The targets as the `targets` input hashes them.
     pub fn targets_value(&self) -> Value {
-        Value::Array(self.targets.iter().map(|t| json!({"name": t.name, "path": posix(&t.path), "sha256": t.sha256})).collect())
+        Value::Array(self.targets.iter().map(|t| {
+            let mut v = json!({"name": t.name, "path": posix(&t.path), "sha256": t.sha256});
+            // the declarations the scan and the plan read (only when given: an older project's hash stays)
+            if let Some(u) = &t.units {
+                v["units"] = json!(u);
+            }
+            if !t.defines.is_empty() {
+                v["defines"] = json!(t.defines);
+            }
+            v
+        }).collect())
     }
 
     pub(crate) fn table(&self, name: &str) -> Option<&toml::Table> {
@@ -326,6 +343,19 @@ impl Project {
     pub fn exports_def_decl(&self) -> (Option<String>, String) {
         let t = &self.target;
         (t.exports_def.clone(), t.reasons.iter().find(|(k, _)| k == "exports_def").map(|(_, r)| r.clone()).unwrap_or_default())
+    }
+
+    /// The units declaration of the selected target (None when it declares none: the units its address comments name),
+    /// the reason.
+    pub fn units_decl(&self) -> (Option<Vec<String>>, String) {
+        let t = &self.target;
+        (t.units.clone(), t.reasons.iter().find(|(k, _)| k == "units").map(|(_, r)| r.clone()).unwrap_or_default())
+    }
+
+    /// The defines declaration of the selected target (empty when it declares none), the reason.
+    pub fn defines_decl(&self) -> (Vec<String>, String) {
+        let t = &self.target;
+        (t.defines.clone(), t.reasons.iter().find(|(k, _)| k == "defines").map(|(_, r)| r.clone()).unwrap_or_default())
     }
 
     /// The target's library archives (expanded; each must exist).
@@ -641,6 +671,25 @@ reason = "probe"
         assert!(project("[target]\npath = \"g.dll\"\nexports_def = \"src/g.txt\"\n").err().unwrap().contains("exports_def is no module definition"));
     }
 
+    /// `units` (source files under src/, distinct names, in order) and `defines` with their reasons; the targets'
+    /// hash takes them only when given.
+    #[test]
+    fn units_and_defines() {
+        let p = project("[target]\npath = \"s.dll\"\nunits = [\"src/srv/ai.c\", \"src/gs.c\"]\ndefines = [\"SERVER\", \"LEVEL=2\"]\n\
+                         reason.units = \"u\"\nreason.defines = \"d\"\n").unwrap();
+        assert_eq!(p.units_decl(), (Some(vec!["src/srv/ai.c".to_string(), "src/gs.c".to_string()]), "u".to_string()));
+        assert_eq!(p.defines_decl(), (vec!["SERVER".to_string(), "LEVEL=2".to_string()], "d".to_string()));
+        assert_eq!(crate::frontend::target_defines(&p.target), ["DCP_TARGET_s", "SERVER", "LEVEL=2"]);
+        assert_eq!(p.targets_value()[0]["units"], json!(["src/srv/ai.c", "src/gs.c"]));
+        let q = project("[target]\npath = \"g.exe\"\n").unwrap();
+        assert!(q.units_decl().0.is_none() && q.targets_value()[0].get("units").is_none() && q.targets_value()[0].get("defines").is_none());
+        assert!(project("[target]\npath = \"g.exe\"\nunits = [\"src/a.c\", \"src/x/a.c\"]\n").err().unwrap().contains("units names src/a.c and src/x/a.c"));
+        assert!(project("[target]\npath = \"g.exe\"\nunits = [\"src/a.c\", \"src/a.c\"]\n").err().unwrap().contains("units names src/a.c twice"));
+        assert!(project("[target]\npath = \"g.exe\"\nunits = [\"lib/a.c\"]\n").err().unwrap().contains("units is not a list of source files"));
+        assert!(project("[target]\npath = \"g.exe\"\ndefines = [\"1X\"]\n").err().unwrap().contains("defines is not a list of macros"));
+        assert_eq!(crate::project::unit_stem("src/srv/ai.c"), "ai");
+    }
+
     #[test]
     fn native_paths() {
         if cfg!(windows) {
@@ -746,6 +795,28 @@ fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> 
                 None => return Err(format!("{CONFIG_NAME}: target {rn}: exports_def is no module definition (\"src/NAME.def\")")),
             },
         };
+        let units = match tab.get("units") {
+            None => None,
+            Some(toml::Value::Array(a)) if a.iter().all(|x| x.as_str().is_some_and(is_unit_path)) => {
+                let us: Vec<String> = a.iter().map(|x| x.as_str().unwrap().replace('\\', "/")).collect();
+                let mut stems: HashMap<String, &str> = HashMap::new();
+                for u in &us {
+                    let stem = unit_stem(u).to_lowercase();
+                    if let Some(o) = stems.insert(stem, u) {
+                        return Err(if o == u { format!("{CONFIG_NAME}: target {rn}: units names {u} twice") } else {
+                            format!("{CONFIG_NAME}: target {rn}: units names {o} and {u}: one target's units have distinct names (the object's name is the file's)")
+                        });
+                    }
+                }
+                Some(us)
+            }
+            Some(_) => return Err(format!("{CONFIG_NAME}: target {rn}: units is not a list of source files (\"src/NAME.c\")")),
+        };
+        let defines = match tab.get("defines") {
+            None => vec![],
+            Some(toml::Value::Array(a)) if a.iter().all(|x| x.as_str().is_some_and(is_define)) => a.iter().map(|x| x.as_str().unwrap().to_string()).collect(),
+            Some(_) => return Err(format!("{CONFIG_NAME}: target {rn}: defines is not a list of macros (\"NAME\" or \"NAME=VALUE\")")),
+        };
         match tab.get("reason") {
             Some(toml::Value::Table(r)) => {
                 let mut bad: Vec<&str> = r.keys().map(|k| k.as_str()).filter(|k| !REASON_KEYS.contains(k)).collect();
@@ -761,9 +832,27 @@ fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> 
         let reasons = TARGET_REASONS.iter()
             .filter_map(|k| Some(reason_of(Some(tab), k)).filter(|r| !r.is_empty()).map(|r| (k.to_string(), r))).collect();
         out.push(Target { name, sha256: tab.get("sha256").and_then(|v| v.as_str()).unwrap_or("").to_string(), path, toolchain, archives, resources, import_defs,
-                         library_order, link_time, kind, base, exports_def, reasons });
+                         library_order, link_time, kind, base, exports_def, units, defines, reasons });
     }
     Ok(out)
+}
+
+/// A source file a target's `units` may name: project-relative, under src/, a .c file.
+fn is_unit_path(s: &str) -> bool {
+    let s = s.replace('\\', "/");
+    s.starts_with("src/") && s.ends_with(".c") && s.len() > 6 && !s.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+}
+
+/// A unit's name: its file's stem (the object's name).
+pub fn unit_stem(rel: &str) -> &str {
+    let f = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+    f.strip_suffix(".c").unwrap_or(f)
+}
+
+/// A macro a target's `defines` may name: NAME or NAME=VALUE, NAME an identifier.
+fn is_define(s: &str) -> bool {
+    let name = s.split('=').next().unwrap_or("");
+    name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The targets (name, path) a configuration's text declares.

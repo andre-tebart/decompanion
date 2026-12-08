@@ -787,7 +787,9 @@ pub fn link_command(p: &crate::project::Project) -> Result<(Vec<String>, bool, O
 /// A link report's lines (the record, the unresolved externals by class, notes, errors) and whether it linked.
 pub(crate) fn link_report_lines(r: &crate::link::LinkReport) -> (Vec<String>, bool) {
     let n: usize = r.unresolved.iter().map(|(_, v)| v.len()).sum();
+    let (uf, ud): (usize, usize) = r.unaddressed.iter().fold((0, 0), |(f, d), u| (f + u.functions.len(), d + u.data.len()));
     let mut head = record(&[("link", s(r.target.clone())), ("ok", Tok::B(r.ok)), ("objects", Tok::I(r.objects as i64)), ("dropped", Tok::I(r.dropped.len() as i64)),
+                            ("unaddressed", Tok::I((uf + ud) as i64)), ("kept", Tok::I(r.kept.len() as i64)),
                             ("unresolved", Tok::I(n as i64)), ("errors", Tok::I(r.errors.len() as i64)), ("out", os(Some(r.out.clone()).filter(|o| !o.is_empty()))),
                             ("cached", Tok::B(r.cached)), ("ms", Tok::I(r.ms))]);
     if !r.skipped.is_empty() {
@@ -805,6 +807,24 @@ pub(crate) fn link_report_lines(r: &crate::link::LinkReport) -> (Vec<String>, bo
     if !r.dropped.is_empty() {
         out.push(format!("  dropped={}", r.dropped.len()));
         out.extend(r.dropped.iter().take(20).map(|l| format!("    {l}")));
+    }
+    // the per-target fact: what the target's view of its units compiles that its image has no address of
+    if uf + ud > 0 {
+        out.push(format!("  unaddressed functions={uf} data={ud} units={}  ({}'s view of its units defines them; its image has no address of them)",
+                         r.unaddressed.len(), r.target));
+        for u in r.unaddressed.iter().take(20) {
+            let names: Vec<&str> = u.functions.iter().chain(&u.data).map(|x| x.as_str()).collect();
+            let more = if names.len() > 8 { format!(", ... {} more", names.len() - 8) } else { String::new() };
+            out.push(format!("    unit {} ({}): functions={} data={}: {}{more}", u.unit, u.file, u.functions.len(), u.data.len(),
+                             names.iter().take(8).copied().collect::<Vec<_>>().join(", ")));
+        }
+        if r.unaddressed.len() > 20 {
+            out.push(format!("    ... {} more units", r.unaddressed.len() - 20));
+        }
+    }
+    if !r.kept.is_empty() {
+        out.push(format!("  kept={}  (functions without an address of {} that the link holds)", r.kept.len(), r.target));
+        out.extend(r.kept.iter().take(20).map(|l| format!("    {l}")));
     }
     out.extend(r.notes.iter().map(|x| format!("  note {x}")));
     out.extend(r.errors.iter().take(20).map(|x| format!("  error {x}")));
@@ -841,8 +861,11 @@ pub(crate) fn link_lines(p: &crate::project::Project) -> Result<(Vec<String>, bo
     let reason = if !r.ok {
         let classes: Vec<String> = r.unresolved.iter().filter(|(k, v)| !v.is_empty() && k != "undrafted").map(|(k, v)| format!("{k}={}", v.len())).collect();
         Some(format!("link:{}{}", classes.join(","), if r.errors.is_empty() { String::new() } else { format!(",errors={}", r.errors.len()) }))
-    } else if !layout.is_empty() || !removed.is_empty() || !dropped.is_empty() {
+    } else if !layout.is_empty() || !removed.is_empty() || !dropped.is_empty() || !r.kept.is_empty() {
         let mut v = vec![];
+        if !r.kept.is_empty() {
+            v.push(format!("kept={}", r.kept.len()));
+        }
         if !layout.is_empty() {
             v.push(format!("layout={}", layout.len()));
         }
@@ -866,7 +889,8 @@ pub(crate) fn link_lines(p: &crate::project::Project) -> Result<(Vec<String>, bo
     gate.extend(layout.iter().take(10).map(|l| format!("    {l}")));
     gate.extend(removed.iter().take(10).map(|l| format!("    {l}")));
     gate.extend(dropped.iter().take(10).map(|l| format!("    dropped: {l}")));
-    Ok((out, r.ok && layout.is_empty() && removed.is_empty() && dropped.is_empty(), reason, class("undrafted").len(), gate))
+    gate.extend(r.kept.iter().take(10).map(|l| format!("    kept: {l}")));
+    Ok((out, r.ok && layout.is_empty() && removed.is_empty() && dropped.is_empty() && r.kept.is_empty(), reason, class("undrafted").len(), gate))
 }
 
 // ------------------------------------------------------------------------------------------------ probe

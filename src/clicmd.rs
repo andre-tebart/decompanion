@@ -1016,7 +1016,10 @@ pub fn fn_command(p: &crate::project::Project, key: &str) -> Result<Out> {
     let a = if key.to_lowercase().starts_with("0x") { parse_addr(key).ok() } else { None };
     let default = p.targets[0].name.clone();
     let addr_of = |addrs: &[(Option<String>, u64)]| addrs.iter().find(|(t, _)| t.as_deref().unwrap_or(&default) == p.target_name).map(|x| x.1 as i64);
-    let hits: Vec<&crate::srcscan::FnRow> = sc.functions().filter(|f| f.0 .3 == key || (a.is_some() && addr_of(&f.0 .4) == a)).collect();
+    // one name may be defined once per target: the definitions the target's view holds, else every one
+    let all: Vec<&crate::srcscan::FnRow> = sc.functions().filter(|f| f.0 .3 == key || (a.is_some() && addr_of(&f.0 .4) == a)).collect();
+    let own: Vec<&crate::srcscan::FnRow> = all.iter().copied().filter(|f| crate::srcscan::held_by(&f.1 .3, &p.target_name)).collect();
+    let hits = if own.is_empty() { all } else { own };
     if hits.is_empty() {
         return Ok((vec![], Some(not_found(p, format!("no function {key} in the sources (target {})", p.target_name))?), 1));
     }
@@ -1176,8 +1179,9 @@ pub fn layout_units(p: &crate::project::Project, verbose: bool, json: bool) -> R
             _ => String::new(),
         };
         if let Some(sc) = &sc {
-            for ((file, _, u, name, _, unlinked, what), _) in sc.functions() {
-                if *unlinked && *u == unit {
+            let own = crate::plan::unit_file(p, &unit);
+            for ((file, _, _, name, _, unlinked, what), _) in sc.functions() {
+                if *unlinked && *file == own {
                     out.push(format!("  {}", record(&[("unlinked", s(name.clone())), ("file", s(file.clone())),
                                                       ("why", os(Some(what.clone()).filter(|w| !w.is_empty())))])));
                 }

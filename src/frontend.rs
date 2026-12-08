@@ -3,14 +3,17 @@
 //!
 //! - The front end: the project's libclang (`[lint] libclang = "<path>"`, else the libclang.dll beside `clang` on
 //!   PATH, else the LLVM default install path), the toolchain's headers as system headers, include/ for the
-//!   quoted includes, the target's `DCP_TARGET_<name>` defined.
+//!   quoted includes, the target's `DCP_TARGET_<name>` and its declared `defines` defined.
 //! - models: each unit file src/<unit>.c is one translation unit; a header takes the model of the first unit (by
 //!   name) that includes it; a file no unit holds is parsed alone. Each parse is kept by its text, arguments and
 //!   libclang (in memory and in build/cache/cparse/<key>.json) as long as every file it read is unchanged. The
 //!   parses a scan needs run on threads, each with its own index; a lone one (the unit an edit changed) stays live
 //!   for its next reparse (LIVE units at most).
 //! - scan: every file's piece, kept while its text and its models are the same (an edit scans only the files it
-//!   changed), joined; the L16 guards over the whole tree; memoised per tree hash.
+//!   changed), joined; the L16 guards over the whole tree; memoised per tree hash and configuration. A source file is
+//!   read through the views of the targets that compile it: a target that declares `units` compiles the files it
+//!   lists, one without the declaration every unit file (its address comments choose: plan.rs). A definition belongs
+//!   to the targets whose view holds it, so one name may be defined once per target, in different files.
 
 use crate::error::Result;
 use crate::clang::{self, FileModel, ModelOut, Unit};
@@ -59,13 +62,20 @@ pub fn target_macro(name: &str) -> String {
     format!("DCP_TARGET_{}", name.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect::<String>())
 }
 
+/// The macros every compile of the target defines: DCP_TARGET_<name>, then its declared `defines`.
+pub fn target_defines(t: &crate::project::Target) -> Vec<String> {
+    std::iter::once(target_macro(&t.name)).chain(t.defines.iter().cloned()).collect()
+}
+
 /// What a parse of the project needs: its root, the system include directories, the include directories, the
-/// targets with the macros their compiles define (the default first; one unnamed target without a configuration).
+/// targets with the macros their compiles define (the default first; one unnamed target without a configuration),
+/// and, per target, the units it declares (None: every unit file, its address comments choose).
 pub struct Front {
     pub root: String,
     pub sysdirs: Vec<String>,
     pub incdirs: Vec<String>,
     pub targets: Vec<(Option<String>, Vec<String>)>,
+    pub units: Vec<Option<std::collections::HashSet<String>>>,
 }
 
 impl Front {
@@ -75,11 +85,26 @@ impl Front {
         let incdirs = vec![native_path(&r.join("include").to_string_lossy())];
         if !r.join(crate::project::CONFIG_NAME).exists() {
             clang::load(&library(None).ok_or(NOT_FOUND)?)?;
-            return Ok(Front { root: root.into(), sysdirs: vec![], incdirs, targets: vec![(None, vec![])] });
+            return Ok(Front { root: root.into(), sysdirs: vec![], incdirs, targets: vec![(None, vec![])], units: vec![None] });
         }
         let p = Project::open(r, None, "")?;
         clang::load(&library(Some(&p.cfg)).ok_or(NOT_FOUND)?)?;
-        Ok(Front { root: root.into(), sysdirs: system_dirs(&p), incdirs, targets: p.targets.iter().map(|t| (Some(t.name.clone()), vec![target_macro(&t.name)])).collect() })
+        Ok(Front { root: root.into(), sysdirs: system_dirs(&p), incdirs, targets: p.targets.iter().map(|t| (Some(t.name.clone()), target_defines(t))).collect(),
+                   units: p.targets.iter().map(|t| t.units.as_ref().map(|u| u.iter().cloned().collect())).collect() })
+    }
+
+    /// A unit file: src/<unit>.c, or a file a target's `units` names.
+    pub fn is_unit(&self, rel: &str) -> bool {
+        is_unit_file(rel) || self.units.iter().flatten().any(|u| u.contains(rel))
+    }
+
+    /// Whether target k compiles the file: a header always, a source file when the target's `units` list it (every
+    /// file src/<unit>.c without the declaration: its address comments choose, plan.rs).
+    pub fn compiles(&self, k: usize, rel: &str) -> bool {
+        !rel.ends_with(".c") || match self.units.get(k).and_then(|u| u.as_ref()) {
+            Some(u) => u.contains(rel),
+            None => is_unit_file(rel),
+        }
     }
 
     pub fn args(&self, defines: &[String]) -> Vec<String> {
@@ -281,7 +306,7 @@ fn parse_all(root: &str, jobs: &[(String, String, Vec<String>, String)]) -> Vec<
     out.into_inner().unwrap().into_iter().map(|r| r.unwrap()).collect()
 }
 
-fn is_unit_file(rel: &str) -> bool {
+pub(crate) fn is_unit_file(rel: &str) -> bool {
     rel.strip_prefix("src/").is_some_and(|r| r.ends_with(".c") && !r.contains('/'))
 }
 
@@ -322,7 +347,7 @@ pub fn models(front: &Front, files: &[(String, String)], defines: &[String]) -> 
         Ok(got.into_iter().map(|g| g.unwrap()).collect())
     };
     let mut out: HashMap<String, Arc<FileModel>> = HashMap::new();
-    let units: Vec<(String, String)> = files.iter().filter(|(rel, _)| is_unit_file(rel)).map(|(rel, p)| Ok((key_of(p, rel)?, p.clone()))).collect::<Result<_, String>>()?;
+    let units: Vec<(String, String)> = files.iter().filter(|(rel, _)| front.is_unit(rel)).map(|(rel, p)| Ok((key_of(p, rel)?, p.clone()))).collect::<Result<_, String>>()?;
     for fs in run(units)? {
         for (rel, m) in fs.iter() {
             out.entry(rel.clone()).or_insert_with(|| m.clone());
@@ -399,7 +424,7 @@ impl Scan {
     }
 }
 
-type FileKey = (String, String, String); // root, rel, sha256
+type FileKey = (String, String, String); // root, rel, sha256 and whether it is a unit file
 
 thread_local! {
     static SCANS: RefCell<Vec<((String, String), Rc<Scan>)>> = const { RefCell::new(Vec::new()) };
@@ -410,28 +435,42 @@ fn address_for(addrs: &[(Option<String>, u64)], target: &str, default: &str) -> 
     addrs.iter().find(|(t, _)| t.as_deref().unwrap_or(default) == target).map(|x| x.1)
 }
 
-/// L16: a function whose address comment lists a target whose compile does not hold it (its `#if` on the
-/// DCP_TARGET_<name> macros). The other direction is no error: a function compiled into a target its comment lists
-/// no address for is not linked into that target (plan.rs).
-fn guards(functions: &[&srcscan::FnRow], targets: &[String]) -> Vec<srcscan::ErrRow> {
+/// L16: a definition whose address comment lists a target whose compile does not hold it: its `#if` on the target's
+/// macros leaves it out, or the target's `units` do not list its file. The other direction is no error: a definition
+/// compiled into a target its comment lists no address for is code or data that target's image does not have (the
+/// per-target fact: link.rs unaddressed).
+fn guards(front: &Front, functions: &[&srcscan::FnRow], data: &[&srcscan::DataRow], targets: &[String]) -> Vec<srcscan::ErrRow> {
     let mut out = vec![];
-    for ((file, line, _, name, addrs, unlinked, _), (_, _, _, ts)) in functions.iter().map(|f| (&f.0, &f.1)) {
-        if *unlinked || ts.is_empty() || addrs.iter().any(|(t, _)| t.as_ref().is_some_and(|t| !targets.contains(t))) {
+    let rows = functions.iter().map(|f| (&f.0 .0, f.0 .1, &f.0 .3, &f.0 .4, f.0 .5, &f.1 .3))
+        .chain(data.iter().filter(|d| d.4 == "def").map(|d| (&d.0, d.1, &d.3, &d.5, d.6, &d.10)));
+    for (file, line, name, addrs, unlinked, ts) in rows {
+        if unlinked || ts.is_empty() || addrs.iter().any(|(t, _)| t.as_ref().is_some_and(|t| !targets.contains(t))) {
             continue;
         }
-        let missing: Vec<&String> = targets.iter().filter(|t| address_for(addrs, t, &targets[0]).is_some() && !ts.contains(t)).collect();
-        let join = |xs: &[&String]| xs.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
-        if !missing.is_empty() {
-            out.push((file.clone(), *line, "L16".to_string(), format!("{name}: its address comment lists {}, whose compile does not hold it (its #if)", join(&missing))));
+        let missing: Vec<usize> = (0..targets.len()).filter(|&k| address_for(addrs, &targets[k], &targets[0]).is_some() && !ts.contains(&targets[k])).collect();
+        let (unlisted, cut): (Vec<usize>, Vec<usize>) = missing.into_iter().partition(|&k| !front.compiles(k, file));
+        let join = |xs: &[usize]| xs.iter().map(|&k| targets[k].as_str()).collect::<Vec<_>>().join(", ");
+        if !cut.is_empty() {
+            out.push((file.clone(), line, "L16".to_string(), format!("{name}: its address comment lists {}, whose compile does not hold it (its #if)", join(&cut))));
+        }
+        if !unlisted.is_empty() {
+            out.push((file.clone(), line, "L16".to_string(), format!("{name}: its address comment lists {}, whose units do not list {file}", join(&unlisted))));
         }
     }
     out
 }
 
+/// The configuration's key for the scan's memo: the hashes of decompanion.toml and decompanion.local.toml.
+fn config_key(root: &str) -> String {
+    [crate::project::CONFIG_NAME, crate::project::LOCAL_CONFIG_NAME].iter()
+        .map(|n| fsmemo::sha256(&native_path(&format!("{root}/{n}"))).unwrap_or_default()).collect::<Vec<_>>().join(":")
+}
+
 /// Scan the project at root (memoised per tree hash): every file as each target's compile sees it.
 pub fn scan(root: &str, tree_hash: Option<&str>) -> Result<Rc<Scan>, String> {
-    if let Some(t) = tree_hash {
-        if let Some(s) = SCANS.with(|c| c.borrow().iter().find(|(k, _)| k.0 == root && k.1 == t).map(|x| x.1.clone())) {
+    let tree_hash = tree_hash.map(|t| format!("{t}:{}", config_key(root)));
+    if let Some(t) = &tree_hash {
+        if let Some(s) = SCANS.with(|c| c.borrow().iter().find(|(k, _)| k.0 == root && k.1 == *t).map(|x| x.1.clone())) {
             return Ok(s);
         }
     }
@@ -446,14 +485,21 @@ pub fn scan(root: &str, tree_hash: Option<&str>) -> Result<Rc<Scan>, String> {
     let mut parts = vec![];
     let mut used: HashMap<FileKey, (Vec<Arc<FileModel>>, Rc<FilePart>)> = HashMap::new();
     for (rel, p) in &files {
-        let m = per_target[0].1.get(rel).cloned().unwrap_or_else(|| empty.clone());
+        // the views of the targets that compile the file (a file no target compiles: every target's, as a unit file
+        // none declares is read)
+        let mut members: Vec<usize> = (0..per_target.len()).filter(|&k| front.compiles(k, rel)).collect();
+        if members.is_empty() {
+            members = (0..per_target.len()).collect();
+        }
+        let m = per_target[members[0]].1.get(rel).cloned().unwrap_or_else(|| empty.clone());
         let views: Vec<(Option<String>, Arc<FileModel>)> = if default_named {
-            per_target.iter().map(|(t, ms)| (t.clone(), ms.get(rel).cloned().unwrap_or_else(|| empty.clone()))).collect()
+            members.iter().map(|&k| (per_target[k].0.clone(), per_target[k].1.get(rel).cloned().unwrap_or_else(|| empty.clone()))).collect()
         } else {
             vec![]
         };
+        let is_unit = front.is_unit(rel);
         let held: Vec<Arc<FileModel>> = std::iter::once(m.clone()).chain(views.iter().map(|v| v.1.clone())).collect();
-        let key = (root.to_string(), rel.clone(), fsmemo::sha256(p).map_err(|e| format!("{p}: {e}"))?);
+        let key = (root.to_string(), rel.clone(), format!("{}:{is_unit}", fsmemo::sha256(p).map_err(|e| format!("{p}: {e}"))?));
         let hit = PARTS.with(|c| c.borrow().get(&key).filter(|(h, _)| h.len() == held.len() && h.iter().zip(&held).all(|(a, b)| Arc::ptr_eq(a, b)))
             .map(|x| x.1.clone()));
         let part = match hit {
@@ -461,7 +507,7 @@ pub fn scan(root: &str, tree_hash: Option<&str>) -> Result<Rc<Scan>, String> {
             None => {
                 let text = fsmemo::read_text(p).map_err(|e| format!("{p}: {e}"))?;
                 let vs: Vec<(Option<String>, &FileModel)> = views.iter().map(|(t, m)| (t.clone(), &**m)).collect();
-                Rc::new(srcscan::scan_file_rs(rel, &text, &m, &vs).map_err(|e| e.to_string())?)
+                Rc::new(srcscan::scan_file_rs(rel, &text, is_unit, &m, &vs).map_err(|e| e.to_string())?)
             }
         };
         used.insert(key, (held, part.clone()));
@@ -476,11 +522,12 @@ pub fn scan(root: &str, tree_hash: Option<&str>) -> Result<Rc<Scan>, String> {
     if default_named {
         let targets: Vec<String> = front.targets.iter().filter_map(|t| t.0.clone()).collect();
         let fns: Vec<&srcscan::FnRow> = parts.iter().flat_map(|p| p.functions.iter()).collect();
-        own_errors = guards(&fns, &targets);
+        let data: Vec<&srcscan::DataRow> = parts.iter().flat_map(|p| p.data.iter()).collect();
+        own_errors = guards(&front, &fns, &data, &targets);
     }
     let models = per_target[0].1.clone();
     let s = Rc::new(Scan { files: parts.len(), parts, own_errors, models, target_models: per_target });
-    if let Some(t) = tree_hash {
+    if let Some(t) = &tree_hash {
         SCANS.with(|c| {
             let mut c = c.borrow_mut();
             if c.len() > 2 {
@@ -596,7 +643,7 @@ mod tests {
         // the plan keeps the file as a unit of every target (its compile shows what is wrong), without functions;
         // NetOpen has an address of tiny only: other's unit lists it without one (not linked into other)
         for t in ["tiny", "other"] {
-            let units = crate::plan::units(&root, &sc, t, "tiny", &HashMap::new()).unwrap();
+            let units = crate::plan::units(&root, &sc, t, "tiny", &HashMap::new(), None).unwrap();
             let got: Vec<(&str, usize)> = units.iter().map(|u| (u.unit.as_str(), u.functions.len())).collect();
             assert_eq!(got, [("gv", 0), ("net", 3)], "{t}");
             let open = units[1].functions.iter().find(|f| f.1 == "NetOpen").unwrap();
@@ -604,6 +651,82 @@ mod tests {
         }
         let ph: Vec<&str> = sc.parts.iter().flat_map(|p| p.placeholders.iter()).map(|p| p.2.as_str()).collect();
         assert_eq!(ph, ["FUN_10001020"]);
+    }
+
+    /// Two targets: the server declares its units (its own copy of ai.c, a unit of data only for it, a shared file
+    /// with `#ifdef SERVER` from its declared defines), the exe takes its units from its address comments. A name is
+    /// defined once per target; each target reads functions and data from its own view; the per-target fact; the
+    /// units the image holds.
+    #[test]
+    fn units_per_target() {
+        if library(None).is_none() {
+            return;
+        }
+        let cfg = "[[target]]\nname = \"exe\"\npath = \"game.exe\"\n\n[[target]]\nname = \"server\"\npath = \"server.dll\"\n\
+                   units = [\"src/srv/ai.c\", \"src/gs.c\", \"src/cm.c\"]\ndefines = [\"SERVER\"]\nreason.units = \"u\"\nreason.defines = \"d\"\n";
+        let ai = "int ai_Count = 1;  /* 0x402000 */\nint ai_Shared = 0;  /* 0x402010, server:0x10005000 */\n\n/* 0x401000, thinks */\nint ai_Think(void)\n{\n    return ai_Count;\n}\n";
+        let srv_ai = "int ai_State = 0;  /* server:0x10002f00 */\n\n/* server:0x10001000, thinks */\nint ai_Think(void)\n{\n    return ai_State;\n}\n";
+        let gs = "int ai_NextCrimeId = 1;  /* 0x402100, server:0x10003000 */\nint gs_Exe = 2;  /* 0x402104 */\n\n/* 0x401100, steps */\nvoid gs_Step(void)\n{\n}\n";
+        let cm = "#ifdef SERVER\nconst int cm_Speed[] = {1, 2};  /* server:0x10004000 */\n#else\nconst int cm_Speed[] = {1, 2, 0};  /* 0x403000 */\n#endif\n\n\
+                  /* 0x401200, server:0x10002000, runs */\nint cm_Run(void)\n{\n    return cm_Speed[0];\n}\n\n\
+                  #ifndef SERVER\n/* 0x401300, the exe's */\nvoid cm_Exe(void)\n{\n}\n#endif\n";
+        let root = tree("targets", &[("decompanion.toml", cfg), ("src/ai.c", ai), ("src/srv/ai.c", srv_ai), ("src/gs.c", gs), ("src/cm.c", cm),
+                                     ("src/tab.c", "int tab_X = 3;  /* 0x402200 */\n")]);
+        let sc = scan(&root, None).unwrap();
+        // ai_Think: once per target, each from its target's file
+        let mut think: Vec<(&str, Vec<String>)> = sc.functions().filter(|f| f.0 .3 == "ai_Think").map(|f| (f.0 .0.as_str(), f.1 .3.clone())).collect();
+        think.sort();
+        assert_eq!(think, [("src/ai.c", vec!["exe".to_string()]), ("src/srv/ai.c", vec!["server".to_string()])]);
+        // cm_Speed: each target's branch, with its own address
+        let mut speed: Vec<(Vec<String>, Vec<(Option<String>, u64)>)> = sc.parts.iter().flat_map(|p| p.data.iter())
+            .filter(|d| d.3 == "cm_Speed").map(|d| (d.10.clone(), d.5.clone())).collect();
+        speed.sort();
+        assert_eq!(speed, [(vec!["exe".to_string()], vec![(None, 0x403000)]), (vec!["server".to_string()], vec![(Some("server".to_string()), 0x10004000)])]);
+        // only L16: an address of the server in a file its units do not list
+        let errs: Vec<String> = sc.parts.iter().flat_map(|p| p.errors.iter()).chain(sc.own_errors.iter()).map(|e| format!("{}:{} {} {}", e.0, e.1, e.2, e.3)).collect();
+        assert_eq!(errs, ["src/ai.c:2 L16 ai_Shared: its address comment lists server, whose units do not list src/ai.c"]);
+        let plan = |t: &str, declared: Option<&[String]>| crate::plan::units(&root, &sc, t, "exe", &HashMap::new(), declared).unwrap();
+        let declared: Vec<String> = ["src/srv/ai.c", "src/gs.c", "src/cm.c"].iter().map(|s| s.to_string()).collect();
+        let srv = plan("server", Some(&declared));
+        let rows = |us: &[crate::plan::Tu]| us.iter().map(|u| (u.unit.clone(), u.file.clone(), u.functions.clone(), u.order)).collect::<Vec<_>>();
+        let s = |x: &str| x.to_string();
+        assert_eq!(rows(&srv), [(s("ai"), s("src/srv/ai.c"), vec![(Some(0x10001000), s("ai_Think"))], Some(0)),
+                                (s("gs"), s("src/gs.c"), vec![(None, s("gs_Step"))], Some(1)),
+                                (s("cm"), s("src/cm.c"), vec![(Some(0x10002000), s("cm_Run"))], Some(2))]);
+        // the exe: its address comments, a unit of data only among them (tab)
+        let exe = plan("exe", None);
+        assert_eq!(rows(&exe), [(s("ai"), s("src/ai.c"), vec![(Some(0x401000), s("ai_Think"))], None),
+                                (s("cm"), s("src/cm.c"), vec![(Some(0x401200), s("cm_Run")), (Some(0x401300), s("cm_Exe"))], None),
+                                (s("gs"), s("src/gs.c"), vec![(Some(0x401100), s("gs_Step"))], None), (s("tab"), s("src/tab.c"), vec![], None)]);
+        // the per-target fact: what the server's view of its units defines without a server address
+        let mapped: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let un = crate::link::unaddressed(&sc, &srv, "server", "exe", &mapped);
+        assert_eq!(un, [crate::link::Unaddressed { unit: s("gs"), file: s("src/gs.c"), functions: vec![s("gs_Step")], data: vec![s("gs_Exe")] }]);
+        assert!(crate::link::unaddressed(&sc, &srv, "server", "exe", &[s("gs_Exe")].into_iter().collect())[0].data.is_empty());
+        assert!(crate::link::unaddressed(&sc, &exe, "exe", "exe", &mapped).is_empty());
+        // the units the server's image holds, in its order: gs's data lies after ai's, before cm's
+        let image = crate::link::image_units(&sc, "server", "exe");
+        assert_eq!(image, [(s("src/srv/ai.c"), "code", 0x10001000), (s("src/gs.c"), "data", 0x10003000), (s("src/cm.c"), "code", 0x10002000),
+                           (s("src/ai.c"), "data", 0x10005000)]);
+    }
+
+    /// The scan's time on a tree named by DCP_PERF_ROOT (a copy of a project's src/ and include/ with its
+    /// decompanion.toml): cold, warm in the process (the memo), a fresh memo over the kept pieces and models.
+    #[test]
+    #[ignore]
+    fn perf_scan() {
+        let Ok(root) = std::env::var("DCP_PERF_ROOT") else { return };
+        let t = std::time::Instant::now();
+        let a = scan(&root, Some("h")).unwrap();
+        let cold = t.elapsed();
+        let t = std::time::Instant::now();
+        let _ = scan(&root, Some("h")).unwrap();
+        let warm = t.elapsed();
+        SCANS.with(|c| c.borrow_mut().clear());
+        let t = std::time::Instant::now();
+        let _ = scan(&root, Some("h2")).unwrap();
+        let rescan = t.elapsed();
+        eprintln!("files={} functions={} cold={cold:?} warm={warm:?} rescan(kept pieces)={rescan:?}", a.files, a.functions().count());
     }
 
     #[test]

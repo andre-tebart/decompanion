@@ -1161,10 +1161,10 @@ type Addrs = Vec<(Option<String>, i64)>;
 /// srcscan's items L.src reads: every function, datum, view, error of the scan.
 #[derive(Default, Clone)]
 pub(crate) struct ScanItems {
-    // file, line, comment line, end line, unit, name, static, addrs, what
-    pub(crate) fns: Vec<(String, i64, i64, i64, String, String, bool, Addrs, String)>,
-    // file, line, unit, name, kind, static, addrs
-    pub(crate) datas: Vec<(String, i64, String, String, String, bool, Addrs, i64, bool)>, // .., the type's size (0: unknown), tentative
+    // file, line, comment line, end line, unit, name, static, addrs, what, the targets whose view holds it (empty: every one)
+    pub(crate) fns: Vec<(String, i64, i64, i64, String, String, bool, Addrs, String, Vec<String>)>,
+    // file, line, unit, name, kind, static, addrs, the type's size (0: unknown), tentative, the targets whose view holds it
+    pub(crate) datas: Vec<(String, i64, String, String, String, bool, Addrs, i64, bool, Vec<String>)>,
     // file, line, unit, name, container, offset, alias, addrs
     pub(crate) views: Vec<(String, i64, String, String, String, i64, bool, Addrs)>,
     // check, file, line, message
@@ -1221,10 +1221,12 @@ pub fn l_src(ctx: &Ctx, _db: &Connection, out: &mut Out) -> Result<()> {
         }
     };
     let decl = |out: &mut Out, a: i64, kind: &str, v: serde_json::Value, by: &str, reason: &str| out.declared(a, a + 1, kind, v, by, reason);
-    for (file, line, cline, end, unit, name, stat, addrs, what) in &sc.fns {
+    // a definition is the current target's when its view of the file holds it (L16 names an address comment of a
+    // target that does not): one name may be defined once per target, in different files
+    for (file, line, cline, end, unit, name, stat, addrs, what, ts) in &sc.fns {
         let by = format!("src:{file}:{cline}");
         unknown_prefix(out, addrs, &by);
-        let Some(a) = address_for(addrs, cur, &default) else { continue };
+        let Some(a) = address_for(addrs, cur, &default).filter(|_| crate::srcscan::held_by(ts, cur)) else { continue };
         if !code.iter().any(|&(lo, hi)| lo <= a && a < hi) {
             let at = if in_image(a) { a } else { base };
             err(out, "L.src", at, format!("{file}: function {name} at {:#x}, outside every code section", a), &by, "");
@@ -1238,10 +1240,10 @@ pub fn l_src(ctx: &Ctx, _db: &Connection, out: &mut Out) -> Result<()> {
         decl(out, a, "name", serde_json::json!({"name": name, "origin": "source"}), &by, reason);
         decl(out, a, "start", serde_json::json!({"skind": "func", "how": "source"}), &by, reason);
     }
-    for (file, line, unit, name, kind, stat, addrs, size, tentative) in &sc.datas {
+    for (file, line, unit, name, kind, stat, addrs, size, tentative, ts) in &sc.datas {
         let by = format!("src:{file}:{line}");
         unknown_prefix(out, addrs, &by);
-        let Some(a) = address_for(addrs, cur, &default) else { continue };
+        let Some(a) = address_for(addrs, cur, &default).filter(|_| crate::srcscan::held_by(ts, cur)) else { continue };
         if !in_image(a) {
             err(out, "L.src", base, format!("{file}:{line}: {name} at {:#x}, outside the image", a), &by, "");
             continue;

@@ -416,7 +416,7 @@ fn included_already(text: &str, headers: &[String]) -> Vec<String> {
 fn phi_breaks(x: &Texts, rel: &str, old: &str, new: &str) -> Result<Vec<String>, String> {
     let scan = |text: &str| {
         let m = x.model_of(rel, text).unwrap_or_else(|| x.model_alone(rel, text));
-        crate::srcscan::scan_file_rs(rel, text, &m, &[]).map_err(|e| e.to_string())
+        crate::srcscan::scan_file_rs(rel, text, x.front.is_unit(rel), &m, &[]).map_err(|e| e.to_string())
     };
     let (a, b) = (scan(old)?, scan(new)?);
     let mut out = vec![];
@@ -646,7 +646,7 @@ fn trial(x: &Ctx, unit: &str, headers: &[String], drop: &BTreeMap<i64, HashSet<S
     let (rb, rn) = (format!("{dir}/{unit}.base.c"), format!("{dir}/{unit}.trial.c"));
     std::fs::write(native_path(&format!("{}/{rb}", x.root)), crate::edit::encode(&old)).map_err(|e| e.to_string())?;
     std::fs::write(native_path(&format!("{}/{rn}", x.root)), crate::edit::encode(&new)).map_err(|e| e.to_string())?;
-    let args = x.front.args(&[frontend::target_macro(&p.target_name)]);
+    let args = x.front.args(&frontend::target_defines(&p.target));
     let tools = crate::vc6::Tools::of(p);
     let root = x.root.as_str();
     let clang = |rel: &str, text: &str| -> Result<Vec<Dg>, String> {

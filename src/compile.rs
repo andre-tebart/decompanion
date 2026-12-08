@@ -817,7 +817,7 @@ mod tests {
         let root = d.to_string_lossy().into_owned();
         fsmemo::new_epoch();
         let src_hash = fsmemo::sha256(&native_path(&format!("{root}/src/he.c"))).unwrap();
-        let a = Tu { target: "exe".into(), unit: "he".into(), file: "src/he.c".into(), functions: vec![], file_name: None, src_hash };
+        let a = Tu { target: "exe".into(), unit: "he".into(), file: "src/he.c".into(), functions: vec![], file_name: None, src_hash, order: None };
         let files = Some(vec![native_path(&format!("{root}/include/main.h")), native_path(&format!("{root}/include/cm.h"))]);
         let memo = Memo::default();
         let before = memo.set(files.as_ref().unwrap());

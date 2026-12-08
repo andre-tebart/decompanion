@@ -376,13 +376,21 @@ pub(crate) fn view(r: &ScanRef) -> Result<ScanView> {
 }
 
 pub(crate) type FnRow = ((String, i64, String, String, Addrs, bool, String), (i64, bool, i64, Vec<String>));
-pub(crate) type DataRow = (String, i64, String, String, String, Addrs, bool, bool, i64, bool); // .., static, the type's size (0: unknown), tentative
+// .., static, the type's size (0: unknown), tentative, the targets whose view holds it (empty: one unnamed view)
+pub(crate) type DataRow = (String, i64, String, String, String, Addrs, bool, bool, i64, bool, Vec<String>);
+
+/// Whether a row's definition is one of the target's: the targets whose views hold it (empty: the one unnamed view,
+/// every target's) name it.
+pub(crate) fn held_by(ts: &[String], target: &str) -> bool {
+    ts.is_empty() || ts.iter().any(|t| t == target)
+}
 pub(crate) type ViewRow = (String, i64, String, String, String, u64, Addrs, bool);
 pub(crate) type ErrRow = (String, i64, String, String);
 
-/// Whether a unit file's functions make it no unit: none has an address (for any target) and none is unlinked.
-fn yields_no_unit(functions: &[FnRow]) -> bool {
-    !functions.iter().any(|f| !f.0 .4.is_empty() || f.0 .5)
+/// Whether a unit file's definitions make it no unit: no function has an address (for any target) or is unlinked, and
+/// no datum it defines has an address (a unit of data only is a unit).
+fn yields_no_unit(functions: &[FnRow], data: &[DataRow]) -> bool {
+    !functions.iter().any(|f| !f.0 .4.is_empty() || f.0 .5) && !data.iter().any(|d| d.4 == "def" && !d.5.is_empty())
 }
 
 /// One file's part of the scan: the rows of srcscan's dataclasses (functions, data, ptrcasts, views, errors,
@@ -404,17 +412,17 @@ pub(crate) struct FilePart {
 }
 
 /// scan_file of a model: views as (target or None, its model of the file); none: the model is the only view.
-pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(Option<String>, &FileModel)]) -> Result<FilePart> {
+/// `is_unit`: the file is a unit file (src/<unit>.c, or a file a target's `units` names).
+pub(crate) fn scan_file_rs(rel: &str, text: &str, is_unit: bool, model: &FileModel, views: &[(Option<String>, &FileModel)]) -> Result<FilePart> {
     let sf = Src::new(text, &model.comments, &model.strings);
     let defines: Vec<(String, bool, i64, usize, usize)> =
         model.defines.iter().map(|(n, fl, l, c, el, ec)| { let s = sf.offset(*l, *c); (n.clone(), *fl, *l, s, sf.offset(*el, *ec)) }).collect();
     let unit = std::path::Path::new(rel).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let in_src = rel.starts_with("src/");
-    let is_unit = in_src && rel.ends_with(".c") && !rel[4..].contains('/');
     let mut errors: Vec<ErrRow> = vec![];
     let err = |errors: &mut Vec<ErrRow>, line: i64, check: &str, msg: String| errors.push((rel.to_string(), line, check.to_string(), msg));
     if in_src && rel.ends_with(".c") && !is_unit {
-        err(&mut errors, 1, "L.src", format!("unexpected source file {rel}: a unit is one file, src/<unit>.c"));
+        err(&mut errors, 1, "L.src", format!("unexpected source file {rel}: a unit is one file, src/<unit>.c or a file a target's units name"));
     }
     // the definitions of every target's view of the file, with the targets that hold each
     let mut defs: BTreeMap<Lc, (String, bool, Option<Lc>, Vec<String>)> = BTreeMap::new();
@@ -460,22 +468,32 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(O
         functions.push(((rel.to_string(), line, unit.clone(), fname, addrs, unlinked, what),
                         (sf.line_of(sf.comments[k].0), fstatic, end.map(|e| e.0).unwrap_or(0), ts)));
     }
-    // the data declarators, one address comment per statement (Source.model_data)
-    let vars = &model.vars;
-    let mut stmts: Vec<(Lc, Vec<&(i64, i64, i64, i64, String, String, bool, i64)>)> = vec![];
+    // the data declarators of every target's view of the file (a branch of `#if` one target compiles holds its own
+    // definitions), with the targets that hold each; one address comment per statement (Source.model_data)
+    type Var = (i64, i64, i64, i64, String, String, bool, i64);
+    let mut vars: BTreeMap<(i64, i64, i64, i64, String), (&Var, Vec<String>)> = BTreeMap::new();
+    for (t, m) in &views {
+        for v in &m.vars {
+            let e = vars.entry((v.0, v.1, v.2, v.3, v.4.clone())).or_insert((v, vec![]));
+            if let Some(t) = t {
+                e.1.push(t.clone());
+            }
+        }
+    }
+    let mut stmts: Vec<(Lc, Vec<(&Var, &Vec<String>)>)> = vec![];
     let mut at: HashMap<Lc, usize> = HashMap::new();
-    for v in vars {
+    for (v, ts) in vars.values() {
         match at.get(&(v.0, v.1)) {
-            Some(&i) => stmts[i].1.push(v),
+            Some(&i) => stmts[i].1.push((v, ts)),
             None => {
                 at.insert((v.0, v.1), stmts.len());
-                stmts.push(((v.0, v.1), vec![v]));
+                stmts.push(((v.0, v.1), vec![(v, ts)]));
             }
         }
     }
     // a declarator's initialiser: a `=` between its name and its end (clang's Decl::V; its init flag also counts an
     // array's bound)
-    let inits: HashMap<(&str, Lc), bool> = model.decls.iter().filter_map(|d| match d {
+    let inits: HashMap<(&str, Lc), bool> = views.iter().flat_map(|(_, m)| m.decls.iter()).filter_map(|d| match d {
         crate::clang::Decl::V(n, _, ws, np, e, _, _, _) => {
             let t = sf.code.get(sf.offset(np.0, np.1)..sf.offset(e.0, e.1)).unwrap_or("=");
             Some(((n.as_str(), *ws), t.contains('=')))
@@ -485,7 +503,7 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(O
     let mut data: Vec<DataRow> = vec![];
     for ((line, col), ds) in &stmts {
         let s = sf.offset(*line, *col);
-        let e = ds.iter().map(|d| sf.offset(d.2, d.3)).max().unwrap_or(s);
+        let e = ds.iter().map(|d| sf.offset(d.0 .2, d.0 .3)).max().unwrap_or(s);
         let mut j = e;
         while let Some(c) = sf.char_at(&sf.code, j).filter(|&c| is_space(c)) {
             j += c.len_utf8();
@@ -495,9 +513,9 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(O
         // a tentative definition: no initialiser, not static, no alignment of its own (a GAPDATA block); C's common
         // model, so two units may each hold one of the same object (LINK merges them)
         let aligned = sf.code.get(s..i).is_some_and(|t| t.contains("GAPDATA") || t.contains("__declspec"));
-        for (k, d) in ds.iter().enumerate() {
+        for (k, (d, ts)) in ds.iter().enumerate() {
             let tentative = d.5 == "def" && !d.6 && !aligned && inits.get(&(d.4.as_str(), (d.0, d.1))) == Some(&false);
-            data.push((rel.to_string(), sf.line_of(s), unit.clone(), d.4.clone(), d.5.clone(), per[k].clone(), unlinked, d.6, d.7, tentative));
+            data.push((rel.to_string(), sf.line_of(s), unit.clone(), d.4.clone(), d.5.clone(), per[k].clone(), unlinked, d.6, d.7, tentative, (*ts).clone()));
         }
     }
     // the integer literals cast to a pointer type: the front end's in code, PTR_CAST over the macros' bodies
@@ -585,7 +603,7 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(O
     // a unit file with code but no addressed function, and no function the scan names as missing its address comment:
     // the scan could not read it as a unit (a head alone, as `dcp unit new` writes it, is a unit waiting for its functions)
     let has_code = || sf.code.lines().any(|l| !matches!(trim_space(l).chars().next(), None | Some('#')));
-    let no_unit = (is_unit && yields_no_unit(&functions) && !errors.iter().any(|e| e.2 == "L.src") && has_code()).then(|| {
+    let no_unit = (is_unit && yields_no_unit(&functions, &data) && !errors.iter().any(|e| e.2 == "L.src") && has_code()).then(|| {
         format!("{rel}: no addressed function found (scan: no function with an address comment or unlinked, code outside every function): the file is no unit")
     });
     if let Some(m) = &no_unit {
@@ -599,8 +617,8 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(O
         ptrcasts: ptrcasts.iter().map(|x| (x.0.clone(), x.1, x.2.clone(), format!("{:x}", x.3))).collect(),
         data: data.iter().map(|d| (d.0.clone(), d.1, d.4.clone(), d.3.clone(), ad(&d.5))).collect(),
         items: crate::layout::ScanItems {
-            fns: functions.iter().map(|(a, b)| (a.0.clone(), a.1, b.0, b.2, a.2.clone(), a.3.clone(), b.1, ad(&a.4), a.6.clone())).collect(),
-            datas: data.iter().map(|d| (d.0.clone(), d.1, d.2.clone(), d.3.clone(), d.4.clone(), d.7, ad(&d.5), d.8, d.9)).collect(),
+            fns: functions.iter().map(|(a, b)| (a.0.clone(), a.1, b.0, b.2, a.2.clone(), a.3.clone(), b.1, ad(&a.4), a.6.clone(), b.3.clone())).collect(),
+            datas: data.iter().map(|d| (d.0.clone(), d.1, d.2.clone(), d.3.clone(), d.4.clone(), d.7, ad(&d.5), d.8, d.9, d.10.clone())).collect(),
             views: vrows.iter().map(|v| (v.0.clone(), v.1, v.2.clone(), v.3.clone(), v.4.clone(), v.5 as i64, v.7, ad(&v.6))).collect(),
             errors: errors.iter().map(|e| (e.2.clone(), e.0.clone(), e.1, e.3.clone())).collect(),
         },
@@ -638,7 +656,7 @@ pub(crate) mod tests {
         let path = crate::project::native_path(&format!("{r}/{rel}"));
         let m = crate::frontend::parse_model(&r, &path, &front.args(&[]), text, false).unwrap();
         let model = m.files.into_iter().find(|(x, _)| x == rel).map(|x| x.1).unwrap_or_default();
-        Some(scan_file_rs(rel, text, &model, &[]).unwrap())
+        Some(scan_file_rs(rel, text, crate::frontend::is_unit_file(rel), &model, &[]).unwrap())
     }
 
     #[test]

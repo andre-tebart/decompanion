@@ -353,9 +353,39 @@ path = "{game}/server/server.dll"
   ```
   server:0x10001000 boundary start tu=adler32 -- ...
   ```
-- A unit is a unit of every target one of its functions has an address of. It is compiled once per target, with
-  `DCP_TARGET_<name>` defined, so code that differs between the binaries goes under `#if`. A function without an
-  address of a target is not linked into that target.
+- How the original was structured is the client's to decide; dcp prescribes none of it. A target may compile a file
+  shared with another target (with `#if` on the targets' macros where the binaries differ, or whole), a file of its
+  own, its own trimmed copy of another target's file (`src/srv/ai.c` beside `src/ai.c`, both defining `ai_Think`), a
+  unit of data only, or any mix. A name is unique per target, not per tree: a definition belongs to the targets whose
+  units hold its file and whose view of the file (its `#if`) holds it.
+- A target declares its units, source files in its link order, and the macros its compiles define besides
+  `DCP_TARGET_<name>`:
+
+  ```toml
+  [[target]]
+  name = "server"
+  ...
+  units = ["src/adler32.c", "src/srv/ai.c", "src/gs.c", "src/net.c"]
+  defines = ["SERVER"]
+  reason.units = "the server's objects in its image's order: ..."
+  reason.defines = "the original's #ifdef SERVER"
+  ```
+
+  Every listed unit is compiled with the target's flags (`cflags`, `[[toolchain.unit]]`) and defines and linked, in
+  that order; LINK's /OPT:REF drops what nothing references. A unit's name is its file's stem, distinct among one
+  target's units. Each target reads each of its files as its compile does: functions, data, address comments and
+  names all come from that target's view. Without `units` a target's units are the files `src/<unit>.c` holding a
+  function or a datum with an address of it, in the order of their least function address: a single-target project,
+  and the default target of most, needs no declaration.
+- `dcp --target NAME link` notes the `units = [...]` line the image proposes (the units whose code or data the image
+  holds, by the address comments, in its order, each with its evidence: `code` at its first function, `data` for a
+  unit of data only), a declared unit the image shows no trace of, and a unit the image holds that the declaration
+  does not name.
+- The per-target fact: `dcp link` lists, per unit, the functions and data the target's view of its units defines
+  that the target's image has no address of (`unaddressed`; a datum another declaration maps is not counted). It is
+  the measure of what the target's compile holds beyond its image; after a link, `kept` lists those functions the
+  link holds (something of ours references them: code the image does not have, a fault `dcp check` names), and
+  `dropped` the functions with an address that /OPT:REF discarded.
 - `dcp --target NAME layout shared` finds the functions of the sources that the target holds byte for byte (by the
   objects the default target was built from) and, with `--write`, adds their `NAME:0xADDR` addresses: the start of a
   second target's layout.

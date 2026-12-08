@@ -1,18 +1,23 @@
-//! The translation units of a target (the compile's plan): one source file per unit,
-//! `src/<unit>.c`, compiled as it stands.
+//! The translation units of a target (the compile's plan): one source file per unit, compiled as it stands.
 //!
-//! A unit is a translation unit of a target when it holds a function with an address of that target. A unit none of
-//! whose functions has an address of any target is one of every target when it holds an unlinked function, or code
-//! at all (ill-formed, the scan's L.src; it is still compiled, so the build shows it). A head alone (`dcp unit new`)
-//! is no unit yet.
+//! A target that declares `units` (decompanion.toml: source files, "src/NAME.c" or any file under src/) has exactly
+//! those, in the declared order, which is its link order: a shared file, a file of this target only, a target's own
+//! copy of another target's file (src/srv/ai.c beside src/ai.c), a unit of data only. dcp prescribes none of these
+//! structures. A unit's name is its file's stem, distinct among one target's units.
 //!
-//! A unit is shared when its functions have addresses of several targets. A function of it without an address of
-//! one of them is not linked into that target (the linker dropped it there, or the target's `#if` leaves it out):
-//! the target's compile may define it, and it is listed with no address, as an unlinked function is.
+//! Without the declaration a target's units are the files src/<unit>.c that hold a function or a datum with an
+//! address of that target, in the order of their least function address (link.rs). A unit file none of whose
+//! definitions has an address of any target is one of every target when it holds an unlinked function, or code at
+//! all (ill-formed, the scan's L.src; it is still compiled, so the build shows it). A head alone (`dcp unit new`) is
+//! no unit yet.
+//!
+//! A unit's functions are those the target's view of the file holds (its `#if` on the target's macros chooses); one
+//! without an address of the target is listed with no address, as an unlinked function is: code the target's
+//! compile holds and its image does not (link.rs unaddressed; /OPT:REF drops it unless something references it).
 //!
 //! The flags of a unit: the target's declared cflags, then the cflags of the first [[toolchain.unit]] whose glob
-//! matches the unit name (and whose `targets`, when given, list the target), then the target's define
-//! (`/DDCP_TARGET_<name>`).
+//! matches the unit name (and whose `targets`, when given, list the target), then the target's defines
+//! (`/DDCP_TARGET_<name>`, then its declared `defines`).
 //!
 //! `__FILE__` and `__LINE__`: the file carries the original's `#line 1 "<path>"` and its `#line N` pins itself; the
 //! compiler reports a diagnostic at the name and line the directives give; `locate` maps it back to the file's
@@ -31,10 +36,12 @@ use std::rc::Rc;
 pub struct Tu {
     pub target: String,
     pub unit: String,
-    pub file: String,                             // src/<unit>.c, project-relative posix
+    pub file: String,                             // src/<unit>.c (or the declared file), project-relative posix
     pub functions: Vec<(Option<i64>, String)>,    // (address, None for one not linked into the target; name) in text order
     pub file_name: Option<String>,                // the declared original file name
     pub src_hash: String,
+    /// the unit's place in the target's declared `units` (its link order); None without the declaration
+    pub order: Option<usize>,
 }
 
 impl Tu {
@@ -61,32 +68,63 @@ fn address_for(addrs: &[(Option<String>, u64)], target: &str, default: &str) -> 
     addrs.iter().find(|(t, _)| t.as_deref().unwrap_or(default) == target).map(|x| x.1 as i64)
 }
 
-/// The translation units of one target, in unit name order, planned from the file list: every `src/<unit>.c` with a
-/// function addressed for the target, and every one without a function addressed for any target that holds an
-/// unlinked function or code at all (ill-formed, L.src), so its compile shows what is wrong instead of its row going.
-pub fn units(root: &str, scan: &frontend::Scan, target: &str, default: &str, names: &HashMap<String, String>) -> Result<Vec<Tu>, String> {
+/// The functions of a unit file the target's view holds, in text order: (its address of the target, None for one
+/// without; name). Without `all`, one with no address of any target and not unlinked is left out (the scan's L.src
+/// names it).
+fn functions_of(part: &crate::srcscan::FilePart, target: &str, default: &str, all: bool) -> Vec<(Option<i64>, String)> {
+    let mut fs: Vec<&crate::srcscan::FnRow> = part.functions.iter().filter(|f| crate::srcscan::held_by(&f.1 .3, target)).collect();
+    fs.sort_by_key(|f| f.0 .1);
+    fs.iter().filter_map(|f| {
+        let a = address_for(&f.0 .4, target, default);
+        (all || a.is_some() || f.0 .5 || !f.0 .4.is_empty()).then(|| (a, f.0 .3.clone()))
+    }).collect()
+}
+
+/// The translation units of one target. With `declared` (the target's `units`), those files in that order, each
+/// with the functions the target's view of it holds; a file the scan does not hold is an error. Without it, in unit
+/// name order, planned from the file list: every `src/<unit>.c` with a function or a datum addressed for the target,
+/// and every one without a definition addressed for any target that holds an unlinked function or code at all
+/// (ill-formed, L.src), so its compile shows what is wrong instead of its row going.
+pub fn units(root: &str, scan: &frontend::Scan, target: &str, default: &str, names: &HashMap<String, String>, declared: Option<&[String]>)
+             -> Result<Vec<Tu>, String> {
     let by_file: BTreeMap<&str, &crate::srcscan::FilePart> = scan.parts.iter().map(|p| (p.rel.as_str(), &**p)).collect();
+    let tu = |rel: &str, unit: &str, functions: Vec<(Option<i64>, String)>, order: Option<usize>| -> Result<Tu, String> {
+        let path = native_path(&format!("{root}/{rel}"));
+        let src_hash = fsmemo::sha256(&path).map_err(|e| format!("{path}: {e}"))?;
+        Ok(Tu { target: target.into(), unit: unit.into(), file: rel.into(), functions, file_name: names.get(unit).cloned(), src_hash, order })
+    };
     let mut out = vec![];
+    if let Some(files) = declared {
+        for (k, rel) in files.iter().enumerate() {
+            let Some(part) = by_file.get(rel.as_str()) else {
+                return Err(format!("target {target}: units names {rel}, which does not exist (a source file under src/)"));
+            };
+            out.push(tu(rel, crate::project::unit_stem(rel), functions_of(part, target, default, true), Some(k))?);
+        }
+        return Ok(out);
+    }
     for (rel, part) in by_file {
         let Some(unit) = rel.strip_prefix("src/").and_then(|r| r.strip_suffix(".c")).filter(|u| !u.contains('/')) else { continue };
-        let mut fs: Vec<&crate::srcscan::FnRow> = part.functions.iter().collect();
-        fs.sort_by_key(|f| f.0 .1);
         // a function addressed for another target only, which this target's compile holds (no `#if` leaves it out),
         // is in the list without an address: not linked into this target
-        let fns: Vec<(Option<i64>, String)> = fs.iter().filter_map(|f| {
-            let a = address_for(&f.0 .4, target, default);
-            let held = f.1 .3.is_empty() || f.1 .3.iter().any(|t| t == target);
-            (a.is_some() || f.0 .5 || (!f.0 .4.is_empty() && held)).then(|| (a, f.0 .3.clone()))
-        }).collect();
-        let addressed_anywhere = fs.iter().any(|f| !f.0 .4.is_empty());
-        let of_target = if addressed_anywhere { fns.iter().any(|f| f.0.is_some()) } else { !fns.is_empty() || part.no_unit.is_some() };
+        let fns = functions_of(part, target, default, false);
+        let data = || part.data.iter().filter(|d| d.4 == "def" && crate::srcscan::held_by(&d.10, target));
+        let addressed_anywhere = part.functions.iter().any(|f| !f.0 .4.is_empty()) || data().any(|d| !d.5.is_empty());
+        let of_target = if addressed_anywhere {
+            fns.iter().any(|f| f.0.is_some()) || data().any(|d| address_for(&d.5, target, default).is_some())
+        } else {
+            !fns.is_empty() || part.no_unit.is_some()
+        };
         if of_target {
-            let path = native_path(&format!("{root}/{rel}"));
-            let src_hash = fsmemo::sha256(&path).map_err(|e| format!("{path}: {e}"))?;
-            out.push(Tu { target: target.into(), unit: unit.into(), file: rel.into(), functions: fns, file_name: names.get(unit).cloned(), src_hash });
+            out.push(tu(rel, unit, fns, None)?);
         }
     }
     Ok(out)
+}
+
+/// The file of a unit of the target: its declared file, else src/<unit>.c.
+pub fn unit_file(p: &Project, unit: &str) -> String {
+    p.target.units.iter().flatten().find(|f| crate::project::unit_stem(f) == unit).cloned().unwrap_or_else(|| format!("src/{unit}.c"))
 }
 
 thread_local! {
@@ -106,7 +144,7 @@ pub fn plan(p: &Project) -> Result<Rc<Vec<Tu>>, String> {
     let targets: Vec<String> = p.targets.iter().map(|t| t.name.clone()).collect();
     let (decls, _) = crate::decl::load(&crate::decl::files(&root), &root, &targets);
     let names = unit_files(&decls, &p.target_name, &targets[0]);
-    let out = Rc::new(units(&root, &scan, &p.target_name, &targets[0], &names)?);
+    let out = Rc::new(units(&root, &scan, &p.target_name, &targets[0], &names, p.target.units.as_deref())?);
     PLANS.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() > 2 {
@@ -146,10 +184,11 @@ pub fn flags_for(p: &Project, target: &str, unit: &str) -> Result<(Vec<String>, 
     Ok((flags, None))
 }
 
-/// The flags a unit compiles with: flags_for's and the target's define.
+/// The flags a unit compiles with: flags_for's and the target's defines (DCP_TARGET_<name>, its declared `defines`).
 pub fn compile_flags(p: &Project, target: &str, unit: &str) -> Result<Vec<String>, String> {
     let mut f = flags_for(p, target, unit)?.0;
-    f.push(format!("/D{}", frontend::target_macro(target)));
+    let t = p.target_named(target)?;
+    f.extend(frontend::target_defines(t).iter().map(|d| format!("/D{d}")));
     Ok(f)
 }
 
@@ -200,7 +239,7 @@ fn rows(units: &[Tu]) -> Vec<TuRow> {
 /// The translation units of one target of a scan (tu.units).
 #[cfg(test)]
 pub fn plan_scan_units(root: &str, scan: &frontend::Scan, target: &str, default: &str, names: Option<HashMap<String, String>>) -> Result<Vec<TuRow>> {
-    Ok(rows(&units(&native_path(root), scan, target, default, &names.unwrap_or_default()).map_err(crate::error::Error::runtime)?))
+    Ok(rows(&units(&native_path(root), scan, target, default, &names.unwrap_or_default(), None).map_err(crate::error::Error::runtime)?))
 }
 
 #[cfg(test)]
