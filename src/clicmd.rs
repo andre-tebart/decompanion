@@ -921,7 +921,8 @@ pub fn build_summary(p: &crate::project::Project, compile: (i64, i64, i64, i64),
     let no_unit = no_unit_files(p)?;
     out.extend(no_unit.iter().map(|m| format!("  L.src {m}")));
     // the bug / error findings the session gate fails on (an extern declared unlike its definition: M5), named when
-    // the build makes them, not first at the wrap; the full link's M.layout is `dcp check`'s
+    // the build makes them, not first at the wrap; the full link's M.layout and removed functions follow the link
+    // (link_check_lines)
     let conf = findings(&db, None)?;
     let errs = by_category(conf.iter().filter(|c| c.0 == "bug" || c.0 == "error"));
     if !errs.is_empty() {
@@ -946,6 +947,28 @@ pub fn build_summary(p: &crate::project::Project, compile: (i64, i64, i64, i64),
         out.push(format!("  grades: {}", c.iter().map(|((a, b), v)| format!("{a}+{b}={v}")).collect::<Vec<_>>().join("  ")));
     }
     Ok((out, !bad.is_empty() || !no_unit.is_empty()))
+}
+
+/// The build's lines of the checks of its full link (matchcmd::link_checks): a count line in the style of the errors
+/// line, then the first lines of each. Nothing when both are empty.
+pub fn link_check_lines(layout: &[String], removed: &[String]) -> Vec<String> {
+    if layout.is_empty() && removed.is_empty() {
+        return vec![];
+    }
+    let mut n = vec![];
+    if !layout.is_empty() {
+        n.push(format!("M.layout={}", layout.len()));
+    }
+    if !removed.is_empty() {
+        n.push(format!("removed={}", removed.len()));
+    }
+    let mut out = vec![format!("  link errors={}  {}  (the gate fails on them: dcp check)", layout.len() + removed.len(), n.join(" "))];
+    let all: Vec<&String> = layout.iter().chain(removed).collect();
+    out.extend(all.iter().take(ERRORS_SHOWN).map(|l| format!("    {l}")));
+    if all.len() > ERRORS_SHOWN {
+        out.push(format!("    .. and {} more", all.len() - ERRORS_SHOWN));
+    }
+    out
 }
 
 /// `dcp check`'s findings of one target: the counts line (per category, then per severity), the bug / error lines
@@ -1242,6 +1265,20 @@ pub fn propose_verdict(p: &crate::project::Project, name: &str) -> Result<(Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The build's lines of its link's checks: a count line, the first ERRORS_SHOWN lines; nothing without any.
+    #[test]
+    fn link_check_lines_count_and_cut() {
+        assert!(link_check_lines(&[], &[]).is_empty());
+        let layout: Vec<String> = (0..6).map(|k| format!("M.layout: f{k} addresses a and b")).collect();
+        let removed = vec!["removed: g (src/a.c:3) is linked at 0x10001000".to_string()];
+        let l = link_check_lines(&layout, &removed);
+        assert_eq!(l[0], "  link errors=7  M.layout=6 removed=1  (the gate fails on them: dcp check)");
+        assert_eq!(l[1], "    M.layout: f0 addresses a and b");
+        assert_eq!((l.len(), l.last().unwrap().as_str()), (2 + ERRORS_SHOWN, "    .. and 2 more"));
+        assert_eq!(link_check_lines(&[], &removed), ["  link errors=1  removed=1  (the gate fails on them: dcp check)".to_string(),
+                                                       format!("    {}", removed[0])]);
+    }
 
     #[test]
     fn addresses_and_values() {

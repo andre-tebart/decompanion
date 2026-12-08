@@ -93,6 +93,22 @@ Then the work is layout (`dcp layout units`, `dcp unit new`, `dcp draft ADDR`) a
 `dcp grade`, `dcp asmdiff NAME`, `dcp try`), with `dcp check` as the gate before each commit. `dcp <command> -h`
 describes each command.
 
+`dcp build` ends with the full link when the toolchain is there, and names the gate's errors of the linked image
+in its summary before the `grades:` line, as `dcp check` does: fields of one record (two objects one function
+addresses through one register expression) that the link puts at another distance than the original's (`M.layout`,
+across units and sections too), and functions the original's /OPT:REF removed that ours links (`removed:`):
+
+```
+  link errors=1  M.layout=1  (the gate fails on them: dcp check)
+    M.layout: sv_WeatherFrame addresses sv_SeasonClimate and sv_Weather through one register expression [eax*4 + X]: ...
+```
+
+A byte match is not byte when a reference of ours is a number in the original: an absolute relocation of ours (`and
+esi, offset txt_Keys + 0x181bf`) at a field the original's base-relocation table does not list (without a table: whose
+value lies outside the image) equals the original's number at this layout only. The grade is draft and the site an
+error, `M.addrconst at +0x1c: ours relocates &txt_Keys + 0x181bf (0xffffff at φ's address), the original's field
+holds the number 0xffffff (no base relocation there); the bytes match at this layout only: write the number`.
+
 ## Queries
 
 `dcp functions` has one row per function of the target; its options combine:

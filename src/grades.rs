@@ -127,12 +127,13 @@ fn unit_rows(db: &str) -> Result<Vec<Row>> {
 pub const RISKS: [&str; 3] = ["concrete", "draft", "byte"];
 
 /// A function's difference class from its grade row: `concrete` a function whose grade names a meaning difference (a
-/// reference that differs and does not only cross, a census or an addrnum line), `draft` any other draft, `byte`
+/// reference that differs and does not only cross (an address where the original has a number among them), a census or an
+/// addrnum line), `draft` any other draft, `byte`
 /// one whose code matches (its readability is left).
 pub fn risk(r: &Row) -> &'static str {
     let failing: Vec<&str> = r.get("failing").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
     let meaning = failing.iter().any(|l| {
-        let reference = ["M8 at", "M9 at", "M10 at"].iter().any(|m| l.contains(m)) && !l.contains(crate::refcheck::CROSSED.trim_start()) && !l.contains("open:");
+        let reference = ["M8 at", "M9 at", "M10 at", "M.addrconst at"].iter().any(|m| l.contains(m)) && !l.contains(crate::refcheck::CROSSED.trim_start()) && !l.contains("open:");
         reference || l.starts_with("census:") || l.starts_with("addrnum:")
     });
     match s(r, "code") {

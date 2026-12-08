@@ -600,4 +600,11 @@ fn build_names_a_record_layout_its_object_breaks() {
     unit(&t, "net", &[&head(""), f]);
     let (_, out) = dcp(&t, &["build"]);
     assert!(!out.contains("M.layout"), "{out}");
+    // the second field a common (another section: only the link places it): the build's link names it, not first
+    // dcp check. Only when the fixture links (at efa8f7f tiny.dll's link fails: its exports want an exports_def)
+    unit(&t, "net", &["int climate[1] = {1};  /* 0x10002000 */\nint weather[1];  /* 0x10002004 */\n", f]);
+    let (_, out) = dcp(&t, &["build"]);
+    if out.contains("link=tiny  ok=yes") {
+        assert!(out.contains("link errors=1  M.layout=1  (the gate fails on them: dcp check)") && out.contains("our link at climate+"), "{out}");
+    }
 }

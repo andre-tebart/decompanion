@@ -193,22 +193,51 @@ pub fn map_addresses(text: &str) -> HashMap<String, u32> {
     m
 }
 
+/// One object's groups and its commons.
+type ObjGroups = std::rc::Rc<(Vec<Group>, BTreeSet<String>)>;
+
+thread_local! {
+    // build/obj/<content hash>.obj -> its groups and commons: a compiled object never changes (a new compile is a new
+    // file), so memory holds them by that identity, as lib.rs holds the parsed object (`dcp build` runs the check
+    // after every link; an unchanged object is not decoded again)
+    static GROUPS: std::cell::RefCell<HashMap<String, ObjGroups>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// The groups and commons of the object at `path` (build/obj/<content hash>.obj), decoded once; None for a file
+/// that is missing or no object.
+fn object_groups(path: &str) -> Option<ObjGroups> {
+    if let Some(g) = GROUPS.with(|m| m.borrow().get(path).cloned()) {
+        return Some(g);
+    }
+    let o = crate::object(path).ok()?;
+    let commons = o.0.symbols.iter().filter(|s| s.common()).map(|s| crate::coff::undecorate(&s.name)).collect();
+    let g: ObjGroups = std::rc::Rc::new((groups(&o.0), commons));
+    GROUPS.with(|m| m.borrow_mut().insert(path.to_string(), g.clone()));
+    Some(g)
+}
+
+/// The groups of the linked objects (unit, path), every linked object's commons marked; the memo keeps only these
+/// objects.
+pub fn linked_groups(objects: &[(String, String)]) -> Vec<Group> {
+    let mut gs = vec![];
+    let mut all_commons = BTreeSet::new();
+    for (_, path) in objects {
+        if let Some(g) = object_groups(path) {
+            all_commons.extend(g.1.iter().cloned());
+            gs.extend(g.0.iter().cloned());
+        }
+    }
+    let live: HashSet<&str> = objects.iter().map(|(_, p)| p.as_str()).collect();
+    GROUPS.with(|m| m.borrow_mut().retain(|k, _| live.contains(k.as_str())));
+    mark_commons(&mut gs, &all_commons);
+    gs
+}
+
 /// The check over the linked objects (unit, path) and the link map: the violation lines.
 pub fn run(objects: &[(String, String)], map_path: &str, phi: &Phi) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(map_path) else { return vec![] };
     let map = map_addresses(&text);
-    let mut gs = vec![];
-    let mut all_commons = BTreeSet::new();
-    for (_, path) in objects {
-        if let Ok(data) = std::fs::read(path) {
-            if let Ok(obj) = Obj::parse(&data) {
-                all_commons.extend(obj.symbols.iter().filter(|s| s.common()).map(|s| crate::coff::undecorate(&s.name)));
-                gs.extend(groups(&obj));
-            }
-        }
-    }
-    mark_commons(&mut gs, &all_commons);
-    check(&gs, &map, phi).iter().map(|v| v.line()).collect()
+    check(&linked_groups(objects), &map, phi).iter().map(|v| v.line()).collect()
 }
 
 /// A group's commons are the objects that are commons in any linked object, not only in the function's own: a
@@ -326,5 +355,63 @@ mod tests {
         let gs = groups(&Obj::parse(&crate::coff::testlib::code_obj(&code, &relocs, &syms)).unwrap());
         assert_eq!(gs.len(), 1, "{gs:?}");
         assert_eq!(gs[0].commons.iter().map(|s| s.as_str()).collect::<Vec<_>>(), ["g_a"]);
+    }
+    /// The full link's check at a realistic size (gildegold: ~150 objects, ~1 MB of code, a map of ~20k rows),
+    /// cold and warm: `dcp build` runs it after every link. The groups are decoded once per object (content-hashed
+    /// path); a warm run decodes nothing. Timings print with --nocapture.
+    #[test]
+    fn the_link_check_decodes_an_object_once() {
+        let dir = std::env::temp_dir().join(format!("dcp-layoutcheck-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 150 objects of 40 functions, each 25 stores `mov [eax*4 + g_K], ecx` to 25 of 100 data objects and a ret
+        let (nobj, nfun, nins, ndata) = (150usize, 40usize, 25usize, 100usize);
+        let names: Vec<String> = (0..ndata).map(|k| format!("_g_{k}")).collect();
+        let fnames: Vec<String> = (0..nfun).map(|f| format!("_f{f}")).collect();
+        let mut objects = vec![];
+        for o in 0..nobj {
+            let (mut code, mut relocs) = (vec![], vec![]);
+            let mut syms: Vec<(&str, u32, i16, u8)> = vec![(".text", 0, 1, 3)];
+            for (f, fname) in fnames.iter().enumerate() {
+                syms.push((fname, code.len() as u32, 1, 2));
+                for i in 0..nins {
+                    code.extend([0x89, 0x0c, 0x85]);
+                    relocs.push((code.len() as u32, (1 + nfun + (o + f + i) % ndata) as u32, 6u16));
+                    code.extend([0, 0, 0, 0]);
+                }
+                code.push(0xc3);
+            }
+            syms.extend(names.iter().map(|n| (n.as_str(), 0, 0, 2)));
+            let path = dir.join(format!("{o:03}.obj")).to_string_lossy().into_owned();
+            std::fs::write(&path, crate::coff::testlib::code_obj(&code, &relocs, &syms)).unwrap();
+            objects.push((format!("u{o}"), path));
+        }
+        let mut map = String::new();
+        for k in 0..20_000u32 {
+            map.push_str(&format!(" 0003:{:08x}       _g_{k}                     {:08x}     u.obj
+", k * 4, 0x0060_0000 + k * 4));
+        }
+        let at: Vec<(u32, &str, i64)> = (0..ndata).map(|k| (0x0060_0000 + k as u32 * 4, names[k].trim_start_matches('_'), 4)).collect();
+        let p = phi(&at);
+        let t = std::time::Instant::now();
+        let cold = linked_groups(&objects);
+        let t_cold = t.elapsed();
+        let t = std::time::Instant::now();
+        let warm = linked_groups(&objects);
+        let t_warm = t.elapsed();
+        let t = std::time::Instant::now();
+        let m = map_addresses(&map);
+        let t_map = t.elapsed();
+        let t = std::time::Instant::now();
+        let v = check(&warm, &m, &p);
+        let t_check = t.elapsed();
+        eprintln!("layoutcheck: groups cold {t_cold:?}, warm {t_warm:?}; map {t_map:?}; check {t_check:?} ({} groups, {} violations)", warm.len(), v.len());
+        assert_eq!(cold, warm);
+        assert_eq!(warm.len(), nobj * nfun);
+        assert!(v.is_empty(), "{:?}", v.first());
+        assert_eq!(GROUPS.with(|g| g.borrow().len()), nobj);
+        // the memo keeps the linked objects only
+        linked_groups(&objects[..1]);
+        assert_eq!(GROUPS.with(|g| g.borrow().len()), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

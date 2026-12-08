@@ -664,6 +664,11 @@ fn build(io: &mut Io, sel: &Sel, all_targets: bool, force: bool, units: bool, va
             let r = crate::link::full_link(&p).map_err(Error::runtime)?;
             let (link_lines, _) = crate::matchcmd::link_report_lines(&r);
             io.report("build", &link_lines[..1].iter().map(|l| format!("  {l}")).collect::<Vec<_>>(), None, 0);
+            // the checks of the linked image (the record layout across units and sections, the removed functions
+            // linked): named by the build that made the link, not first by dcp check; in front of the `grades:` totals
+            let (layout, removed) = crate::matchcmd::link_checks(&p, &r)?;
+            let at = lines.iter().rposition(|l| l.starts_with("  grades: ")).unwrap_or(lines.len());
+            lines.splice(at..at, crate::clicmd::link_check_lines(&layout, &removed));
         }
         io.report("build", &lines, None, 0);
         if let Some(v) = &variant {

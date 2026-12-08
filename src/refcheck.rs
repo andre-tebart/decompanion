@@ -28,6 +28,8 @@ pub struct Site {
     pub ins: u32,
     /// the address the original's field refers to, as the field holds it (an addend included)
     pub to: u32,
+    /// the original's field's address (its base relocation, if the image has a table)
+    pub field: u32,
     /// the two instructions are one by the alignment (equal texts, or a byte match); else they are paired by
     /// position in a hunk of equal length
     pub exact: bool,
@@ -305,7 +307,7 @@ pub fn sites_matched(code: &FunctionCode, img: &crate::pe::Image, va: u32) -> Ve
         let to = field_to(r, field, u32::from_le_bytes(b.get(..4)?.try_into().ok()?))?;
         let i = ins.partition_point(|l| l.0 <= field);
         let at = if i > 0 { ins[i - 1].0 } else { field };
-        Some(Site { k, ins: at, to, exact: true, near: vec![] })
+        Some(Site { k, ins: at, to, field, exact: true, near: vec![] })
     }).collect()
 }
 
@@ -377,7 +379,7 @@ pub fn sites_aligned(code: &FunctionCode, img: &crate::pe::Image, va: u32, la: &
                 } else {
                     near.get_or_insert_with(|| lb[j1..j2].iter().filter_map(|l| decode(l, false)).flat_map(|y| fields_of(&y, img)).collect()).clone()
                 };
-                out.push(Site { k, ins: la[i].addr, to, exact, near });
+                out.push(Site { k, ins: la[i].addr, to, field, exact, near });
             }
         }
     }
@@ -396,6 +398,20 @@ pub enum State {
     Datum(String),
     /// φ says nothing about our symbol
     Open,
+    /// our absolute relocation to a named object where the original's field holds a number (M.addrconst): the
+    /// image's base-relocation table has no entry there (true), or, without a table, the value lies outside the
+    /// image (false). Equal bytes are a coincidence of this layout.
+    Constant(bool),
+}
+
+/// Whether the original's absolute field holds a number, not an address: `rebased` the image's base-relocation
+/// table at the field (pe::Image::rebased), else the value against the image's range (one past the end is an
+/// address: `&arr[N]`).
+pub fn holds_number(rebased: Option<bool>, value: u32, base: u32, end: u32) -> Option<bool> {
+    match rebased {
+        Some(b) => (!b).then_some(true),
+        None => (!(base..=end).contains(&value)).then_some(false),
+    }
 }
 
 /// One reference of ours compared with the original's field.
@@ -424,7 +440,7 @@ pub struct Ref {
 impl Ref {
     /// A concrete difference: the experiment fails on it.
     pub fn differs(&self) -> bool {
-        self.state == State::Differs
+        matches!(self.state, State::Differs | State::Constant(_))
     }
 
     /// Our object with the offset into it: `name`, `name+0x10`.
@@ -506,7 +522,14 @@ pub fn check(obj: &Obj, code: &FunctionCode, img: &crate::pe::Image, sites: &[Si
                 let expect = &refs_of.expect[s.k];
                 let named_so = || phi.names_at(a as i64).iter().any(|n| same_symbol(name, n))
                     || img.imports().iter().find(|i| i.slot == a).and_then(|i| i.known_name()).is_some_and(|n| same_symbol(name, n));
-                let state = if expect.is_empty() && named_so() {
+                // an absolute relocation of ours to an object φ places in the image, at a field the original does not
+                // relocate: the original's is a number (`and esi, 0xffffff` against `&txt_Keys + 0x181bf`)
+                let placed = !expect.is_empty() && expect.iter().all(|&e| img.in_image(e as u32));
+                let abs = r.kind_width() == (crate::coff::ABSOLUTE, 4) && obj.symbol_at(r.symbol_index).is_some_and(|y| y.secnum >= 0);
+                let number = (placed && abs && s.exact).then(|| holds_number(img.rebased(s.field), s.to, img.base, img.end())).flatten();
+                let state = if let Some(table) = number {
+                    State::Constant(table)
+                } else if expect.is_empty() && named_so() {
                     // no address of ours, but the original's field is at the address φ names by our symbol under
                     // the decoration (a library function or an import: strupr / _strupr, AIL_startup /
                     // _AIL_startup@0): the same callee, checked by its name
@@ -521,7 +544,8 @@ pub fn check(obj: &Obj, code: &FunctionCode, img: &crate::pe::Image, sites: &[Si
                 if state == State::Same {
                     continue;
                 }
-                (name.clone(), "M8", a, expect.clone(), state, None)
+                let rule = if matches!(state, State::Constant(_)) { "M.addrconst" } else { "M8" };
+                (name.clone(), rule, a, expect.clone(), state, None)
             }
         };
         refs.push(Ref { ins: s.ins, off: *off, ours, rule, theirs, raw: s.to, within, expect, state, bytes });
@@ -634,7 +658,8 @@ impl Check {
         self.refs.iter().filter(|r| matches!(r.state, State::Open | State::Datum(_)))
     }
 
-    /// Whether a literal differs (its bytes): a meaning difference whatever the code does.
+    /// Whether a literal differs (its bytes) or a number of the original's is our address (M.addrconst): a meaning
+    /// difference whatever the code does (no binding of the field makes the two the same program).
     pub fn literal_differs(&self) -> bool {
         self.refs.iter().any(|r| r.differs() && r.rule != "M8")
     }
@@ -661,6 +686,9 @@ impl Check {
     pub fn lines_noted(&self, phi: &Phi, va: u32, unit: Option<&str>, inp: &CensusInput) -> Vec<String> {
         self.firsts().into_iter().map(|r| {
             let mut l = line(r, phi, va, unit);
+            if r.rule == "M.addrconst" {
+                return l;
+            }
             if r.rule != "M8" {
                 l.push_str(CROSSED);
                 return l;
@@ -732,6 +760,16 @@ fn theirs_named(phi: &Phi, r: &Ref) -> String {
 fn line(r: &Ref, phi: &Phi, va: u32, unit: Option<&str>) -> String {
     let at = r.ins - va;
     match (&r.state, &r.bytes) {
+        (State::Constant(table), _) => {
+            let why = if *table { "no base relocation there" } else { "outside the image, which has no base relocations" };
+            let ours = match r.within {
+                0 => format!("&{}", r.ours),
+                n => format!("&{} {} {:#x}", r.ours, if n < 0 { "-" } else { "+" }, n.unsigned_abs()),
+            };
+            let same = if r.expect.iter().any(|&e| (e + r.within) as u32 == r.raw) { "; the bytes match at this layout only" } else { "" };
+            format!("M.addrconst at +{at:#x}: ours relocates {ours} ({} at φ's address), the original's field holds the number {:#x} \
+                     ({why}){same}: write the number", r.ours_addrs(), r.raw)
+        }
         (_, Some((_, have))) => {
             let theirs = if have.is_empty() {
                 "outside the image".to_string()
@@ -959,7 +997,7 @@ pub fn census(inp: &CensusInput, phi: &Phi) -> Vec<CensusDiff> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pe::testpe::{build_with, BASE, DATA, TEXT};
+    use crate::pe::testpe::{build_relocated, build_with, BASE, DATA, TEXT};
     use serde_json::json;
     use std::rc::Rc;
 
@@ -1002,7 +1040,7 @@ mod tests {
         t.extend(1.0f32.to_le_bytes());
         t.extend(2.0f32.to_le_bytes());
         t.resize(0x60, 0xcc);
-        crate::pe::Image::parse(build_with(None, Some(&t))).unwrap()
+        crate::pe::Image::parse(build_relocated(&t, &[TEXT + 1, TEXT + 7, TEXT + 13, TEXT + 18])).unwrap()
     }
 
     /// φ: g_a and g_b at their addresses (address comments), and these names; g_c has none.
@@ -1049,7 +1087,7 @@ mod tests {
         let refs = Refs::new(&obj, &code, &p);
         // the same calls; the alignment paired our first call with the original's second
         let img = theirs(A, B);
-        let sites = vec![Site { k: 0, ins: VA, to: B, exact: true, near: vec![] }, Site { k: 1, ins: VA + 7, to: B, exact: true, near: vec![] }];
+        let sites = vec![Site { k: 0, ins: VA, to: B, field: VA + 1, exact: true, near: vec![] }, Site { k: 1, ins: VA + 7, to: B, field: VA + 8, exact: true, near: vec![] }];
         let c = check(&obj, &code, &img, &sites, &refs, &p);
         assert_eq!(c.differs().count(), 1);
         assert_eq!(c.settle_calls(&obj, &code, &refs, &img.read(VA, 13), VA).differs().count(), 0);
@@ -1224,7 +1262,7 @@ mod tests {
         t.extend((A + 4).to_le_bytes());
         t.push(0xc3);
         t.resize(0x60, 0xcc);
-        let img = crate::pe::Image::parse(build_with(None, Some(&t))).unwrap();
+        let img = crate::pe::Image::parse(build_relocated(&t, &[TEXT + 1, TEXT + 7])).unwrap();
         let v = json!({"name": "g_t", "origin": "source", "size": 0x40});
         let p = Phi::new(&[Rc::new(crate::store::Claim { id: 1, rule: Rc::from("L.src"), lo: A as i64, hi: A as i64 + 1, text: String::new(), value: v,
                                                          support: crate::store::DECLARED, by: "t".into(), reason: None })], &[]);
@@ -1253,5 +1291,42 @@ mod tests {
         assert_eq!(refs.numeric, [Numeric { off: 1, name: "g_a".into(), within: 0x10, mn: "and" }]);
         assert!(refs.numeric[0].line(&[A as i64]).starts_with(&format!("M.addrnum at +0x1: `and` with &g_a + 0x10 ({:#x} at the original's layout)", A + 0x10)),
                 "{}", refs.numeric[0].line(&[A as i64]));
+    }
+    /// `mov eax, offset g_a + 0x10` against an original whose field holds the same value: an address when the image
+    /// relocates the field, a number (M.addrconst, the grade draft) when it does not; `mov eax, fs:[__except_list]`
+    /// (an absolute symbol: no base relocation in any link) is no such reference.
+    #[test]
+    fn our_address_where_the_original_has_a_number_is_a_difference() {
+        let code = [0xb8u8, 0x10, 0, 0, 0, 0x64, 0xa1, 0, 0, 0, 0, 0xc3];
+        let relocs = [(1u32, 2u32, 6u16), (7, 3, 6)];
+        let syms = [(".text", 0, 1, 3), ("_f", 0, 1, 2), ("_g_a", 0, 0, 2), ("__except_list", 0, -1, 2)];
+        let obj = Obj::parse(&crate::coff::testlib::code_obj(&code, &relocs, &syms)).unwrap();
+        let code = obj.function_code(obj.function_index()["f"]);
+        let mut t = vec![0xb8u8];
+        t.extend((A + 0x10).to_le_bytes());
+        t.extend([0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+        t.resize(0x60, 0xcc);
+        let p = phi(&[(0, "__except_list")]);
+        let refs = Refs::new(&obj, &code, &p);
+        let run = |relocated: &[u32]| {
+            let img = crate::pe::Image::parse(build_relocated(&t, relocated)).unwrap();
+            check(&obj, &code, &img, &sites_matched(&code, &img, VA), &refs, &p)
+        };
+        // the original relocates the field: the reference agrees
+        let c = run(&[TEXT + 1]);
+        assert_eq!((c.differs().count(), crate::grade::code_grade(true, &c)), (0, "byte"));
+        // it does not: the original's 0x10002010 is a number; equal bytes at this layout only
+        let c = run(&[]);
+        assert_eq!(c.differs().map(|r| r.rule).collect::<Vec<_>>(), ["M.addrconst"]);
+        assert!(c.literal_differs());
+        assert_eq!(crate::grade::code_grade(true, &c), "draft");
+        assert_eq!(c.lines(&p, VA, None), [format!("M.addrconst at +0x0: ours relocates &g_a + 0x10 ({:#x} at φ's address), the original's field \
+                                                    holds the number {:#x} (no base relocation there); the bytes match at this layout only: write the number",
+                                                   A + 0x10, A + 0x10)]);
+        // without a table: a value outside the image is a number, one inside (one past the end too) undecided
+        assert_eq!(holds_number(None, 0xff_0000, 0x40_0000, 0x80_0000), Some(false));
+        assert_eq!(holds_number(None, 0x80_0000, 0x40_0000, 0x80_0000), None);
+        assert_eq!(holds_number(Some(true), 0xff_0000, 0x40_0000, 0x80_0000), None);
+        assert_eq!(holds_number(Some(false), 0x50_0000, 0x40_0000, 0x80_0000), Some(true));
     }
 }

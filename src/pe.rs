@@ -53,6 +53,8 @@ pub struct Image {
     pub directories: Vec<Directory>,
     pe: usize, // the PE signature's file offset (the Rich header lies before it)
     reloc_dir: Option<(u32, u32)>,
+    /// `relocations()`, parsed on first use (the reference check asks per field)
+    based: std::sync::OnceLock<Vec<u32>>,
 }
 
 fn u16_at(d: &[u8], o: usize) -> u16 {
@@ -114,7 +116,8 @@ impl Image {
         }
         let entry = if entry_rva != 0 { base.wrapping_add(entry_rva) } else { 0 };
         Ok(Image { data, base, headers_size, image_size, sections, entry, machine, timestamp, file_chars, is_dll: file_chars & 0x2000 != 0,
-                   subsystem, linker_version, directories, pe, reloc_dir })
+                   subsystem, linker_version, directories, pe, reloc_dir,
+                   based: Default::default() })
     }
 
     pub fn end(&self) -> u32 {
@@ -179,6 +182,13 @@ impl Image {
             }
         }
         out
+    }
+
+    /// Whether the loader rebases the 4 bytes at `va` (an IMAGE_REL_BASED_HIGHLOW site): None for an image without a
+    /// base-relocation table (an EXE linked /FIXED, VC6's default), where nothing tells an address from a number.
+    pub fn rebased(&self, va: u32) -> Option<bool> {
+        let b = self.based.get_or_init(|| self.relocations());
+        (!b.is_empty()).then(|| b.binary_search(&va).is_ok())
     }
 
     /// The sorted IMAGE_REL_BASED_HIGHLOW sites of the base-relocation directory (empty without one).
@@ -718,6 +728,15 @@ pub(crate) mod testpe {
 
     /// The synthetic dll with other bytes in .text (its relocations in .text then refer to nothing in them).
     pub fn build_with(rich: Option<&[(u32, u32, u32)]>, text: Option<&[u8]>) -> Vec<u8> {
+        build_full(rich, text, None)
+    }
+
+    /// The synthetic dll with these bytes in .text and these base relocations in it (RVAs) in place of f1..f4's.
+    pub fn build_relocated(text: &[u8], text_relocs: &[u32]) -> Vec<u8> {
+        build_full(None, Some(text), Some(text_relocs))
+    }
+
+    fn build_full(rich: Option<&[(u32, u32, u32)]>, text: Option<&[u8]>, text_relocs: Option<&[u32]>) -> Vec<u8> {
         let va = |rva: u32| BASE + rva;
         let mut code = vec![0x90u8; 0x60];
         let mut relocs = vec![];
@@ -737,6 +756,9 @@ pub(crate) mod testpe {
             if code.len() < 0x60 {
                 code.resize(0x60, 0xcc);
             }
+        }
+        if let Some(r) = text_relocs {
+            relocs = r.to_vec();
         }
         // .data: the dword, strings, a pointer to f4; at 0x100 the import tables, at 0x200 the export tables
         let mut data = vec![0u8; 0x300];

@@ -189,12 +189,13 @@ fn tables_tokens(t: &crate::diffclass::Tables) -> String {
 }
 
 /// The reference check's differences as asmdiff and diffclass print them: `literal:` for a string or a floating
-/// constant (M9 / M10), `ref:` for a named object (M8); each with what the prover says of it (only named references
+/// constant (M9 / M10), `ref:` for a named object (M8), `number:` for our address where the original's field is a
+/// number (M.addrconst); each with what the prover says of it (only named references
 /// differ and a proof shows the effects the same: the references cross).
 fn ref_lines(r: &crate::asmcmd::Reading) -> Vec<String> {
     let proved = matches!(r.proof.0, crate::equiv::Outcome::Equal { .. }) && !r.refs.literal_differs();
     r.ref_lines.iter().map(|l| {
-        let what = if l.starts_with("M8") { "ref" } else { "literal" };
+        let what = if l.starts_with("M8") { "ref" } else if l.starts_with("M.addrconst") { "number" } else { "literal" };
         // a crossed line says so itself (as dcp grade prints it)
         let why = if proved {
             "the references cross: the proof shows the effects the same"
@@ -827,20 +828,28 @@ pub(crate) fn link_report_lines(r: &crate::link::LinkReport) -> (Vec<String>, bo
     (out, r.ok)
 }
 
+/// What a link that succeeded says beyond itself, `dcp check`'s and `dcp build`'s: the record layout across the
+/// relink (layoutcheck.rs: fields of one record the link moved apart; the image links, but it does not run as the
+/// original does) and the functions the original's /OPT:REF removed that ours links (link::removed_but_linked). The
+/// gate fails on either. Nothing for a link that failed.
+pub(crate) fn link_checks(p: &crate::project::Project, r: &crate::link::LinkReport) -> Result<(Vec<String>, Vec<String>)> {
+    if !r.ok {
+        return Ok((vec![], vec![]));
+    }
+    let layout = crate::timing::phase("link.layout", || -> Result<Vec<String>> {
+        let phi = crate::names::ledger_phi(&p.store_path())?;
+        Ok(crate::layoutcheck::run(&r.linked, &r.map, &phi))
+    })?;
+    let removed = crate::timing::phase("link.removed", || crate::link::removed_but_linked(p, &r.map)).map_err(err)?;
+    Ok((layout, removed))
+}
+
 #[allow(clippy::type_complexity)]
 pub(crate) fn link_lines(p: &crate::project::Project) -> Result<(Vec<String>, bool, Option<String>, usize, Vec<String>)> {
     let r = crate::link::full_link(p).map_err(err)?;
     let (mut out, _) = link_report_lines(&r);
-    // the record layout across the relink (layoutcheck.rs): fields of one record the link moved apart. The image
-    // links, but it does not run as the original does: the gate fails on it
-    let layout = if r.ok {
-        let phi = crate::names::ledger_phi(&p.store_path())?;
-        crate::layoutcheck::run(&r.linked, &r.map, &phi)
-    } else {
-        vec![]
-    };
+    let (layout, removed) = link_checks(p, &r)?;
     out.extend(layout.iter().map(|l| format!("  {l}")));
-    let removed = if r.ok { crate::link::removed_but_linked(p, &r.map).map_err(err)? } else { vec![] };
     out.extend(removed.iter().map(|l| format!("  {l}")));
     let class = |k: &str| r.unresolved.iter().find(|(c, _)| c == k).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
     // the original's functions /OPT:REF discarded: a fault of the sources once none is undrafted (before, the
