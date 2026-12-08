@@ -47,14 +47,9 @@ pub enum Cmd {
     Serve(ServeArgs),
     /// the rule graph and run status
     Rules(RulesArgs),
-    /// the toolchain evidence; `probe`: the flag probe; `declare`: a declaration
+    /// the toolchain evidence (the client's build's toolchain against the image); `probe`: the flag probe
     Toolchain(ToolchainArgs),
-    /// the static library archives
-    Libs(LibsArgs),
-    /// the target's resources: `extract` writes the image's opaque assets (icons, cursors, bitmaps, raw data) into
-    /// build/res/<target>/ for the declared resource scripts
-    Resources(ResourcesArgs),
-    /// the target's exports: `def` drafts the module definition (.def) the link passes to LINK as /DEF
+    /// the target's exports: `def` drafts the module definition (.def) for the build's link (/DEF)
     Exports(ExportsArgs),
     /// the third-party analyzer
     Analyzer(AnalyzerArgs),
@@ -89,7 +84,7 @@ pub enum Cmd {
     Promote(PromoteArgs),
     /// the debt: regressions declared on purpose, each with its last witness; `add` declares one, `list` lists them
     Debt(DebtArgs),
-    /// the full link of a target with the unresolved externals classified
+    /// the client's link of a target replayed with /VERBOSE /MAP, the unresolved externals classified, the image against the original
     Link(LinkArgs),
     /// the Rich header of the last link against the original's: per entry (tool, build) both object counts
     Rich(RichArgs),
@@ -103,7 +98,7 @@ pub enum Cmd {
     Decl(DeclArgs),
     /// the layout phase
     Layout(LayoutArgs),
-    /// compile every stale unit (with [build]: run the client's build and take its objects), refresh the rules, print the build and grade summary
+    /// run the client's build and take its objects, refresh the rules, print the build and grade summary
     Build(BuildArgs),
     /// units
     Unit(UnitArgs),
@@ -174,34 +169,11 @@ pub enum DebtCmd {
 pub enum ToolchainCmd {
     /// the flag grid over the byte-matched functions
     Probe(ToolchainProbeArgs),
-    /// declare compiler= linker= root= cflags= (any subset) with --why
-    Declare(ToolchainDeclareArgs),
-}
-
-#[derive(Subcommand, Debug)]
-pub enum LibsCmd {
-    /// place every run-time archive of the root on its own
-    Candidates(LibsCandidatesArgs),
-    /// declare the target's archives with --why
-    Declare(LibsDeclareArgs),
-    /// which import libraries under the directories (default: the link's library directories) carry the image's
-    /// hints, per DLL the image imports, the most first
-    Hints(LibsHintsArgs),
-    /// draft a module definition (.def) of the image's imports of one DLL, for import_defs: written to
-    /// lib/<stem>.def (or the declared one) when no file is there yet, else printed
-    Def(LibsDefArgs),
-}
-
-#[derive(Subcommand, Debug)]
-pub enum ResourcesCmd {
-    /// check the target's sha256, then write its icons (.ico), cursors (.cur), bitmaps (.bmp) and other binary
-    /// resources (.bin) into build/res/<target>/ (a file only when its content changed)
-    Extract(ResourcesExtractArgs),
 }
 
 #[derive(Subcommand, Debug)]
 pub enum ExportsCmd {
-    /// draft the module definition of the image's export table, for exports_def: written to the declared one (else
+    /// draft the module definition of the image's export table: written to the link line's /DEF (else
     /// src/<target>.def) when no file is there yet, else printed
     Def,
 }
@@ -476,35 +448,11 @@ pub struct ToolchainArgs {
     pub sub: Option<ToolchainCmd>,
 }
 
-/// `Cmd::Libs`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct LibsArgs {
-    #[command(subcommand)]
-    pub sub: LibsCmd,
-}
-
-/// `Cmd::Resources`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct ResourcesArgs {
-    #[command(subcommand)]
-    pub sub: ResourcesCmd,
-}
-
 /// `Cmd::Exports`'s arguments (its own type: clap builds and reads them in a function of their own).
 #[derive(Args, Debug)]
 pub struct ExportsArgs {
     #[command(subcommand)]
     pub sub: ExportsCmd,
-}
-
-/// `ResourcesCmd::Extract`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct ResourcesExtractArgs {
-    /// also draft the resource script that names the assets (the image's languages and names in its order;
-    /// dialogs, menus, string tables and version information as comments): written to the declared script (else
-    /// res/<target>.rc) when no file is there yet, else printed
-    #[arg(long)]
-    pub rc: bool,
 }
 
 /// `Cmd::Analyzer`'s arguments (its own type: clap builds and reads them in a function of their own).
@@ -899,54 +847,6 @@ pub struct DebtAddArgs {
 pub struct ToolchainProbeArgs {
     #[arg(short, long)]
     pub verbose: bool,
-}
-
-/// `ToolchainCmd::Declare`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct ToolchainDeclareArgs {
-    /// keys: compiler, linker, root, cflags
-    #[arg(value_name = "KEY=VALUE", required = true, num_args = 1..)]
-    pub pairs: Vec<String>,
-    /// the reason (required): the evidence the declaration rests on
-    #[arg(long)]
-    pub why: Option<String>,
-}
-
-/// `LibsCmd::Candidates`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct LibsCandidatesArgs {
-    /// place again (ignore the cache)
-    #[arg(long)]
-    pub force: bool,
-    #[arg(short, long)]
-    pub verbose: bool,
-}
-
-/// `LibsCmd::Hints`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct LibsHintsArgs {
-    /// directories searched for *.lib, recursively (a Platform SDK's or a DirectX SDK's Lib folder)
-    #[arg(value_name = "DIR")]
-    pub dirs: Vec<String>,
-}
-
-/// `LibsCmd::Def`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct LibsDefArgs {
-    /// the DLL as the image imports it (mss32.dll, mss32)
-    #[arg(value_name = "DLL")]
-    pub dll: String,
-}
-
-/// `LibsCmd::Declare`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct LibsDeclareArgs {
-    /// LIBCMT, LIBCMT.LIB or a path
-    #[arg(value_name = "ARCHIVE", required = true, num_args = 1..)]
-    pub archives: Vec<String>,
-    /// the reason (required)
-    #[arg(long)]
-    pub why: Option<String>,
 }
 
 /// `AnalyzerCmd::Declare`'s arguments (its own type: clap builds and reads them in a function of their own).

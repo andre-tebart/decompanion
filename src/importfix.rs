@@ -1,107 +1,18 @@
 //! The import area of the full link (link.rs), read only: after the link the import directory and every DLL's hints
-//! and address table are compared with the image's (facts of the report, nothing is changed); and the import members
-//! of an import library read for `dcp libs hints` (implib.rs).
+//! and address table are compared with the image's (facts of the report, nothing is changed).
 //!
 //! A hint is an index into the DLL's export name table, which the import library's member carries and LINK copies
 //! into the hint/name table. The image's hints are the ones of the import libraries the original was linked with:
-//! they tell which SDK's libraries those were, and the full link takes the declared library unchanged.
+//! they tell which SDK's libraries those were, and the client's link takes its library unchanged.
 //!
 //! LINK 6 lays the hint/name table out in pull order (which the library order on the command line settles) and sorts
 //! the address tables (.idata$5 / .idata$4) by module name with qsort: the order inside one DLL's block is a
-//! function of every contribution of the link, the imports /OPT:REF drops later included. The declared toolchain's
+//! function of every contribution of the link, the imports /OPT:REF drops later included. The patched toolchain's
 //! LINK.EXE sorts with VC6 LIBC's own qsort, not the host msvcrt's, so the order depends on the inputs alone: an
 //! order that differs from the image's is a difference of the import set or the library set, and it is reported.
 
 use crate::pe::Import;
 use std::collections::{HashMap, HashSet};
-
-fn u16_at(d: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([d[o], d[o + 1]])
-}
-
-fn u32_at(d: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
-}
-
-/// The name a short import member imports, by its name type: (symbol, name type) -> the import name, None for an
-/// import by ordinal. NOPREFIX and UNDECORATE skip one leading `?`, `@` or `_` (LINK 6: `__f@4` imports `_f@4`);
-/// UNDECORATE ends the name at the next `@`.
-pub fn short_import_name(symbol: &str, name_type: u16) -> Option<String> {
-    let stripped = symbol.strip_prefix(['?', '@', '_']).unwrap_or(symbol);
-    match name_type {
-        0 => None,
-        1 => Some(symbol.to_string()),
-        2 => Some(stripped.to_string()),
-        3 => Some(stripped.split('@').next().unwrap_or("").to_string()),
-        _ => Some(symbol.to_string()),
-    }
-}
-
-/// One import an import library provides: the DLL, the import name (None: by ordinal), the hint (the ordinal of
-/// an import by ordinal) and whether it is a short import member (else a long-format member: an object with
-/// .idata$5 / .idata$4 / .idata$6 sections, as LIB wrote import libraries before the short form).
-#[derive(Debug, PartialEq, Clone)]
-pub struct LibImport {
-    pub dll: String,
-    pub name: Option<String>,
-    pub hint: u16,
-    pub short: bool,
-}
-
-/// The raw data of an i386 COFF object's section by name.
-fn coff_section<'a>(d: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    if d.len() < 20 || u16_at(d, 0) != 0x14c {
-        return None;
-    }
-    let (n, opt) = (u16_at(d, 2) as usize, u16_at(d, 16) as usize);
-    for k in 0..n {
-        let h = 20 + opt + 40 * k;
-        let hdr = d.get(h..h + 40)?;
-        let nm = &hdr[..8];
-        let nm = &nm[..nm.iter().position(|&c| c == 0).unwrap_or(8)];
-        if nm == name {
-            let (size, at) = (u32_at(hdr, 16) as usize, u32_at(hdr, 20) as usize);
-            return d.get(at..at + size);
-        }
-    }
-    None
-}
-
-/// The imports of an import library: its short import members, and its long-format members (the DLL is the
-/// member's name; the hint and name are .idata$6's, an ordinal the .idata$4 entry's). Empty for an archive that
-/// holds neither (a static library) or no archive at all.
-pub fn library_imports(lib: &[u8]) -> Vec<LibImport> {
-    let mut out = vec![];
-    let Ok(members) = crate::coff::archive_members(lib) else { return out };
-    for (member, d) in members {
-        if crate::coff::is_import_member(d) {
-            if d.len() < 20 {
-                continue;
-            }
-            let mut strings = d[20..].split(|&c| c == 0).map(|s| s.iter().map(|&c| c as char).collect::<String>());
-            let (Some(sym), Some(dll)) = (strings.next(), strings.next()) else { continue };
-            out.push(LibImport { name: short_import_name(&sym, u16_at(d, 18) >> 2 & 7), dll, hint: u16_at(d, 16), short: true });
-            continue;
-        }
-        let Some(iat) = coff_section(d, b".idata$5") else { continue };
-        if iat.len() != 4 {
-            continue;
-        }
-        let dll = member.rsplit(['/', '\\']).next().unwrap_or(&member).to_string();
-        match coff_section(d, b".idata$6") {
-            Some(hn) if hn.len() > 2 => {
-                let name: String = hn[2..].split(|&c| c == 0).next().unwrap_or(&[]).iter().map(|&c| c as char).collect();
-                out.push(LibImport { dll, name: Some(name), hint: u16_at(hn, 0), short: false });
-            }
-            _ => {
-                if let Some(ilt) = coff_section(d, b".idata$4").filter(|x| x.len() == 4 && u32_at(x, 0) & 0x8000_0000 != 0) {
-                    out.push(LibImport { dll, name: None, hint: u16_at(ilt, 0), short: false });
-                }
-            }
-        }
-    }
-    out
-}
 
 /// One DLL's hints in our link against the original's: the imports by name both images have, how many of them
 /// carry the image's hint, and the ones that do not (name, ours, the image's), in our order.
@@ -242,8 +153,8 @@ pub fn iat_notes(rows: &[IatOrder]) -> Vec<String> {
 
 /// Our import directory against the image's: the DLLs in descriptor order. `import directory: the image's (N DLLs)`
 /// when both hold the same DLLs in the same order (case ignored), else the DLLs only one side has and the order of the
-/// common ones. LINK pulls the descriptors in the order it searches the import libraries (library_order); a DLL only
-/// the image has is one whose imports nothing of ours references yet, or one no declared library provides.
+/// common ones. LINK pulls the descriptors in the order it searches the import libraries (the link line's order); a DLL
+/// only the image has is one whose imports nothing of ours references yet, or one no library of the link line provides.
 pub fn descriptor_note(ours: &[Import], original: &[Import]) -> String {
     let (a, b) = (crate::implib::dlls_of(ours), crate::implib::dlls_of(original));
     let has = |v: &[String], d: &str| v.iter().any(|x| x.eq_ignore_ascii_case(d));
@@ -265,7 +176,7 @@ pub fn descriptor_note(ours: &[Import], original: &[Import]) -> String {
     if !same_order {
         let line = |v: &[&String]| v.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(" < ");
         parts.push(format!("descriptor order ours {}, the image's {} (LINK pulls the descriptors in the order it searches the import \
-                            libraries: library_order)", line(&common_a), line(&common_b)));
+                            libraries: the link line's library order)", line(&common_a), line(&common_b)));
     }
     format!("import directory: {} DLLs (the image's {}): {}", a.len(), b.len(), parts.join("; "))
 }
@@ -273,64 +184,6 @@ pub fn descriptor_note(ours: &[Import], original: &[Import]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn short(sym: &str, dll: &str, hint: u16, typ: u16) -> Vec<u8> {
-        let mut d = vec![0, 0, 0xff, 0xff, 0, 0, 0x4c, 0x01, 0, 0, 0, 0];
-        let body = [sym.as_bytes(), &[0], dll.as_bytes(), &[0]].concat();
-        d.extend((body.len() as u32).to_le_bytes());
-        d.extend(hint.to_le_bytes());
-        d.extend((typ << 2).to_le_bytes());
-        d.extend(body);
-        d
-    }
-
-    /// A long-format import member: an i386 object of these sections (name, data).
-    fn long(sections: &[(&str, Vec<u8>)]) -> Vec<u8> {
-        let mut o = vec![];
-        o.extend(0x14cu16.to_le_bytes());
-        o.extend((sections.len() as u16).to_le_bytes());
-        o.extend([0u8; 16]);
-        let mut at = 20 + 40 * sections.len();
-        for (n, d) in sections {
-            let mut name = n.as_bytes().to_vec();
-            name.resize(8, 0);
-            o.extend(name);
-            // sizes and pointers, no relocations or line numbers, the characteristics
-            for v in [0u32, 0, d.len() as u32, at as u32, 0, 0, 0, 0xc000_0040] {
-                o.extend(v.to_le_bytes());
-            }
-            at += d.len();
-        }
-        for (_, d) in sections {
-            o.extend(d);
-        }
-        o
-    }
-
-    #[test]
-    fn import_names_by_type() {
-        assert_eq!(short_import_name("_DirectDrawCreate@12", 3).as_deref(), Some("DirectDrawCreate"));
-        assert_eq!(short_import_name("_foo", 2).as_deref(), Some("foo"));
-        assert_eq!(short_import_name("__AIL_startup@0", 2).as_deref(), Some("_AIL_startup@0"));
-        assert_eq!(short_import_name("_foo@8", 1).as_deref(), Some("_foo@8"));
-        assert_eq!(short_import_name("x", 0), None);
-    }
-
-    #[test]
-    fn the_imports_of_a_library() {
-        let lib = crate::coff::testlib::archive(&[
-            ("KERNEL32.dll", short("_Sleep@4", "KERNEL32.dll", 662, 3)),
-            ("KERNEL32.dll", short("_Beep@8", "KERNEL32.dll", 9, 0)),
-            ("DDRAW.dll", long(&[(".idata$2", vec![0; 20]), (".idata$6", b"DDRAW.dll\0".to_vec())])),
-            ("DDRAW.dll", long(&[(".text", vec![0xff, 0x25, 0, 0, 0, 0]), (".idata$5", vec![0; 4]), (".idata$4", vec![0; 4]),
-                                 (".idata$6", [&7u16.to_le_bytes()[..], b"DirectDrawCreate\0"].concat())])),
-            ("DDRAW.dll", long(&[(".idata$5", vec![0; 4]), (".idata$4", vec![3, 0, 0, 0x80])])),
-        ]);
-        let li = |dll: &str, name: Option<&str>, hint: u16, short: bool| LibImport { dll: dll.into(), name: name.map(String::from), hint, short };
-        assert_eq!(library_imports(&lib), [li("KERNEL32.dll", Some("Sleep"), 662, true), li("KERNEL32.dll", None, 9, true),
-                                           li("DDRAW.dll", Some("DirectDrawCreate"), 7, false), li("DDRAW.dll", None, 3, false)]);
-        assert!(library_imports(b"not an archive").is_empty());
-    }
 
     #[test]
     fn hints_against_the_image() {
@@ -369,7 +222,7 @@ mod tests {
         let swapped = [imp("USER32.dll", "MessageBoxA"), imp("KERNEL32.dll", "Sleep")];
         assert_eq!(descriptor_note(&swapped, &theirs), "import directory: 2 DLLs (the image's 3): only the image's: ADVAPI32.dll; descriptor order \
                                                         ours USER32.dll < KERNEL32.dll, the image's kernel32.dll < USER32.dll (LINK pulls the \
-                                                        descriptors in the order it searches the import libraries: library_order)");
+                                                        descriptors in the order it searches the import libraries: the link line's library order)");
         assert_eq!(descriptor_note(&theirs, &theirs), "import directory: the image's (3 DLLs in its descriptor order)");
         let same = iat_order(&theirs, &theirs);
         assert_eq!(iat_notes(&same), ["import address tables in the image's order: 6 entries in 3 DLLs"]);

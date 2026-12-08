@@ -165,10 +165,6 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
     ("_wWinMainCRTStartup", "gui", "_wWinMain@16", "wWinMain"),
     ("_wmainCRTStartup", "console", "_wmain", "wmain"),
 ];
-const LIB_DIR: [&str; 2] = ["VC98", "Lib"];
-/// The release flags of a VC6 project wizard (/O2: maximise speed; /Gy: function-level linking): evidence for the
-/// cflags obligation until `dcp toolchain probe` distinguishes them; never written by the tool.
-const WIZARD_CFLAGS: &[&str] = &["/O2", "/Gy"];
 /// The tools whose versions an installation reports (version resources, VS_FIXEDFILEINFO; the files are read, never
 /// run): CL.EXE is only the driver; the build a Rich compiler entry records is the back end's (C2.DLL: SP5 +
 /// Processor Pack 13.00.9044, SP6 12.00.9782), the linker entry LINK.EXE's.
@@ -269,18 +265,6 @@ impl Vc6 {
         let build = |k: &str| versions.iter().find(|(x, _)| *x == k).and_then(|(_, v)| v.rsplit_once('.')).and_then(|(_, b)| b.parse().ok());
         Install { root: root.replace('\\', "/"), compiler_build: build("c2"), linker_build: build("link"), ok: versions.iter().any(|(k, _)| *k == "cl"),
                   versions }
-    }
-    /// LIBCMT or LIBCMT.LIB -> {toolchain.root}/VC98/Lib/LIBCMT.LIB; a name with a slash is a path.
-    pub fn archive_spec(&self, name: &str) -> String {
-        if name.contains('/') || name.contains('\\') {
-            return name.replace('\\', "/");
-        }
-        let n = name.to_uppercase();
-        let n = if n.ends_with(".LIB") { n } else { format!("{n}.LIB") };
-        format!("{{toolchain.root}}/{}/{}/{n}", LIB_DIR[0], LIB_DIR[1])
-    }
-    pub fn wizard_cflags(&self) -> &'static [&'static str] {
-        WIZARD_CFLAGS
     }
     pub fn keywords(&self) -> &'static [&'static str] {
         &["__cdecl", "__stdcall", "__fastcall", "__thiscall", "__int64", "__declspec", "__asm"]
@@ -405,10 +389,6 @@ mod tests {
     #[test]
     fn evidence() {
         let t = Vc6;
-        assert_eq!(t.wizard_cflags(), ["/O2", "/Gy"]);
-        assert_eq!(t.archive_spec("libcmt"), "{toolchain.root}/VC98/Lib/LIBCMT.LIB");
-        assert_eq!(t.archive_spec("LIBC.LIB"), "{toolchain.root}/VC98/Lib/LIBC.LIB");
-        assert_eq!(t.archive_spec("C:\\x\\my.lib"), "C:/x/my.lib");
         let d = crate::testkit::scratch("tc");
         std::fs::create_dir_all(d.join("VC98/Bin")).unwrap();
         let mut res = vec![0u8; 8];

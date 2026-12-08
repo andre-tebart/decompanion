@@ -426,7 +426,7 @@ pub fn report_command(p: &crate::project::Project, verbose: bool) -> Result<Vec<
     let mut out = vec![format!("target={}  file={file}  sha256={}  base={}  entry={}  {}  linker={}.{}  sections={}", p.target_name, &sha[..16],
                                fmt_addr(img.base as i64), fmt_addr(img.entry as i64), if img.is_dll { "dll" } else { "exe" },
                                img.linker_version.0, img.linker_version.1, img.sections.len())];
-    let decl = p.toolchain_decl().map_err(err)?;
+    let decl = p.toolchain();
     let ds = |k: &str| match &decl[k] {
         Value::String(x) if !x.is_empty() => x.clone(),
         Value::Array(a) if !a.is_empty() => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "),
@@ -496,26 +496,6 @@ pub fn report_command(p: &crate::project::Project, verbose: bool) -> Result<Vec<
         out.push(format!("units: {}  {}  (dcp layout units)", game.len(), c.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("  ")));
     }
     analyzer_lines(p, &db, verbose, &mut out)?;
-    let mut waiting: Vec<(&str, Vec<String>)> = vec![];
-    for r in crate::engine::order(None)? {
-        let ins: Vec<String> = r.inputs.iter().map(|x| x.to_string()).collect();
-        let w = p.waiting_for(&ins).map_err(err)?;
-        if !w.is_empty() {
-            waiting.push((r.id, w));
-        }
-    }
-    if !waiting.is_empty() {
-        let mut ids: Vec<&str> = waiting.iter().map(|x| x.0).collect();
-        ids.sort();
-        let mut on: Vec<&String> = vec![];
-        for w in waiting.iter().flat_map(|x| &x.1) {
-            if !on.contains(&w) {
-                on.push(w);
-            }
-        }
-        out.push(record(&[("waiting", Tok::I(waiting.len() as i64)), ("rules", s(ids.join(","))),
-                          ("on", s(on.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(",")))]) + "  (their facts are missing until declared)");
-    }
     let conf = findings(&db, None)?;
     out.push(format!("conflicts: {}", if conf.is_empty() { "0".into() } else { severity_counts(&conf) }));
     Ok(out)
@@ -868,21 +848,16 @@ pub fn rules_command(p: &crate::project::Project, verbose: bool) -> Result<Vec<S
             Some(c) => crate::storedb::st_run_stats(&db, c.0)?,
             None => (0, 0),
         };
-        let ins: Vec<String> = r.inputs.iter().map(|x| x.to_string()).collect();
-        rows.push((r, cur.is_some(), ms, n, p.waiting_for(&ins).map_err(err)?));
+        rows.push((r, cur.is_some(), ms, n));
     }
     let mut out = vec![record(&[("target", s(p.target_name.clone())), ("rules", Tok::I(rows.len() as i64)),
-                                ("current", Tok::I(rows.iter().filter(|x| x.1 && x.4.is_empty()).count() as i64)),
-                                ("waiting", Tok::I(rows.iter().filter(|x| !x.4.is_empty()).count() as i64))])];
-    for (r, cur, ms, n, waits) in &rows {
-        let state = if !waits.is_empty() { "waiting" } else if *cur { "current" } else { "missing" };
+                                ("current", Tok::I(rows.iter().filter(|x| x.1).count() as i64))])];
+    for (r, cur, ms, n) in &rows {
+        let state = if *cur { "current" } else { "missing" };
         let needs = crate::engine::resolve_needs(r)?.join(",");
         out.push(format!("{:<18} v{:<3} {:<9} {state:<8} {ms:>6} ms {n:>6} claims  needs={}  inputs={}{}", r.id, r.version, level(r.max_support),
                          if needs.is_empty() { "-".into() } else { needs }, if r.inputs.is_empty() { "-".into() } else { r.inputs.join(",") },
                          if r.loader { "  loader" } else { "" }));
-        if !waits.is_empty() {
-            out.push(format!("    waiting: {}  (dcp findings --category obligation)", waits.join(", ")));
-        }
         if verbose {
             out.extend(r.doc.split('\n').map(|l| format!("    {l}")));
         }

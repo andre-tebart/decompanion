@@ -4,7 +4,7 @@
 //! (the `source` claim) and the section. Made again only when a run holding such claims changed.
 
 use crate::error::Result;
-use crate::store::{self, canon_float, Claim, Question, Support};
+use crate::store::{self, canon_float, Claim, Support};
 use crate::{hash_parts, with_db};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::cell::RefCell;
@@ -163,19 +163,3 @@ pub(crate) fn rows_db(db: &mut Connection, path: &str, lo: Option<i64>, hi: Opti
     rows.collect()
 }
 
-/// Every answer at one address, question by question: the claims of each question covering it, highest support
-/// first (the first is the answer; the rest stack under it), for `dcp why`.
-pub fn stacked(db: &Connection, path: &str, addr: i64) -> Result<Vec<(Question, Vec<(String, Rc<Claim>)>)>> {
-    let mut out = vec![];
-    for q in Question::ALL {
-        let mut cs: Vec<(String, Rc<Claim>)> = vec![];
-        for k in q.kinds() {
-            let claims = store::claims_of(db, path, k, None, |f| f.lo <= addr && addr < f.hi).map_err(|e| crate::error::Error::runtime(e.to_string()))?;
-            cs.extend(claims.into_iter().map(|c| (k.to_string(), c)));
-        }
-        // the highest support first, then the narrowest
-        cs.sort_by(|a, b| b.1.support.cmp(&a.1.support).then((a.1.hi - a.1.lo).cmp(&(b.1.hi - b.1.lo))));
-        out.push((q, cs));
-    }
-    Ok(out)
-}

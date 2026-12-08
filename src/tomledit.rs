@@ -17,7 +17,6 @@ static HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\[\[?\s*([A-Z
 pub enum TV {
     S(String),
     I(i64),
-    L(Vec<String>),
 }
 
 fn str_text(s: &str) -> String {
@@ -29,7 +28,6 @@ pub fn value_text(v: &TV) -> String {
     match v {
         TV::S(s) => str_text(s),
         TV::I(i) => i.to_string(),
-        TV::L(l) => format!("[{}]", l.iter().map(|s| str_text(s)).collect::<Vec<_>>().join(", ")),
     }
 }
 
@@ -37,7 +35,6 @@ fn same(v: &TV, got: Option<&toml::Value>) -> bool {
     match (v, got) {
         (TV::S(s), Some(toml::Value::String(g))) => s == g,
         (TV::I(i), Some(toml::Value::Integer(g))) => i == g,
-        (TV::L(l), Some(toml::Value::Array(a))) => l.len() == a.len() && l.iter().zip(a).all(|(x, y)| y.as_str() == Some(x.as_str())),
         _ => false,
     }
 }
@@ -175,8 +172,6 @@ mod tests {
         let new = set_keys_text(&new, "f", "toolchain", &kv(&[("root", TV::S("C:/x".into()))]), None, &[]).unwrap();
         assert!(new.ends_with("reason = \"r\\\"q\"\n\n[toolchain]\nroot = \"C:/x\"\n"), "{new}");
         assert_eq!(set_keys_text(&new, "f", "target", &[], Some(5), &[]).unwrap_err(), "no [[target]] #6 in f");
-        let flags = set_keys_text(&new, "f", "target", &kv(&[("cflags", TV::L(vec!["/O2".into(), "/Gy".into()]))]), Some(0), &[]).unwrap();
-        assert!(flags.contains("name = \"a\"\ncflags = [\"/O2\", \"/Gy\"]\n# a comment"), "{flags}");
     }
 
     #[test]

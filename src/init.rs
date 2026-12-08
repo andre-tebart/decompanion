@@ -4,10 +4,10 @@
 //! The project is a git repository of its own; the `dcp` on PATH works on it. It holds the typed state (sources,
 //! decl/, decompanion.toml, names.log, claims.log, ledger/grades.tsv) and nothing derived (build/ is ignored). The
 //! original binary is referenced by path and pinned by sha256; it is never copied into the repository (a PE32
-//! image of an x86 machine). Init declares nothing: the toolchain, the library archives and the analyzer are
-//! obligations (decide.rs): findings of the category `obligation` with their evidence once `dcp setup` ran, resolved
-//! by `dcp toolchain declare`, `dcp libs declare` and `dcp analyzer declare`, each with a reason. The [analyzer]
-//! table holds the Ghidra installation this machine has until it is confirmed.
+//! image of an x86 machine). The build is the project's own (CMake + Ninja, or a build.ninja written by hand):
+//! `[build] dir` names its directory and dcp reads the toolchain, the flags, the libraries and the link from it.
+//! Init declares nothing: the analyzer is an obligation (decide.rs), resolved by `dcp analyzer declare` with a
+//! reason; the [analyzer] table holds the Ghidra installation this machine has until it is confirmed.
 
 use crate::error::Result;
 use crate::project::{is_identifier, CONFIG_NAME};
@@ -16,21 +16,17 @@ use std::path::{Path, PathBuf};
 const CONFIG: &str = r#"# decompanion project: {name}
 # Everything here is typed state; `dcp` derives the rest into build/ (ignored).
 #
-# Init declares nothing. Every decision of the setup is an obligation `dcp findings --category obligation` names
-# when it is due, with the evidence and the command that declares it: `dcp toolchain declare compiler=... linker=... root=...
-# cflags=... --why "..."`, `dcp libs declare ARCHIVE... --why "..."`, `dcp analyzer declare ... --why "..."`.
-# The declarations land here with their reasons (reason.<key> = "...").
+# The build is this project's own (CMake + Ninja, or a build.ninja written by hand; it builds without dcp): dcp
+# reads its compiles, its link lines, its toolchain and libraries from Ninja and replays single commands of it.
 
-# The binary built from this codebase: its path and sha256 (computed from the file), and its toolchain declaration
-# (compiler, linker, cflags, archives) once made; resources = ["res/NAME.rc"]: its resource scripts;
-# import_defs = ["lib/NAME.def"]: module definitions of the import libraries no SDK has; library_order = ["a.lib", ...]:
-# the libraries of the link in their search order, import libraries included (dcp link proposes one from the binary); link_time = "0x...": the link's time stamp;
-# kind = "gui" | "console" | "dll": LINK's /SUBSYSTEM or /DLL; base = "0x...": LINK's /BASE; exports_def = "src/NAME.def": a DLL's
-# exports, LINK's /DEF (dcp exports def drafts it). Nothing of the link line comes from the binary.
-# units = ["src/a.c", ...]: the binary's units in its link order (without it the files src/<unit>.c its address comments
-# name; dcp link proposes the line from the binary); defines = ["NAME", ...]: macros its compiles define besides
-# DCP_TARGET_<name>.
+# The binary built from this codebase: its path and sha256 (computed from the file); output = "NAME.exe": the image
+# the build links for it (default: the binary's file name).
 {target_block}
+[build]
+# the build's directory (its build.ninja); ninja = "PATH" when ninja is not on PATH; command = [...]: what runs the
+# build (default: ninja -C DIR)
+dir = "build-cmake"
+
 [sources]
 roots = ["src"]
 include = ["include"]
@@ -57,6 +53,7 @@ ledger/grades.tsv merge=ours
 ";
 
 const GITIGNORE: &str = "/build/
+/build-cmake/
 .dcp/
 ";
 
@@ -156,7 +153,7 @@ fn init(dir: &str, target: &str, name: Option<String>) -> Result<Vec<String>, St
     }
     let out = vec![
         format!("initialised {} for {target_file} (sha256 {})", dir.display(), &sha[..16]),
-        "  declared: nothing (toolchain, libraries, analyzer: the obligation findings of dcp setup)".to_string(),
+        "  declared: nothing (the build: [build] dir; the analyzer: the obligation finding of dcp setup)".to_string(),
         format!("  analyzer (to confirm): {}", analyzer.iter().filter(|l| !l.starts_with('#')).cloned().collect::<Vec<_>>().join("  ")),
     ];
     Ok(out)

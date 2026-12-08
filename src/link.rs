@@ -4,13 +4,12 @@ use crate::error::Result;
 use crate::fsmemo;
 use crate::project::{native_path, sha256_parts, Project};
 use crate::store::{self, canon, Claim};
-use crate::vc6::{LinkJob, Tools};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 
-pub const CLASSES: [&str; 6] = ["data", "renames", "aliases", "undrafted", "library", "other"];
+pub const CLASSES: [&str; 5] = ["data", "renames", "aliases", "undrafted", "other"];
 
 #[derive(Default)]
 pub struct LinkReport {
@@ -197,19 +196,18 @@ pub fn image_units(scan: &crate::frontend::Scan, target: &str, default: &str, se
     out
 }
 
-/// The notes of a target's units against its image (image_units): a declared unit the image shows no trace of, a
-/// unit the image holds that the declaration does not name, and the proposal of the `units` line in the image's
-/// order when the declaration differs (always for a target other than the default one that declares none).
-pub fn units_notes(image: &[ImageUnit], declared: Option<&[String]>, target: &str, default_target: bool, client: bool) -> Vec<String> {
+/// The notes of a target's units against its image (image_units): a unit the build links that the image shows no
+/// trace of, a unit the image holds that the build does not link, and the image's units in its order when the
+/// build's link order differs (always for a target other than the default one before its build is configured).
+pub fn units_notes(image: &[ImageUnit], linked: Option<&[String]>, target: &str, default_target: bool) -> Vec<String> {
     let mut out = vec![];
     let held: Vec<&str> = image.iter().map(|x| x.file.as_str()).collect();
-    if let Some(d) = declared {
+    if let Some(d) = linked {
         for f in d.iter().filter(|f| !held.contains(&f.as_str())) {
             out.push(format!("units: {target}'s image shows no trace of {f} (no function or datum of it has an address of {target})"));
         }
-        let names = if client { "the build does not link it" } else { "the declared units do not name it" };
         for u in image.iter().filter(|x| !d.contains(&x.file)) {
-            out.push(format!("units: {target}'s image holds {} of {} (at {:#010x}); {names}", u.kind, u.file, u.at));
+            out.push(format!("units: {target}'s image holds {} of {} (at {:#010x}); the build does not link it", u.kind, u.file, u.at));
         }
         let order: Vec<&str> = d.iter().map(|s| s.as_str()).filter(|f| held.contains(f)).collect();
         if out.is_empty() && order == held {
@@ -222,11 +220,8 @@ pub fn units_notes(image: &[ImageUnit], declared: Option<&[String]>, target: &st
     let evidence = image.iter().map(|u| {
         if u.note.is_empty() { format!("{} {} {:#x}", u.file, u.kind, u.at) } else { format!("{} {} {:#x} ({})", u.file, u.kind, u.at, u.note) }
     }).collect::<Vec<_>>().join(", ");
-    if client {
-        out.push(format!("units of {target}'s image in its order: {line}  (the build's link order differs; evidence: {evidence})"));
-    } else {
-        out.push(format!("units = [{line}]  (proposed from {target}'s image, in its order; evidence: {evidence})"));
-    }
+    let why = if linked.is_some() { "the build's link order differs" } else { "the build is not configured" };
+    out.push(format!("units of {target}'s image in its order: {line}  ({why}; evidence: {evidence})"));
     out
 }
 
@@ -277,41 +272,11 @@ struct Ctx<'a> {
     root: String,
     db: String,
     img: Rc<crate::pe::Image>,
-    tools: Tools,
 }
 
 impl Ctx<'_> {
     fn facts(&self, kind: &str) -> Result<Vec<Rc<Claim>>, String> {
         crate::with_db(&self.db, |c| store::claims_of(c, &self.db, kind, None, |_| true)).map_err(|e| e.to_string())
-    }
-
-    /// Where an archive of the link may come from: the project's libs/, then the toolchain's library directories.
-    fn library_dirs(&self) -> Vec<String> {
-        crate::implib::library_dirs(self.p, &self.tools)
-    }
-
-    /// The public symbols of an archive (its first linker member), kept by its content hash in the store.
-    fn archive_symbols(&self, path: &str) -> Result<HashSet<String>, String> {
-        let h = fsmemo::sha256(path).map_err(|e| e.to_string())?;
-        let key = sha256_parts(&["archive.symbols", "1", &h]);
-        let hit: Option<Vec<String>> = crate::with_db(&self.db, |c| {
-            use rusqlite::OptionalExtension;
-            c.query_row("SELECT data FROM blob WHERE hash=?", [&key], |r| r.get::<_, Vec<u8>>(0)).optional()
-        }).map_err(|e| e.to_string())?.and_then(|d| serde_json::from_slice(&d).ok());
-        let names = match hit {
-            Some(n) => n,
-            None => {
-                let data = fsmemo::read_bytes(path).map_err(|e| e.to_string())?;
-                let n: BTreeSet<String> = crate::coff::archive_symbol_table(&data).unwrap_or_default().into_iter().collect();
-                let n: Vec<String> = n.into_iter().collect();
-                let mut s = String::new();
-                canon(&mut s, &json!(n));
-                crate::with_db(&self.db, |c| c.execute("INSERT OR IGNORE INTO blob (hash, kind, data) VALUES (?, 'archive.symbols', ?)",
-                                                       rusqlite::params![key, s.as_bytes()]).map(|_| ())).map_err(|e| e.to_string())?;
-                n
-            }
-        };
-        Ok(names.into_iter().collect())
     }
 
     /// The comp ids (prodid << 16 | build; 0 for a member without @comp.id) of an archive's COFF members (short
@@ -336,42 +301,7 @@ impl Ctx<'_> {
         Ok(ids)
     }
 
-    /// symbol -> the archives (*.lib directly in library_dirs, in search order) whose symbol table defines it, of the
-    /// archives the target does not declare.
-    fn undeclared_definers(&self, names: &[String]) -> Result<HashMap<String, Vec<String>>, String> {
-        let mut out: HashMap<String, Vec<String>> = HashMap::new();
-        if names.is_empty() {
-            return Ok(out);
-        }
-        let canon_path = |p: &str| crate::vc6::resolved("", p).to_lowercase();
-        let declared: HashSet<String> = self.p.lib_archives().unwrap_or_default().iter().map(|a| canon_path(a)).collect();
-        let want: HashSet<&String> = names.iter().collect();
-        let mut seen = HashSet::new();
-        for d in self.library_dirs() {
-            if !Path::new(&d).is_dir() {
-                continue;
-            }
-            let mut files: Vec<PathBuf> = std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path()).collect();
-            files.sort_by_key(|x| name_of(&x.to_string_lossy()).to_lowercase());
-            for p in files {
-                if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lib")) || !p.is_file() {
-                    continue;
-                }
-                let ps = native_path(&p.to_string_lossy());
-                let rp = canon_path(&ps);
-                if declared.contains(&rp) || !seen.insert(rp) {
-                    continue;
-                }
-                let syms = self.archive_symbols(&ps)?;
-                for n in want.iter().filter(|n| syms.contains(n.as_str())) {
-                    out.entry((*n).clone()).or_default().push(ps.clone());
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// The six classes of the unresolved externals, one line per symbol.
+    /// The five classes of the unresolved externals, one line per symbol.
     fn classify(&self, unresolved: &[String]) -> Result<Vec<(String, Vec<String>)>, String> {
         let starts: HashSet<i64> = self.facts("start")?.iter().map(|f| f.lo).collect();
         let names = self.facts("name")?;
@@ -452,20 +382,7 @@ impl Ctx<'_> {
             }
             rest.push((u.clone(), addrs.iter().copied().filter(|a| !func_at.contains_key(a)).collect()));
         }
-        let definers = self.undeclared_definers(&rest.iter().map(|r| r.0.clone()).collect::<Vec<_>>())?;
         for (u, where_) in rest {
-            if let Some(libs) = definers.get(&u) {
-                let posix: Vec<String> = libs.iter().map(|l| l.replace('\\', "/")).collect();
-                let more = if posix.len() > 3 { format!(" (+{})", posix.len() - 3) } else { String::new() };
-                if u.starts_with(crate::coff::IMPORT_PREFIX) {
-                    // an import: the import library no declaration names (the obligation libs.imports)
-                    out.get_mut("library").unwrap().push(format!("{u}  ->  {}{more}  (an import library no declaration names: library_order)", posix[0]));
-                    continue;
-                }
-                out.get_mut("library").unwrap().push(format!("{u}  ->  {}{more}  (undeclared: dcp libs declare <the declared archives> {} --why \"...\")",
-                                                             posix.iter().take(3).cloned().collect::<Vec<_>>().join(", "), posix[0]));
-                continue;
-            }
             out.get_mut("other").unwrap().push(match where_.first() {
                 Some(a) => format!("{u}  (no source at {a:#010x})"),
                 None => u,
@@ -584,21 +501,14 @@ pub fn order_libraries(libs: &[String], chains: &[(String, Vec<String>)]) -> Opt
     Some(libs)
 }
 
-/// The search order of the link against the image: `libs` are the libraries of the link in their order
-/// (implib::resolve_libraries; `declared`: library_order names them), `needed` the import libraries of the image's
-/// DLLs no library of the link provides. The image's chains (`facts`, library_facts) are checked against the order
-/// and give the proposal, a complete `library_order = [...]` with the needed libraries among them. The order against
-/// the import directory's descriptor order is an error when declared: LINK pulls the descriptors in the order it
-/// searches the import libraries, so the import directory would not be the image's. Any other contradiction is a
-/// note: what a section's first contributions or the Rich order show can also come from members the link does not
-/// pull as the original's did. (errors, notes)
-pub fn library_search_order(libs: &[String], declared: bool, needed: &[String], facts: &BTreeMap<String, Vec<(String, i64)>>) -> (Vec<String>, Vec<String>) {
-    library_search_order_of(libs, declared, false, needed, facts)
-}
-
-/// library_search_order; `client`: the order is the client's link line's, the proposal the order the image implies.
-pub fn library_search_order_of(libs: &[String], declared: bool, client: bool, needed: &[String], facts: &BTreeMap<String, Vec<(String, i64)>>)
-                               -> (Vec<String>, Vec<String>) {
+/// The search order of the client's link line against the image: `libs` are the libraries of the link line in their
+/// order, `needed` the import libraries of the image's DLLs no library of the link line provides. The image's chains
+/// (`facts`, library_facts) are checked against the order and give the order the image implies, with the needed
+/// libraries among them. The order against the import directory's descriptor order is an error: LINK pulls the
+/// descriptors in the order it searches the import libraries, so the import directory would not be the image's. Any
+/// other contradiction is a note: what a section's first contributions or the Rich order show can also come from
+/// members the link does not pull as the original's did. (errors, notes)
+pub fn library_search_order(libs: &[String], needed: &[String], facts: &BTreeMap<String, Vec<(String, i64)>>) -> (Vec<String>, Vec<String>) {
     let key = |x: &str| name_of(x).to_lowercase();
     let mut all: Vec<String> = libs.to_vec();
     all.extend(needed.iter().filter(|n| !libs.iter().any(|l| key(l) == key(n))).cloned());
@@ -606,22 +516,16 @@ pub fn library_search_order_of(libs: &[String], declared: bool, client: bool, ne
     let proposal = order_libraries(&all, &chains);
     let mut errors = vec![];
     let order = libs.iter().map(|l| key(l)).collect::<Vec<_>>().join(" < ");
-    let mut notes = vec![if client {
-        format!("library order of the link line: {order}")
-    } else if declared {
-        format!("library order declared: {order}")
-    } else {
-        format!("library order: not declared (library_order), the import_defs' import libraries by file name, then the archives as declared: {order}")
-    }];
+    let mut notes = vec![format!("library order of the link line: {order}")];
     // the chains the order breaks: the first pair out of order of each, among the libraries of the link
     let at: HashMap<String, usize> = libs.iter().enumerate().map(|(i, l)| (key(l), i)).collect();
     let mut against = vec![];
     for (src, chain) in &chains {
         let ours: Vec<&String> = chain.iter().filter(|k| at.contains_key(*k)).collect();
         if let Some(w) = ours.windows(2).find(|w| at[w[0]] > at[w[1]]) {
-            if src == "import directory" && declared {
-                errors.push(format!("{}: {} before {}, but the image's import directory holds the descriptor of {} first (LINK pulls the \
-                                     descriptors in the order it searches the import libraries)", if client { "the link line" } else { "library_order" }, w[1], w[0], w[0]));
+            if src == "import directory" {
+                errors.push(format!("the link line: {} before {}, but the image's import directory holds the descriptor of {} first (LINK pulls the \
+                                     descriptors in the order it searches the import libraries)", w[1], w[0], w[0]));
             } else {
                 against.push(format!("{src} ({} before {})", w[1], w[0]));
             }
@@ -637,18 +541,10 @@ pub fn library_search_order_of(libs: &[String], declared: bool, client: bool, ne
             line += &format!("; ours against {}", against.join(", "));
         }
         match &proposal {
-            Some(o) if client && (!against.is_empty() || !errors.is_empty() || !needed.is_empty()) => {
+            Some(o) if !against.is_empty() || !errors.is_empty() || !needed.is_empty() => {
                 line += &format!("; the image implies the search order {}", o.iter().map(|l| key(l)).collect::<Vec<_>>().join(" < "));
                 if !needed.is_empty() {
                     line += &format!(" (with {}: the import libraries of the image's DLLs no library of the link line provides)",
-                                     needed.iter().map(|n| key(n)).collect::<Vec<_>>().join(", "));
-                }
-            }
-            Some(_) if client => {}
-            Some(o) if !declared || !against.is_empty() || !errors.is_empty() || !needed.is_empty() => {
-                line += &format!("; it gives library_order = [{}]", o.iter().map(|l| format!("\"{}\"", key(l))).collect::<Vec<_>>().join(", "));
-                if !needed.is_empty() {
-                    line += &format!(" (with {}: the import libraries of the image's DLLs no declared library provides)",
                                      needed.iter().map(|n| key(n)).collect::<Vec<_>>().join(", "));
                 }
             }
@@ -763,7 +659,7 @@ pub fn rich_order_note(image: &[(u32, u32, u32)], ours: &[(u32, u32, u32)], libs
     let ob_common: Vec<&str> = ob.iter().map(|x| x.1).filter(|n| common.contains(n)).collect();
     if common.len() > 1 && common != ob_common {
         line += &format!("; read backwards as LINK's load order, the comp ids only one library carries give the image's search order {} (ours: {}): \
-                          library_order can declare it", names(&oa), names(&ob));
+                          the link line's library order gives it", names(&oa), names(&ob));
     }
     Some(line)
 }
@@ -818,14 +714,13 @@ pub fn header_note(ours: &crate::pe::Image, image: &crate::pe::Image) -> String 
             _ => d.get(o..o + w).map(|b| format!("{:?}", String::from_utf8_lossy(b).trim_end_matches('\0'))).unwrap_or_else(|| "none".into()),
         }
     };
-    // the fields a declaration of the target sets (kind: /SUBSYSTEM, /DLL; base: /BASE): the declaration that gives
-    // the image's value
+    // the fields an option of the link sets (/SUBSYSTEM, /DLL, /BASE): the option that gives the image's value
     let declares = |name: &str, o: usize| -> String {
         let dll_bit = |d: &[u8]| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) & 0x2000);
         match name {
-            "ImageBase" => u32_of(y, o).map(|b| format!(": base = \"{b:#x}\" declares it")).unwrap_or_default(),
-            "Subsystem" => format!(": kind = \"{}\" declares it", image.kind()),
-            "Characteristics" if dll_bit(x) != dll_bit(y) => format!(": kind = \"{}\" declares it", image.kind()),
+            "ImageBase" => u32_of(y, o).map(|b| format!(": the link's /BASE:{b:#x} gives it")).unwrap_or_default(),
+            "Subsystem" => format!(": the link's /SUBSYSTEM gives it (the image is {})", image.kind()),
+            "Characteristics" if dll_bit(x) != dll_bit(y) => format!(": the link's /DLL gives it (the image is {})", image.kind()),
             _ => String::new(),
         }
     };
@@ -868,7 +763,7 @@ pub fn header_note(ours: &crate::pe::Image, image: &crate::pe::Image) -> String 
     format!("{head}: {}", labels.join(", "))
 }
 
-/// A data member of a declared archive: an object of COMDAT data only (no code, no relocations, every section a
+/// A data member of an archive of the link line: an object of COMDAT data only (no code, no relocations, every section a
 /// COMDAT that defines one external), GUID libraries (dxguid.lib, strmiids.lib) for one, whose data the image holds.
 pub struct DataMember {
     pub lib: String,
@@ -941,7 +836,7 @@ fn increasing_run(v: &[u32]) -> Vec<usize> {
     out
 }
 
-/// After the link: one note per data member of a declared archive (data_members), the linked image's placement of
+/// After the link: one note per data member of an archive of the link line (data_members), the linked image's placement of
 /// the image's data against the image's. `map`: the link map's symbols (decorated name -> (address, object)).
 /// LINK places the data an object contributes in its section order, so the image's order comes from the objects that
 /// define the data: the member's own section order (a name of the same bytes picks another section: the note says
@@ -1012,11 +907,9 @@ pub fn data_member_notes(m: &DataMember, map: &HashMap<String, (u32, String)>, r
 }
 
 /// The unresolved `__imp_` symbols of the link that name an import of the image (`__imp__f@8`: the import f or
-/// `_f@8`), as one error per DLL. `libs`: DLL lower case -> the library of the link that provides it (its library
-/// defines none of them); `found`: DLL lower case -> the library of its name in the library directories, for a DLL
-/// no declared library provides (no library of the link: library_order names one, or a module definition makes one).
-pub fn unresolved_imports(unresolved: &[String], imports: &[crate::pe::Import], libs: &HashMap<String, String>,
-                          found: &HashMap<String, Option<String>>) -> Vec<String> {
+/// `_f@8`), as one error per DLL. `libs`: DLL lower case -> the library of the link line that provides it (its
+/// library defines none of them).
+pub fn unresolved_imports(unresolved: &[String], imports: &[crate::pe::Import], libs: &HashMap<String, String>) -> Vec<String> {
     let mut per: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for u in unresolved {
         let Some(sym) = u.strip_prefix(crate::coff::IMPORT_PREFIX) else { continue };
@@ -1029,13 +922,9 @@ pub fn unresolved_imports(unresolved: &[String], imports: &[crate::pe::Import], 
         let more = if syms.len() > 8 { format!(" (+{} more)", syms.len() - 8) } else { String::new() };
         let list = format!("{}{more}", syms.iter().take(8).copied().collect::<Vec<_>>().join(", "));
         let name = tc.import_library_name(&dll);
-        match (libs.get(&dll.to_lowercase()), found.get(&dll.to_lowercase()).cloned().flatten()) {
-            (Some(lib), _) => format!("the import library of {dll} ({lib}) defines none of {} unresolved import symbol(s): {list}", syms.len()),
-            (None, Some(f)) => format!("no declared library provides {dll} ({} unresolved import symbol(s): {list}): name {name} in library_order (the \
-                                        library directories hold {f})", syms.len()),
-            (None, None) => format!("no declared library provides {dll} ({} unresolved import symbol(s): {list}) and the library directories hold no \
-                                     {name}: dcp libs hints DIR... finds an import library (lib_dirs, library_order), dcp libs def {dll} drafts a module \
-                                     definition (import_defs)", syms.len()),
+        match libs.get(&dll.to_lowercase()) {
+            Some(lib) => format!("the import library of {dll} ({lib}) defines none of {} unresolved import symbol(s): {list}", syms.len()),
+            None => format!("no library of the link line provides {dll} ({} unresolved import symbol(s): {list}): the build links no {name}", syms.len()),
         }
     }).collect()
 }
@@ -1082,7 +971,7 @@ pub fn resource_notes(ours: Result<Option<crate::pe::Resources>, String>, image:
                  size(&a), size(&b))]
 }
 
-/// The notes of the declared archives' data members (data_member_notes), the link map read for our placement.
+/// The notes of the link line's archives' data members (data_member_notes), the link map read for our placement.
 fn data_notes(img: &crate::pe::Image, archives: &[String], map_file: &str) -> Vec<String> {
     let mut members = vec![];
     let mut out = vec![];
@@ -1207,8 +1096,8 @@ pub fn exports_note(ours: &[crate::pe::Export], image: &[crate::pe::Export], nam
 pub fn draft_exports_def(img: &crate::pe::Image, src_at: &dyn Fn(u32) -> Option<String>, rel: &str) -> String {
     let module = img.export_dll_name().unwrap_or_default();
     let library = module.strip_suffix(".dll").unwrap_or(&module);
-    let head = vec![format!("{module}: the module definition dcp exports def drafted from the image's export table; commit it and declare it"),
-                    format!("in decompanion.toml (exports_def = \"{rel}\" with reason.exports_def). The link passes it to LINK as /DEF."),
+    let head = vec![format!("{module}: the module definition dcp exports def drafted from the image's export table ({rel}); commit it and"),
+                    "pass it to the build's link as /DEF.".into(),
                     "An entry NAME exports the function or datum the sources name NAME; NAME=SYMBOL one they name SYMBOL; @N is the".into(),
                     "ordinal, NONAME an export by ordinal only, DATA a datum.".into()];
     let exports: Vec<crate::vc6::DefExport> = img.exports().into_iter().map(|e| {
@@ -1232,7 +1121,7 @@ pub struct ExportsDraft {
 }
 
 /// `dcp exports def`: the draft of the target's export module definition (draft_exports_def, the source names of
-/// the store's last refresh), written to the declared exports_def, else src/<target>.def, when no file is there
+/// the store's last refresh), written to the link line's /DEF, else src/<target>.def, when no file is there
 /// yet; else returned to print.
 pub fn exports_def_command(p: &Project) -> Result<ExportsDraft, String> {
     use crate::cliread::{record, Tok};
@@ -1245,7 +1134,7 @@ pub fn exports_def_command(p: &Project) -> Result<ExportsDraft, String> {
     crate::storedb::st_open(&db).map_err(|e| e.to_string())?;
     let src: HashMap<i64, String> = crate::with_db(&db, |c| store::claims_of(c, &db, "source", None, |_| true)).map_err(|e| e.to_string())?
         .iter().filter(|f| &*f.rule == "L.src" && matches!(f.s("what"), Some("func" | "data"))).map(|f| (f.lo, f.s("symbol").unwrap_or("").to_string())).collect();
-    let (decl, _) = p.exports_def_decl();
+    let decl = p.target.build.as_ref().and_then(|tb| tb.def.clone()).map(|d| crate::vc6::rel_to(&p.root.to_string_lossy(), &d).replace('\\', "/"));
     let rel = decl.clone().unwrap_or_else(|| format!("src/{}.def", p.target_name));
     let text = draft_exports_def(&img, &|va| src.get(&(va as i64)).cloned(), &rel);
     let named = exports.iter().filter(|e| e.name.is_some()).count();
@@ -1263,7 +1152,7 @@ pub fn exports_def_command(p: &Project) -> Result<ExportsDraft, String> {
     }
     std::fs::write(&path, &text).map_err(|e| format!("{path}: {e}"))?;
     lines.push(format!("def: wrote the draft {rel}{}", if decl.is_some() { String::new() } else {
-        format!(" (declare it: exports_def = \"{rel}\" in [target] of decompanion.toml, with reason.exports_def)")
+        format!(" (pass it to the build's link: /DEF:{rel})")
     }));
     Ok(ExportsDraft { lines, draft: vec![] })
 }
@@ -1281,9 +1170,8 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     let root = p.root.to_string_lossy().into_owned();
     let db = p.store_path();
     crate::storedb::st_open(&db).map_err(|e| e.to_string())?;
-    let target = p.target.clone();
-    let img = crate::image(&target.path).map_err(|e| e.to_string())?;
-    let x = Ctx { p, root: root.clone(), db: db.clone(), img: img.clone(), tools: Tools::of(p) };
+    let img = crate::image(&p.target.path).map_err(|e| e.to_string())?;
+    let x = Ctx { p, root: root.clone(), db: db.clone(), img: img.clone() };
     let mut rep = LinkReport { target: p.target_name.clone(), unresolved: CLASSES.iter().map(|c| (c.to_string(), vec![])).collect(), ..Default::default() };
     let out_dir = match variant {
         Some((v, _)) => native_path(&format!("{root}/build/link/{}/{v}", p.target_name)),
@@ -1297,336 +1185,19 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     let default = p.targets[0].name.clone();
     let mapped: HashSet<String> = x.facts("name")?.iter().filter_map(|f| f.s("name").map(|n| n.to_string())).collect();
     rep.unaddressed = unaddressed(&scan, &plan, &p.target_name, &default, &mapped);
-    let (declared_units, units_reason) = p.units_decl();
-    if declared_units.is_some() && units_reason.is_empty() {
-        rep.errors.push("units is declared without a reason (reason.units)".into());
-    }
-    if !p.target.defines.is_empty() && p.defines_decl().1.is_empty() {
-        rep.errors.push("defines is declared without a reason (reason.defines)".into());
-    }
     let tus = crate::compile::tu_rows(&db).map_err(|e| e.to_string())?;
-    if !p.is_default_target() || declared_units.is_some() {
+    if !p.is_default_target() || p.target.units.is_some() {
         let (lits, held) = image_literals(&x, &root, &plan, &tus)?;
         let sections: Vec<(String, i64, i64)> = img.sections.iter()
             .map(|s| (s.name.clone(), (img.base + s.va) as i64, (img.base + s.va + s.vsize.max(s.raw_size)) as i64)).collect();
         let image = image_units(&scan, &p.target_name, &default, &sections, &lits, &held);
-        let linked: Option<Vec<String>> = match &p.target.build {
-            Some(tb) => Some(tb.units.iter().map(|u| u.file.clone()).collect()), // a library's unit among them, after the linked ones
-            None => declared_units.clone(),
-        };
-        rep.notes.extend(units_notes(&image, linked.as_deref(), &p.target_name, p.is_default_target(), p.client.is_some()));
+        rep.notes.extend(units_notes(&image, p.target.units.as_deref(), &p.target_name, p.is_default_target()));
     }
-    if p.client.is_some() {
-        return client_link(&x, rep, variant, &out_dir, &tus, t0);
-    }
-    let mut builds = x.facts("build")?;
-    // the objects in the target's declared units' order, else by the least address of their functions
-    let order = |f: &Claim| f.value.get("order").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
-    builds.sort_by(|a, b| (order(a), a.lo, a.s("tu")).cmp(&(order(b), b.lo, b.s("tu"))));
-    let ok = |f: &Claim| f.value.get("ok").and_then(|v| v.as_bool()) == Some(true);
-    let failed: Vec<&str> = builds.iter().filter(|f| !ok(f)).filter_map(|f| f.s("tu")).collect();
-    if !failed.is_empty() {
-        rep.errors.push(format!("units that do not compile: {}", failed.join(", ")));
-    }
-    let mut objs: Vec<(String, String)> = vec![];
-    for f in builds.iter().filter(|f| ok(f)) {
-        let u = f.s("tu").unwrap_or("");
-        if let Some(path) = variant.and_then(|(_, m)| m.get(u)) {
-            objs.push((u.to_string(), path.clone()));
-        } else if let Some(t) = tus.get(u) {
-            let path = crate::compile::obj_path(&root, &t.obj_hash);
-            if Path::new(&path).exists() {
-                objs.push((u.to_string(), path));
-            }
-        }
-    }
-    rep.objects = objs.len();
-    if objs.is_empty() {
-        rep.skipped = "no compiled unit".into();
-        return Ok(rep);
-    }
-    let parsed: Vec<(String, crate::coff::Obj)> = objs.iter()
-        .filter_map(|(u, path)| std::fs::read(path).ok().and_then(|d| crate::coff::Obj::parse(&d).ok()).map(|o| (u.clone(), o))).collect();
-    // library units (decl `libunit`): their objects go into their archive, not the object list
-    let targets: Vec<String> = p.targets.iter().map(|t| t.name.clone()).collect();
-    let (decls, _) = crate::decl::load(&crate::decl::files(&root), &root, &targets);
-    let lu = crate::decl::lib_units(&decls, &p.target_name, &targets[0]);
-    let lib_of = |u: &str| lu.get(u).and_then(|d| d.key("lib")).map(|k| k.s().to_string());
-    let mut members: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for (u, path) in &objs {
-        if let Some(l) = lib_of(u) {
-            members.entry(l.to_lowercase()).or_default().push((u.clone(), path.clone()));
-        }
-    }
-    let lib_units: Vec<(i64, String)> = lu.values().filter_map(|d| d.key("lib").map(|k| (d.lo, k.s().to_string()))).collect();
-    objs.retain(|(u, _)| lib_of(u).is_none());
-    rep.objects = objs.len();
-    rep.linked = objs.clone();
-    rep.map = native_path(&format!("{out_dir}/{}.map", p.target_name));
-    let names = x.facts("name")?;
-    let src_names: HashMap<i64, String> = x.facts("source")?.iter().filter(|f| f.s("what") == Some("func") && &*f.rule == "L.src")
-        .map(|f| (f.lo, f.s("symbol").unwrap_or("").to_string())).collect();
-    // the user entry the CRT start-up calls (S.entry.user: WinMain, main, DllMain at the image's address): the sources
-    // name it so, no stub calls it under another name (a stub is code the original does not have)
-    let entries: Vec<(i64, String)> = names.iter().filter(|f| f.s("origin") == Some("entry")).map(|f| (f.lo, f.s("name").unwrap_or("").to_string())).collect();
-    rep.errors.extend(entry_errors(&entries, &src_names));
-    // no generated object: a name that is another name of a datum stays unresolved (classify: aliases); the
-    // aliases.obj and entry.c / entry.obj an earlier dcp wrote go
-    for f in ["aliases.obj", "entry.c", "entry.obj"] {
-        let _ = std::fs::remove_file(native_path(&format!("{out_dir}/{f}")));
-    }
-    let archives: Vec<String> = p.lib_archives().unwrap_or_default();
-    let imports = img.imports();
-    // the DLLs in the import directory's order: facts to check the libraries against, never libraries of the link
-    let dlls = crate::implib::dlls_of(&imports);
-    let tc = crate::toolchain::Vc6;
-    let defs = match crate::implib::compile_defs(p, &x.tools) {
-        Ok(d) => d,
-        Err(e) => {
-            rep.errors.push(e);
-            vec![]
-        }
-    };
-    for d in defs.iter().filter(|d| !dlls.iter().any(|dll| tc.import_library_name(dll).eq_ignore_ascii_case(&name_of(&d.lib)))) {
-        rep.errors.push(format!("import_defs {}: the image imports no DLL whose import library is {}", d.rel, name_of(&d.lib)));
-    }
-    // the libraries of the link from declarations only (implib::resolve_libraries): library_order, each name a
-    // declared module definition's import library, a declared archive or the first of its name in the library
-    // directories; without it the definitions' libraries and the archives. LINK adds the default libraries the
-    // objects name (/DEFAULTLIB: LIBC, OLDNAMES) from the same directories (its LIB).
-    let (order_decl, order_reason) = p.library_order_decl();
-    if !order_decl.is_empty() && order_reason.is_empty() {
-        rep.errors.push("library_order is declared without a reason (reason.library_order)".into());
-    }
-    let dirs = x.library_dirs();
-    let def_libs: Vec<(String, String)> = defs.iter().map(|d| (d.rel.clone(), d.lib.clone())).collect();
-    let (mut libs, lib_errors) = crate::implib::resolve_libraries(&order_decl, &def_libs, &archives, &|n| crate::implib::find_library(&dirs, n));
-    rep.errors.extend(lib_errors);
-    // the library of the link that provides each DLL; the DLLs none provides (unresolved_imports, the proposal of
-    // library_search_order) with the library of their name in the library directories
-    let provider = crate::implib::library_of_dlls(&dlls, &libs);
-    let lib_of_dll: HashMap<String, String> = provider.iter().map(|(d, l)| (d.clone(), crate::vc6::rel_to(&root, l).replace('\\', "/"))).collect();
-    let undeclared = crate::implib::undeclared_dlls(&dlls, &libs, &|n| crate::implib::find_library(&dirs, n));
-    let needed: Vec<String> = undeclared.iter().map(|(d, _)| tc.import_library_name(d)).collect();
-    let found: HashMap<String, Option<String>> = undeclared.into_iter().map(|(d, f)| (d.to_lowercase(), f.map(|f| f.replace('\\', "/")))).collect();
-    // the declared archives that provide no DLL, linked unchanged; their data members against the image's after the
-    // link (data_member_notes)
-    let data_archives: Vec<String> = archives.iter().filter(|a| !provider.values().any(|l| l == *a)).cloned().collect();
-    for (key, units) in &members {
-        let Some(k) = libs.iter().position(|l| name_of(l).to_lowercase() == *key) else {
-            rep.errors.push(format!("library unit(s) {}: the archive {key} is not linked", units.iter().map(|u| u.0.as_str()).collect::<Vec<_>>().join(", ")));
-            continue;
-        };
-        // the archive with the units' objects added, by LIB again only when its inputs changed (the key: the
-        // toolchain, the declared archive's and the objects' contents): LIB stamps its members with the clock, so
-        // the archive's bytes, which the link's cache key digests, stay those of the last run of LIB
-        let dest = native_path(&format!("{out_dir}/{}", name_of(&libs[k])));
-        let source = libs[k].clone();
-        let unit_objs: Vec<String> = units.iter().map(|u| u.1.clone()).collect();
-        let mut key_parts = vec!["libunits".to_string(), "1".into(), x.tools.root.clone().unwrap_or_default(), crate::vc6::resolved("", &source),
-                                 fsmemo::sha256(&source).map_err(|e| format!("{source}: {e}"))?];
-        for o in &unit_objs {
-            key_parts.push(o.clone());
-            key_parts.push(fsmemo::sha256(o).map_err(|e| format!("{o}: {e}"))?);
-        }
-        let lib_key = sha256_parts(&key_parts);
-        let key_file = format!("{dest}.key");
-        let us = units.iter().map(|u| u.0.as_str()).collect::<Vec<_>>().join(", ");
-        let same = crate::vc6::resolved("", &source).to_lowercase() == crate::vc6::resolved("", &dest).to_lowercase();
-        libs[k] = dest.clone();
-        if !same && Path::new(&dest).exists() && std::fs::read_to_string(&key_file).ok().as_deref() == Some(lib_key.as_str()) {
-            rep.notes.push(format!("{} holds the library unit(s) {us}", name_of(&dest)));
-            continue;
-        }
-        let _ = std::fs::remove_file(&key_file);
-        if !same {
-            std::fs::copy(&source, &dest).map_err(|e| e.to_string())?;
-        }
-        match x.tools.add_library_members(&dest, &unit_objs)? {
-            Some(why) => rep.errors.push(format!("library unit(s) {us}: {why}")),
-            None => {
-                std::fs::write(&key_file, &lib_key).map_err(|e| e.to_string())?;
-                rep.notes.push(format!("{} holds the library unit(s) {us}", name_of(&dest)));
-            }
-        }
-    }
-    // the search order from declarations only; the image's facts (the Rich header with the archives' comp ids
-    // among them) check it and propose one (library_search_order)
-    let mut lib_ids = vec![];
-    let mut rich = vec![];
-    for l in &libs {
-        match x.archive_comp_ids(l) {
-            Ok(ids) => lib_ids.push((name_of(l).to_lowercase(), ids)),
-            Err(e) => rich.push(format!("Rich: {e}")),
-        }
-    }
-    let own: BTreeSet<u32> = parsed.iter().map(|(_, o)| o.comp_id().unwrap_or(0)).collect();
-    let image_import_libs: Vec<String> = dlls.iter().map(|d| tc.import_library_name(d)).collect();
-    let facts = x.library_facts(&lib_units, &image_import_libs, &lib_ids, &own)?;
-    let (order_errors, order_notes) = library_search_order(&libs, !order_decl.is_empty(), &needed, &facts);
-    rep.errors.extend(order_errors);
-    rep.notes.extend(order_notes);
-    // the declared link time stamp, through the toolchain's LNKCRT_TIME hook (vc6::link_time_hook)
-    let mut link_env: Vec<(String, String)> = vec![];
-    let (link_time, time_reason) = p.link_time_decl();
-    if let Some(t) = link_time {
-        if time_reason.is_empty() {
-            rep.errors.push("link_time is declared without a reason (reason.link_time)".into());
-        }
-        match x.tools.link_time_hook() {
-            Ok(()) => link_env.push(("LNKCRT_TIME".into(), format!("{t:#010x}"))),
-            Err(e) => rep.errors.push(format!("link_time {t:#010x}: the toolchain cannot stamp it: {e} (README: the toolchain's LNKCRT_TIME)")),
-        }
-    }
-    // the declared kind, base address and export module definition: LINK's /SUBSYSTEM or /DLL, /BASE, /DEF; the
-    // image's header and export table are facts to compare after the link (header_note, exports_note), never inputs
-    let (kind, kind_reason) = p.kind_decl();
-    let (base, base_reason) = p.base_decl();
-    let (exports_def, def_reason) = p.exports_def_decl();
-    for (key, declared, reason) in [("kind", kind.is_some(), &kind_reason), ("base", base.is_some(), &base_reason), ("exports_def", exports_def.is_some(), &def_reason)] {
-        if declared && reason.is_empty() {
-            rep.errors.push(format!("{key} is declared without a reason (reason.{key})"));
-        }
-    }
-    let kind_option = kind.as_deref().and_then(|k| crate::project::KINDS.iter().find(|x| x.0 == k)).map(|x| x.1.to_string());
-    let image_exports = img.exports();
-    let def_file = exports_def.as_deref().map(|r| p.expand(r));
-    if let (Some(rel), Some(path)) = (&exports_def, &def_file) {
-        if !Path::new(path).exists() {
-            rep.errors.push(format!("exports_def {rel}: no such file (dcp exports def drafts it)"));
-        }
-    } else if !image_exports.is_empty() {
-        rep.errors.push(format!("the image exports {} name(s) and the target declares no exports_def (dcp exports def drafts the module definition)",
-                                image_exports.len()));
-    }
-    // the image's exports whose function has no source yet: a fact of the image, listed with the undrafted names
-    let open_exports: Vec<(u32, String)> = image_exports.iter().filter(|e| e.forwarder.is_none() && !src_names.contains_key(&(e.va as i64)))
-        .map(|e| (e.va, format!("{}  (export, no source at {:#010x} yet)", e.name.clone().unwrap_or_else(|| format!("#{}", e.ordinal)), e.va))).collect();
-    // the declared resource scripts through RC (resources.rs): the .res files go last, LINK runs CVTRES on them
-    let mut res_files: Vec<String> = vec![];
-    let mut res_keys: Vec<String> = vec![];
-    match crate::resources::compile_scripts(p, &x.tools) {
-        Ok(cs) => {
-            for c in cs {
-                res_files.push(c.res);
-                res_keys.push(c.key);
-            }
-        }
-        Err(e) => {
-            res_keys.push(e.clone());
-            rep.errors.push(e);
-        }
-    }
-    let out = native_path(&format!("{out_dir}/{}", name_of(&target.path)));
-    let objects: Vec<String> = objs.iter().map(|o| o.1.clone()).chain(res_files).collect();
-    let job = LinkJob {
-        env: link_env.clone(), cwd: root.clone(), out: out.clone(), objects: objects.clone(), libraries: libs.clone(), kind_option: kind_option.clone(), base,
-        map_file: native_path(&format!("{out_dir}/{}.map", p.target_name)), def_file: def_file.clone(), rsp: native_path(&format!("{out_dir}/link.rsp")),
-    };
-    rep.out = crate::vc6::rel_to(&root, &out);
-    let mut parts = vec![serde_json::to_string(&objects.iter().chain(&libs).collect::<Vec<_>>()).unwrap_or_default()];
-    parts.extend(objects.iter().chain(&libs).map(|f| file_digest(f)));
-    parts.push(def_file.as_deref().map(|d| format!("{d}:{}", file_digest(d))).unwrap_or_default());
-    parts.push(format!("kind:{kind_option:?} base:{base:?}"));
-    parts.push("exports-notes:1".into());
-    parts.push("dropped:1".into());
-    parts.push("iat-notes:descriptors".into());
-    parts.push("hint-notes:1".into());
-    parts.push("libraries:declared".into());
-    parts.push(format!("implib:{}", defs.iter().map(|d| d.key.as_str()).collect::<Vec<_>>().join(",")));
-    parts.push("rsrc-notes:block".into());
-    parts.push("data-notes:1".into());
-    parts.push(format!("env:{link_env:?}"));
-    parts.push("header-notes:1".into());
-    parts.push(format!("rc:{}", res_keys.join("
-")));
-    let key = sha256_parts(&parts);
-    let cache = native_path(&format!("{out_dir}/link.json"));
-    let hit: Option<Value> = std::fs::read_to_string(&cache).ok().and_then(|t| serde_json::from_str(&t).ok());
-    let lines = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(|s| s.to_string())).collect() };
-    let settle = |rep: &mut LinkReport, link_ok: bool, raw_nonempty: bool| {
-        let others = rep.unresolved.iter().any(|(k, v)| k != "undrafted" && !v.is_empty());
-        rep.ok = rep.errors.is_empty() && (link_ok || (raw_nonempty && !others));
-    };
-    let unresolved_json = |u: &[(String, Vec<String>)]| -> Value { Value::Object(u.iter().map(|(k, v)| (k.clone(), json!(v))).collect()) };
-    if let Some(mut h) = hit.filter(|h| h["key"] == key.as_str() && h.get("raw").is_some()
-        && (Path::new(&out).exists() || h["link_ok"].as_bool() != Some(true))) {
-        let raw = lines(&h["raw"]);
-        rep.unresolved = x.classify(&raw)?;
-        rep.cached = true;
-        add_open_exports(&mut rep.unresolved, &open_exports);
-        let now = unresolved_json(&rep.unresolved);
-        if h.get("unresolved") != Some(&now) {
-            h["unresolved"] = now;
-            std::fs::write(&cache, serde_json::to_string(&h).unwrap_or_default()).map_err(|e| e.to_string())?;
-        }
-        rep.notes.extend(lines(&h["iat"]).into_iter().chain(lines(&h["hints"])).chain(lines(&h["rsrc"])).chain(lines(&h["data"]))
-            .chain(lines(&h["header"])).chain(lines(&h["exports"])).chain(lines(&h["rich"])));
-        rep.dropped = lines(&h["dropped"]);
-        if h["link_ok"].as_bool() == Some(true) {
-            let unit_of: HashMap<String, String> = objs.iter().map(|(u, o)| (name_of(o).to_lowercase(), u.clone())).collect();
-            let map_text = std::fs::read_to_string(&job.map_file).unwrap_or_default();
-            rep.kept = kept_lines(&map_text, &rep.unaddressed, &|o| unit_of.get(&o.to_lowercase()).cloned(), &p.target_name);
-        }
-        rep.errors.extend(lines(&h["errors"]));
-        rep.errors.extend(unresolved_imports(&raw, &imports, &lib_of_dll, &found));
-        settle(&mut rep, h["link_ok"].as_bool() == Some(true), !raw.is_empty());
-        rep.ms = t0.elapsed().as_millis() as i64;
-        return Ok(rep);
-    }
-    let _ = std::fs::remove_file(&out);
-    let mut res = x.tools.link(&job)?;
-    std::fs::write(native_path(&format!("{out_dir}/link.log")), &res.log).map_err(|e| e.to_string())?;
-    let (mut iat, mut hints, mut rsrc, mut data, mut header, mut exports) = (vec![], vec![], vec![], vec![], vec![], vec![]);
-    if res.ok {
-        match std::fs::read(&out).map_err(|e| format!("{out}: {e}")).and_then(crate::pe::Image::parse) {
-            Ok(ours) => {
-                if !imports.is_empty() {
-                    let theirs = ours.imports();
-                    iat.push(crate::importfix::descriptor_note(&theirs, &imports));
-                    iat.extend(crate::importfix::iat_notes(&crate::importfix::iat_order(&theirs, &imports)));
-                    hints = crate::importfix::hint_notes(&crate::importfix::hint_rows(&theirs, &imports), &lib_of_dll);
-                }
-                rsrc = resource_notes(ours.resources(), img.resources());
-                data = data_notes(&img, &data_archives, &job.map_file);
-                header.push(header_note(&ours, &img));
-                let map_text = std::fs::read_to_string(&job.map_file).unwrap_or_default();
-                let mut at: HashMap<u32, String> = HashMap::new();
-                for (va, _, name, _) in crate::debugger::map_rows(&map_text).0 {
-                    at.entry(va).or_insert_with(|| crate::debugger::c_name(&name));
-                }
-                exports.extend(exports_note(&ours.exports(), &image_exports, (ours.export_dll_name(), img.export_dll_name()), &|va| at.get(&va).cloned(), &|va| src_names.get(&(va as i64)).cloned()));
-                rich.extend(rich_order_note(&img.rich(), &ours.rich(), &lib_ids, &own));
-            }
-            Err(e) => res.errors.push(format!("the linked image: {e}")),
-        }
-        rep.notes.extend(iat.iter().chain(&hints).chain(&rsrc).chain(&data).chain(&header).chain(&exports).chain(&rich).cloned());
-    }
-    // the functions of the original that /OPT:REF discarded from our objects (LINK's /VERBOSE log)
-    let unit_of: HashMap<String, String> = objs.iter().map(|(u, o)| (name_of(o).to_lowercase(), u.clone())).collect();
-    let addr_of: HashMap<&str, i64> = src_names.iter().map(|(a, n)| (n.as_str(), *a)).collect();
-    rep.dropped = dropped_lines(&res.log, &|o| unit_of.get(&o.to_lowercase()).cloned(), &|n| addr_of.get(n).copied());
-    if res.ok {
-        let map_text = std::fs::read_to_string(&job.map_file).unwrap_or_default();
-        rep.kept = kept_lines(&map_text, &rep.unaddressed, &|o| unit_of.get(&o.to_lowercase()).cloned(), &p.target_name);
-    }
-    rep.unresolved = x.classify(&res.unresolved)?;
-    add_open_exports(&mut rep.unresolved, &open_exports);
-    rep.errors.extend(res.errors.iter().cloned());
-    rep.errors.extend(unresolved_imports(&res.unresolved, &imports, &lib_of_dll, &found));
-    settle(&mut rep, res.ok, !res.unresolved.is_empty());
-    for (k, ls) in &rep.unresolved {
-        std::fs::write(native_path(&format!("{out_dir}/unresolved-{k}.txt")), ls.iter().map(|l| format!("{l}\n")).collect::<String>()).map_err(|e| e.to_string())?;
-    }
-    let j = json!({"key": key, "ok": rep.ok, "link_ok": res.ok, "raw": res.unresolved, "unresolved": unresolved_json(&rep.unresolved), "errors": res.errors, "iat": iat, "hints": hints, "rsrc": rsrc, "data": data,
-                   "header": header, "exports": exports, "rich": rich, "dropped": rep.dropped});
-    std::fs::write(&cache, serde_json::to_string(&j).unwrap_or_default()).map_err(|e| e.to_string())?;
-    rep.ms = t0.elapsed().as_millis() as i64;
-    Ok(rep)
+    client_link(&x, rep, variant, &out_dir, &tus, t0)
 }
 
 /// The full link of a target of the client's build (ninja.rs): its link command replayed with /VERBOSE and /MAP into
-/// build/link/<target>/ (a variant's objects in place of its units'), then the same report as a declared link's: the
+/// build/link/<target>/ (a variant's objects in place of its units'), then the report: the
 /// classes of the unresolved names, the image's library order, imports, hints, resources, data, header, exports and
 /// Rich against the original's, what /OPT:REF dropped and kept. Its own notes: the replay against the client's image
 /// (the same bytes: the replay changes nothing of the image) and the client's image against the original.
@@ -1636,7 +1207,7 @@ fn client_link(x: &Ctx, mut rep: LinkReport, variant: Option<(&str, &HashMap<Str
     let root = &x.root;
     let img = &x.img;
     let Some(tb) = p.target.build.clone() else {
-        rep.skipped = format!("the client's build is not configured (no build.ninja in {})", p.client.as_ref().map(|b| b.dir.as_str()).unwrap_or(""));
+        rep.skipped = format!("the client's build is not configured (no build.ninja in {})", p.client.dir);
         return Ok(rep);
     };
     let key_of = |s: &str| s.to_lowercase();
@@ -1668,7 +1239,7 @@ fn client_link(x: &Ctx, mut rep: LinkReport, variant: Option<(&str, &HashMap<Str
         .map(|f| (f.lo, f.s("symbol").unwrap_or("").to_string())).collect();
     let entries: Vec<(i64, String)> = names.iter().filter(|f| f.s("origin") == Some("entry")).map(|f| (f.lo, f.s("name").unwrap_or("").to_string())).collect();
     rep.errors.extend(entry_errors(&entries, &src_names));
-    let archives: Vec<String> = p.lib_archives().unwrap_or_default();
+    let archives: Vec<String> = p.lib_archives();
     let imports = img.imports();
     let dlls = crate::implib::dlls_of(&imports);
     let tc = crate::toolchain::Vc6;
@@ -1676,7 +1247,6 @@ fn client_link(x: &Ctx, mut rep: LinkReport, variant: Option<(&str, &HashMap<Str
     let provider = crate::implib::library_of_dlls(&dlls, &libs);
     let lib_of_dll: HashMap<String, String> = provider.iter().map(|(d, l)| (d.clone(), crate::vc6::rel_to(root, l).replace('\\', "/"))).collect();
     let needed: Vec<String> = dlls.iter().filter(|d| !provider.contains_key(*d)).map(|d| tc.import_library_name(d)).collect();
-    let found: HashMap<String, Option<String>> = dlls.iter().filter(|d| !provider.contains_key(*d)).map(|d| (d.to_lowercase(), None)).collect();
     let data_archives: Vec<String> = archives.iter().filter(|a| !provider.values().any(|l| l == *a)).cloned().collect();
     let mut lib_ids = vec![];
     let mut rich = vec![];
@@ -1693,7 +1263,7 @@ fn client_link(x: &Ctx, mut rep: LinkReport, variant: Option<(&str, &HashMap<Str
         .filter_map(|d| d.key("lib").map(|k| (d.lo, k.s().to_string()))).collect();
     let image_import_libs: Vec<String> = dlls.iter().map(|d| tc.import_library_name(d)).collect();
     let facts = x.library_facts(&lib_units, &image_import_libs, &lib_ids, &own)?;
-    let (order_errors, order_notes) = library_search_order_of(&libs, true, true, &needed, &facts);
+    let (order_errors, order_notes) = library_search_order(&libs, &needed, &facts);
     rep.errors.extend(order_errors);
     rep.notes.extend(order_notes);
     let image_exports = img.exports();
@@ -1730,7 +1300,7 @@ fn client_link(x: &Ctx, mut rep: LinkReport, variant: Option<(&str, &HashMap<Str
             rep.kept = kept_lines(&map_text, &rep.unaddressed, &|o| unit_of.get(&o.to_lowercase()).cloned(), &p.target_name);
         }
         rep.errors.extend(lines(&h["errors"]));
-        rep.errors.extend(unresolved_imports(&raw, &imports, &lib_of_dll, &found));
+        rep.errors.extend(unresolved_imports(&raw, &imports, &lib_of_dll));
         settle(&mut rep, h["link_ok"].as_bool() == Some(true), !raw.is_empty());
         rep.ms = t0.elapsed().as_millis() as i64;
         return Ok(rep);
@@ -1798,7 +1368,7 @@ fn client_link(x: &Ctx, mut rep: LinkReport, variant: Option<(&str, &HashMap<Str
     rep.unresolved = x.classify(&res.unresolved)?;
     add_open_exports(&mut rep.unresolved, &open_exports);
     rep.errors.extend(res.errors.iter().cloned());
-    rep.errors.extend(unresolved_imports(&res.unresolved, &imports, &lib_of_dll, &found));
+    rep.errors.extend(unresolved_imports(&res.unresolved, &imports, &lib_of_dll));
     settle(&mut rep, res.ok, !res.unresolved.is_empty());
     for (k, ls) in &rep.unresolved {
         std::fs::write(native_path(&format!("{out_dir}/unresolved-{k}.txt")), ls.iter().map(|l| format!("{l}\n")).collect::<String>()).map_err(|e| e.to_string())?;
@@ -1815,16 +1385,6 @@ fn first_difference(ours: &[u8], theirs: &[u8]) -> String {
     let first = ours.iter().zip(theirs).position(|(a, b)| a != b).unwrap_or(ours.len().min(theirs.len()));
     let size = if ours.len() == theirs.len() { String::new() } else { format!(", {} bytes against {}", ours.len(), theirs.len()) };
     format!("{n} of {} bytes differ, first at file offset {first:#x}{size}", theirs.len())
-}
-
-/// link.classify: the classes of these unresolved externals.
-#[cfg(test)]
-pub fn link_classify(p: &crate::project::Project, names: Vec<String>) -> Result<Vec<(String, Vec<String>)>> {
-    let db = p.store_path();
-    crate::storedb::st_open(&db)?;
-    let img = crate::image(&p.target.path)?;
-    let x = Ctx { p, root: p.root.to_string_lossy().into_owned(), db, img, tools: Tools::of(p) };
-    Ok(x.classify(&names).map_err(crate::error::Error::runtime)?.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
 
 #[cfg(test)]
@@ -1866,15 +1426,11 @@ mod tests {
         let imp = |dll: &str, n: &str| crate::pe::Import { dll: dll.into(), name: Some(n.into()), ordinal: None, slot: 0, hint: None };
         let imports = [imp("mss32.dll", "_AIL_startup@0"), imp("DDRAW.dll", "DirectDrawCreate"), imp("KERNEL32.dll", "Sleep")];
         let libs: HashMap<String, String> = [("mss32.dll".to_string(), "build/implib/t/mss32.lib".to_string())].into();
-        // DDRAW.dll and KERNEL32.dll: no declared library provides them; the library directories hold kernel32.lib
-        let found: HashMap<String, Option<String>> = [("ddraw.dll".to_string(), None), ("kernel32.dll".to_string(), Some("C:/sdk/KERNEL32.LIB".to_string()))].into();
+        // DDRAW.dll and KERNEL32.dll: no library of the link line provides them
         let un: Vec<String> = ["__imp__AIL_startup@0", "__imp__DirectDrawCreate@12", "_f@4", "__imp__Other@4", "__imp__Sleep@4"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(unresolved_imports(&un, &imports, &libs, &found),
-                   ["no declared library provides DDRAW.dll (1 unresolved import symbol(s): __imp__DirectDrawCreate@12) and the library directories \
-                     hold no ddraw.lib: dcp libs hints DIR... finds an import library (lib_dirs, library_order), dcp libs def DDRAW.dll drafts a \
-                     module definition (import_defs)",
-                    "no declared library provides KERNEL32.dll (1 unresolved import symbol(s): __imp__Sleep@4): name kernel32.lib in library_order \
-                     (the library directories hold C:/sdk/KERNEL32.LIB)",
+        assert_eq!(unresolved_imports(&un, &imports, &libs),
+                   ["no library of the link line provides DDRAW.dll (1 unresolved import symbol(s): __imp__DirectDrawCreate@12): the build links no ddraw.lib",
+                    "no library of the link line provides KERNEL32.dll (1 unresolved import symbol(s): __imp__Sleep@4): the build links no kernel32.lib",
                     "the import library of mss32.dll (build/implib/t/mss32.lib) defines none of 1 unresolved import symbol(s): __imp__AIL_startup@0"]);
     }
 
@@ -1946,39 +1502,32 @@ mod tests {
     }
 
     #[test]
-    fn library_order_declared_only() {
+    fn library_order_of_the_link_line() {
         let mut facts: BTreeMap<String, Vec<(String, i64)>> = BTreeMap::new();
         facts.insert("import directory".into(), vec![("user32.lib".into(), 0), ("mss32.lib".into(), 1), ("ddraw.lib".into(), 2), ("kernel32.lib".into(), 3)]);
         facts.insert("Rich".into(), vec![("dxguid.lib".into(), 3), ("ddraw.lib".into(), 5)]);
         facts.insert(".text".into(), vec![("libc.lib".into(), 0x5000), ("mss32.lib".into(), 0x4000)]);
         let paths = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
-        // nothing declared: the link has the declared archives only; the import libraries of the image's DLLs no
-        // declared library provides are in the proposal, a complete library_order to paste
+        // the import libraries of the image's DLLs no library of the link line provides are in the implied order
         let needed = paths(&["user32.lib", "mss32.lib", "ddraw.lib", "kernel32.lib"]);
-        let (errors, notes) = library_search_order(&paths(&["C:/vc/LIBC.LIB", "C:/dx/dxguid.lib"]), false, &needed, &facts);
+        let (errors, notes) = library_search_order(&paths(&["C:/vc/LIBC.LIB", "C:/dx/dxguid.lib"]), &needed, &facts);
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(notes, ["library order: not declared (library_order), the import_defs' import libraries by file name, then the archives as \
-                            declared: libc.lib < dxguid.lib",
+        assert_eq!(notes, ["library order of the link line: libc.lib < dxguid.lib",
                            "library order of the image: .text: mss32.lib < libc.lib; Rich: dxguid.lib < ddraw.lib; import directory: user32.lib < \
-                            mss32.lib < ddraw.lib < kernel32.lib; it gives library_order = [\"dxguid.lib\", \"user32.lib\", \"mss32.lib\", \"libc.lib\", \
-                            \"ddraw.lib\", \"kernel32.lib\"] (with user32.lib, mss32.lib, ddraw.lib, kernel32.lib: the import libraries of the image's \
-                            DLLs no declared library provides)"]);
-        // no chain at all: the needed libraries still give the line
-        let (_, notes) = library_search_order(&[], false, &paths(&["kernel32.lib"]), &BTreeMap::new());
-        assert_eq!(notes[1], "library order of the image: no chain orders the libraries; it gives library_order = [\"kernel32.lib\"] (with \
-                              kernel32.lib: the import libraries of the image's DLLs no declared library provides)");
-        // the proposal declared: nothing against it, no proposal
+                            mss32.lib < ddraw.lib < kernel32.lib; the image implies the search order dxguid.lib < user32.lib < mss32.lib < libc.lib < \
+                            ddraw.lib < kernel32.lib (with user32.lib, mss32.lib, ddraw.lib, kernel32.lib: the import libraries of the image's DLLs no \
+                            library of the link line provides)"]);
+        // the image's order: nothing against it, no proposal
         let libs = paths(&["C:/sdk/user32.lib", "C:/dx/mss32.lib", "C:/vc/LIBC.LIB", "C:/dx/dxguid.lib", "C:/dx/DDRAW.LIB", "C:/sdk/kernel32.lib"]);
-        let (errors, notes) = library_search_order(&libs, true, &[], &facts);
+        let (errors, notes) = library_search_order(&libs, &[], &facts);
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(notes[0], "library order declared: user32.lib < mss32.lib < libc.lib < dxguid.lib < ddraw.lib < kernel32.lib");
-        assert!(!notes[1].contains("ours against") && !notes[1].contains("it gives"), "{notes:?}");
-        // against the import directory: an error; against Rich: a note with the proposal
+        assert!(!notes[1].contains("ours against") && !notes[1].contains("implies"), "{notes:?}");
+        // against the import directory: an error; against Rich: a note with the implied order
         let libs = paths(&["C:/sdk/kernel32.lib", "C:/sdk/user32.lib", "C:/dx/mss32.lib", "C:/dx/DDRAW.LIB", "C:/dx/dxguid.lib", "C:/vc/LIBC.LIB"]);
-        let (errors, notes) = library_search_order(&libs, true, &[], &facts);
-        assert_eq!(errors, ["library_order: kernel32.lib before ddraw.lib, but the image's import directory holds the descriptor of ddraw.lib \
+        let (errors, notes) = library_search_order(&libs, &[], &facts);
+        assert_eq!(errors, ["the link line: kernel32.lib before ddraw.lib, but the image's import directory holds the descriptor of ddraw.lib \
                              first (LINK pulls the descriptors in the order it searches the import libraries)"]);
-        assert!(notes[1].contains("ours against Rich (ddraw.lib before dxguid.lib); it gives library_order = ["), "{notes:?}");
+        assert!(notes[1].contains("ours against Rich (ddraw.lib before dxguid.lib); the image implies the search order "), "{notes:?}");
     }
 
     #[test]
@@ -1993,7 +1542,7 @@ mod tests {
         assert_eq!(rich_order_note(&image, &ours, &libs, &own).unwrap(),
                    "Rich order: ours 28.9178 29.9178 25.9210 4.8447 1.0 48.9044; the image's 28.9178 25.9210 29.9178 4.8447 1.0 48.9044; read \
                     backwards as LINK's load order, the comp ids only one library carries give the image's search order mss32.lib < dxguid.lib < \
-                    ddraw.lib < strmiids.lib (ours: mss32.lib < ddraw.lib < dxguid.lib < strmiids.lib): library_order can declare it");
+                    ddraw.lib < strmiids.lib (ours: mss32.lib < ddraw.lib < dxguid.lib < strmiids.lib): the link line's library order gives it");
         assert!(rich_order_note(&image, &image, &libs, &own).is_none());
     }
 
@@ -2011,9 +1560,9 @@ mod tests {
                    "header: 10 of 1024 bytes differ: Rich entry order, TimeDateStamp (ours 0x60000000, the image's 0x3f7a0000)");
     }
 
-    /// The fields a declaration sets name it: ImageBase (base), Subsystem and the DLL characteristic (kind).
+    /// The fields a link option sets name it: ImageBase (/BASE), Subsystem and the DLL characteristic (/DLL).
     #[test]
-    fn header_names_the_declaration() {
+    fn header_names_the_link_option() {
         use crate::pe::testpe::build;
         let parse = |d: Vec<u8>| crate::pe::Image::parse(d).unwrap();
         let image = parse(build(None));
@@ -2022,8 +1571,8 @@ mod tests {
         ours[pe + 23] &= !0x20; // Characteristics: the DLL bit (0x2000) cleared
         ours[pe + 24 + 28..pe + 24 + 32].copy_from_slice(&0x0040_0000u32.to_le_bytes());
         let note = header_note(&parse(ours), &image);
-        assert!(note.contains(&format!("ImageBase (ours 0x400000, the image's {:#x}: base = \"{:#x}\" declares it)", image.base, image.base)), "{note}");
-        assert!(note.contains("Characteristics (ours ") && note.contains(": kind = \"dll\" declares it)"), "{note}");
+        assert!(note.contains(&format!("ImageBase (ours 0x400000, the image's {:#x}: the link's /BASE:{:#x} gives it)", image.base, image.base)), "{note}");
+        assert!(note.contains("Characteristics (ours ") && note.contains(": the link's /DLL gives it (the image is dll))"), "{note}");
     }
 
     #[test]
@@ -2037,26 +1586,26 @@ mod tests {
         assert!(entry_errors(&[(0x402000, "DllMain".into())], &src).is_empty());
     }
 
-    /// The units notes: a declared unit without trace, an undeclared unit the image holds, the proposal in the image's
-    /// order; nothing when the declaration is the image's; the default target without a declaration gets none.
+    /// The units notes: a linked unit without trace, a unit the image holds that the build does not link, the image's
+    /// order; nothing when the link order is the image's; the default target without a build gets none.
     #[test]
     fn units_against_the_image() {
         let iu = |file: &str, kind: &'static str, at: i64| ImageUnit { file: file.into(), kind, at, note: String::new() };
         let image = vec![iu("src/srv/ai.c", "code", 0x10001000), iu("src/gs.c", "data", 0x10003000), iu("src/cm.c", "code", 0x10002000)];
         let d = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert!(units_notes(&image, Some(&d(&["src/srv/ai.c", "src/x.c", "src/gs.c", "src/cm.c"])), "server", false, false)
+        assert!(units_notes(&image, Some(&d(&["src/srv/ai.c", "src/x.c", "src/gs.c", "src/cm.c"])), "server", false)
             == ["units: server's image shows no trace of src/x.c (no function or datum of it has an address of server)",
-                "units = [\"src/srv/ai.c\", \"src/gs.c\", \"src/cm.c\"]  (proposed from server's image, in its order; evidence: src/srv/ai.c code 0x10001000, \
-                 src/gs.c data 0x10003000, src/cm.c code 0x10002000)"]);
-        let n = units_notes(&image, Some(&d(&["src/cm.c", "src/srv/ai.c"])), "server", false, false);
-        assert_eq!(n[0], "units: server's image holds data of src/gs.c (at 0x10003000); the declared units do not name it");
-        assert!(n[1].starts_with("units = [\"src/srv/ai.c\", \"src/gs.c\", \"src/cm.c\"]"));
-        assert!(units_notes(&image, Some(&d(&["src/srv/ai.c", "src/gs.c", "src/cm.c"])), "server", false, false).is_empty());
-        assert_eq!(units_notes(&image, None, "server", false, false).len(), 1);
-        assert!(units_notes(&image, None, "exe", true, false).is_empty());
+                "units of server's image in its order: \"src/srv/ai.c\", \"src/gs.c\", \"src/cm.c\"  (the build's link order differs; evidence: \
+                 src/srv/ai.c code 0x10001000, src/gs.c data 0x10003000, src/cm.c code 0x10002000)"]);
+        let n = units_notes(&image, Some(&d(&["src/cm.c", "src/srv/ai.c"])), "server", false);
+        assert_eq!(n[0], "units: server's image holds data of src/gs.c (at 0x10003000); the build does not link it");
+        assert!(n[1].starts_with("units of server's image in its order: \"src/srv/ai.c\", \"src/gs.c\", \"src/cm.c\""));
+        assert!(units_notes(&image, Some(&d(&["src/srv/ai.c", "src/gs.c", "src/cm.c"])), "server", false).is_empty());
+        assert_eq!(units_notes(&image, None, "server", false).len(), 1);
+        assert!(units_notes(&image, None, "exe", true).is_empty());
         // a unit of data only carries where its data lies
         let net = ImageUnit { file: "src/net.c".into(), kind: "data", at: 0x10027950, note: ".data 0x10027950 between mem and trees".into() };
-        assert!(units_notes(&[iu("src/mem.c", "code", 0x10001000), net, iu("src/trees.c", "code", 0x10002000)], None, "server", false, false)[0]
+        assert!(units_notes(&[iu("src/mem.c", "code", 0x10001000), net, iu("src/trees.c", "code", 0x10002000)], None, "server", false)[0]
             .ends_with("evidence: src/mem.c code 0x10001000, src/net.c data 0x10027950 (.data 0x10027950 between mem and trees), src/trees.c code 0x10002000)"));
     }
 
@@ -2116,6 +1665,6 @@ mod tests {
         let body: Vec<&str> = text.lines().filter(|l| !l.starts_with(';')).collect();
         assert_eq!(body, ["LIBRARY net", "EXPORTS", &format!("    Start=net_Start @1 ; {start:#010x}"),
                           &format!("    ord2 @2 NONAME ; {:#010x}, no source yet", ex[1].va), "    Fwd = K32.Sleep @3"]);
-        assert!(text.starts_with("; net.dll: the module definition dcp exports def drafted") && text.contains("exports_def = \"src/net.def\""), "{text}");
+        assert!(text.starts_with("; net.dll: the module definition dcp exports def drafted") && text.contains("(src/net.def)"), "{text}");
     }
 }

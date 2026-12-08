@@ -32,7 +32,7 @@ pub struct Ctx {
 #[serde(default)]
 pub struct Inputs {
     pub root: Option<String>,   // the toolchain's root, expanded
-    pub archives: Vec<String>,  // the target's library archives (none while `libs` waits)
+    pub archives: Vec<String>,  // the archives of the target's link line
     pub libs: Vec<String>,      // the target's library archives
     pub decl: Value,            // the target's toolchain declaration
     pub target: String,

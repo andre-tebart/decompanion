@@ -695,8 +695,8 @@ pub fn s_thunk(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
 
 // ------------------------------------------------------------------------------------------------ C.toolchain, S2
 
-/// checks.declared_build: the last run of digits of a declaration ('cl 12.00.9044' -> 9044).
-fn declared_build(d: &str) -> Option<i64> {
+/// The build a version names: its last run of digits ('cl 12.00.9044' -> 9044).
+fn named_build(d: &str) -> Option<i64> {
     let b = d.as_bytes();
     let end = b.iter().rposition(|c| c.is_ascii_digit())? + 1;
     let start = b[..end].iter().rposition(|c| !c.is_ascii_digit()).map(|i| i + 1).unwrap_or(0);
@@ -724,31 +724,18 @@ fn quote_str(s: &str) -> String {
     out
 }
 
-fn truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64() != Some(0.0),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
-
-/// C.toolchain: the target's toolchain declaration against the Rich header's candidates.
+/// C.toolchain: the toolchain of the client's build (the builds its VC6 installation makes) against the Rich
+/// header's candidates.
 pub fn c_toolchain(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
     let img = image(&ctx.image)?;
     let x = inputs(ctx)?;
     let tc = crate::toolchain::Vc6;
     let decl = &x.decl;
     let t = x.target.as_str();
-    let by = format!("decl:decompanion.toml:{t}");
+    let by = "build".to_string();
     let base = img.base as i64;
-    for key in ["compiler", "linker", "cflags"] {
-        let reason = decl["reasons"][key].as_str().unwrap_or("");
-        if truthy(&decl[key]) && reason.trim().is_empty() {
-            out.finding("error", "C.toolchain", base, base + 1, format!("target {t}: the {key} declaration has no reason"), &by);
-        }
+    if decl["root"].as_str().unwrap_or("").is_empty() {
+        return Ok(()); // the build is not configured yet: no toolchain to check
     }
     let Some(rich) = facts(ctx, db, "toolchain")?.into_iter().next() else { return Ok(()) };
     for (key, list) in [("compiler", "compilers"), ("linker", "linkers")] {
@@ -761,13 +748,14 @@ pub fn c_toolchain(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
                                                  c["tool"].as_str().unwrap_or(""), c["count"])).collect::<Vec<_>>().join(", ");
         let d = decl[key].as_str().unwrap_or("");
         if d.is_empty() {
-            out.finding2("error", "C.toolchain", base, base + 1, format!("target {t}: no {key} declared; the Rich header's {key} candidates: {spelled}"), &by, &rich.by);
+            out.finding2("error", "C.toolchain", base, base + 1, format!("target {t}: the build's toolchain ({}) reports no {key} build; the Rich header's {key} candidates: {spelled}",
+                                  decl["root"].as_str().unwrap_or("")), &by, &rich.by);
             continue;
         }
-        let b = declared_build(d);
+        let b = named_build(d);
         if !cands.iter().any(|c| c["build"].as_i64() == b) {
             out.finding2("error", "C.toolchain", base, base + 1,
-                          format!("target {t}: declared {key} {} names build {}, no {key} entry of the Rich header has it (candidates: {spelled})", quote_str(d),
+                          format!("target {t}: the build's {key} {} is build {}, no {key} entry of the Rich header has it (candidates: {spelled})", quote_str(d),
                                   b.map(|b| b.to_string()).unwrap_or_else(|| "none".into())), &by, &rich.by);
         }
     }
@@ -779,7 +767,7 @@ pub fn s2_rich_members(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> 
     let img = image(&ctx.image)?;
     let x = inputs(ctx)?;
     let Some(rich) = facts(ctx, db, "toolchain")?.into_iter().next() else { return Ok(()) };
-    let Some(b) = declared_build(x.decl["compiler"].as_str().unwrap_or("")) else { return Ok(()) };
+    let Some(b) = named_build(x.decl["compiler"].as_str().unwrap_or("")) else { return Ok(()) };
     let members: HashSet<String> = facts(ctx, db, "unit")?.iter().filter_map(|f| f.s("tu").map(|s| s.to_string())).collect();
     let counted: i64 = rich.value["compilers"].as_array().into_iter().flatten().filter(|c| c["build"].as_i64() != Some(b)).filter_map(|c| c["count"].as_i64()).sum();
     if counted != 0 && (members.len() as i64) < counted {
@@ -819,17 +807,19 @@ mod tests {
         let r = &of(&rows, "toolchain")[0].2;
         assert_eq!(r["entries"][1]["archive_objects"], 1);
         k.record("S.rich", &[], &x);
-        let decl = |c: &str, reason: &str| json!({"toolchain": "vc6", "target": "t", "decl": {"compiler": c, "linker": "link 6.00.8447", "cflags": ["/O2"],
-                                                   "reasons": {"compiler": reason, "linker": "x", "cflags": "x"}}}).to_string();
-        let (_, c) = k.run("C.toolchain", &["S.rich"], &decl("cl 12.00.9044", "x"));
+        let decl = |root: &str, c: &str| json!({"toolchain": "vc6", "target": "t", "decl": {"root": root, "compiler": c, "linker": "link 6.00.8447",
+                                                                                         "cflags": ["/O2"]}}).to_string();
+        let (_, c) = k.run("C.toolchain", &["S.rich"], &decl("C:/vc", "cl 12.00.9044"));
         assert!(c.is_empty());
-        let (_, c) = k.run("C.toolchain", &["S.rich"], &decl("cl 12.00.8168", ""));
+        // no build configured: nothing to check
+        let (_, c) = k.run("C.toolchain", &["S.rich"], &decl("", ""));
+        assert!(c.is_empty());
+        let (_, c) = k.run("C.toolchain", &["S.rich"], &decl("C:/vc", "cl 12.00.8168"));
         let m: Vec<&str> = c.iter().map(|x| x.message.as_str()).collect();
-        assert_eq!(m, ["target t: declared compiler 'cl 12.00.8168' names build 8168, no compiler entry of the Rich header has it \
-                        (candidates: cl 12.00.8047 (Utc12_C x5), cl 12.00.9044 (Utc12_2_C x3))",
-                       "target t: the compiler declaration has no reason"]);
+        assert_eq!(m, ["target t: the build's compiler 'cl 12.00.8168' is build 8168, no compiler entry of the Rich header has it \
+                        (candidates: cl 12.00.8047 (Utc12_C x5), cl 12.00.9044 (Utc12_2_C x3))"]);
         k.put("S.crt.code", &[]);
-        let (_, c) = k.run("S2.rich.members", &["S.rich", "S.crt.code"], &decl("cl 12.00.9044", "x"));
+        let (_, c) = k.run("S2.rich.members", &["S.rich", "S.crt.code"], &decl("C:/vc", "cl 12.00.9044"));
         assert_eq!(c[0].message, "Rich header counts 5 library objects (compiler entries of other builds than 9044), 0 members placed");
     }
 

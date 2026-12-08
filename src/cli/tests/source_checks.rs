@@ -1,6 +1,5 @@
 //! Checks that catch source decisions the link and the byte match let pass: A1 (an image address literal cast to a
-//! pointer), L13 (a data declaration at a function's code), L15 (views), the link's `library` class with its
-//! libs.archives obligation, and `dcp headers conflicts`.
+//! pointer), L13 (a data declaration at a function's code), L15 (views), and `dcp headers conflicts`.
 
 use super::*;
 
@@ -86,67 +85,6 @@ fn l15_views() {
     let names: std::collections::BTreeMap<String, i64> = facts(&t, "name", None).iter().filter(|f| f.value.get("view").is_some_and(|v| !v.is_null() && v != false))
         .map(|f| (f.value["name"].as_str().unwrap().to_string(), f.lo)).collect();
     assert_eq!(names, [("rec_Alias".to_string(), 0x10002000), ("rec_All".to_string(), 0x10002000), ("rec_Count".to_string(), 0x10002004)].into());
-}
-
-/// A COFF archive whose first linker member lists `symbols` (all at one dummy member).
-fn build_symlib(path: &Path, symbols: &[&str]) -> PathBuf {
-    let n = symbols.len() as u32;
-    let mut body = n.to_be_bytes().to_vec();
-    for _ in 0..n {
-        body.extend(0u32.to_be_bytes());
-    }
-    for s in symbols {
-        body.extend(s.as_bytes());
-        body.push(0);
-    }
-    let pad = |s: &str, w: usize| format!("{s:<w$}");
-    let hdr = format!("{}{}{}{}{}{}`\n", pad("/", 16), pad("0", 12), pad("0", 6), pad("0", 6), pad("0", 8), pad(&body.len().to_string(), 10));
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut out = b"!<arch>\n".to_vec();
-    out.extend(hdr.as_bytes());
-    let odd = body.len() & 1 == 1;
-    out.extend(body);
-    if odd {
-        out.push(b'\n');
-    }
-    std::fs::write(path, out).unwrap();
-    path.to_path_buf()
-}
-
-#[test]
-fn link_library_class() {
-    let t = tiny();
-    assert_eq!(dcp(&t, &["setup"]).0, 0);
-    let lib = build_symlib(&t.join("libs").join("guids.lib"), &["_IID_Foo"]);
-    let p = project(&t, None);
-    let out: std::collections::HashMap<String, Vec<String>> = crate::link::link_classify(&p, vec!["_IID_Foo".into(), "_nowhere".into()]).unwrap().into_iter().collect();
-    let l = posix(&lib);
-    assert_eq!(out["library"], [format!("_IID_Foo  ->  {l}  (undeclared: dcp libs declare <the declared archives> {l} --why \"...\")")]);
-    assert_eq!(out["other"], ["_nowhere"]);
-    // the index is in the store, by content
-    assert!(!crate::storedb::st_blobs(&p.store_path(), "archive.symbols").unwrap().is_empty());
-    // the obligation reads the last link's classes
-    write(&t, "build/link/tiny/link.json", &serde_json::json!({"unresolved": out}).to_string());
-    let obl: Vec<String> = crate::decide::decide_gate(&p).unwrap().into_iter().filter(|o| o.contains("obligation=libs.archives")).collect();
-    assert!(obl.len() == 1 && obl[0].contains("1 unresolved name(s)") && obl[0].contains("guids.lib defines 1: _IID_Foo"), "{obl:?}");
-}
-
-/// _IID_IDirectDraw4 is in the DX 6.1 SDK's dxguid.lib only (VC98's DXGUID.LIB is DX5).
-#[test]
-#[ignore = "e2e: VC6 and the DX 6.1 SDK"]
-fn link_library_class_dx6() {
-    let (Some(vc6), Some(dx6)) = (vc6_root(), dxsdk6_lib()) else {
-        return;
-    };
-    let t = tiny();
-    set_config(&t, "root = \"C:/nowhere/vc6\"\n", &format!("root = \"{vc6}\"\nlib_dirs = [\"{dx6}\"]\n"));
-    assert_eq!(dcp(&t, &["setup"]).0, 0);
-    let out: std::collections::HashMap<String, Vec<String>> =
-        crate::link::link_classify(&project(&t, None), vec!["_IID_IDirectDraw4".into(), "_GUID_SysMouse".into()]).unwrap().into_iter().collect();
-    let line = out["library"].iter().find(|l| l.starts_with("_IID_IDirectDraw4")).unwrap();
-    assert!(line.starts_with(&format!("_IID_IDirectDraw4  ->  {dx6}/dxguid.lib  (")), "{line}");
-    let mouse = out["library"].iter().find(|l| l.starts_with("_GUID_SysMouse")).unwrap();
-    assert!(mouse.contains(&format!("{dx6}/dxguid.lib")) && mouse.contains("VC98/Lib/DXGUID.LIB"), "{mouse}");
 }
 
 #[test]

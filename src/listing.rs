@@ -13,8 +13,7 @@ fn err(e: impl std::fmt::Display) -> Error {
 /// The unit's listing (`text`: the unit's source as compiled), or the compiler's first error.
 pub fn unit_listing(p: &Project, tu: &crate::plan::Tu, text: &str) -> Result<std::result::Result<String, String>> {
     let root = p.root.to_string_lossy().into_owned();
-    let tools = crate::vc6::Tools::of(p);
-    if !tools.available() {
+    if !p.toolchain_available() {
         return Ok(Err("the toolchain is not available".into()));
     }
     let full = |r: &str| native_path(&format!("{root}/{r}"));
@@ -24,13 +23,8 @@ pub fn unit_listing(p: &Project, tu: &crate::plan::Tu, text: &str) -> Result<std
     let (src, obj, asm) = (format!("build/trial/{}-lst.c", tu.unit), format!("build/obj/trial/{}-lst.obj", tu.unit), format!("build/trial/{}-lst.asm", tu.unit));
     let extra = ["/FAc".to_string(), format!("/Fa{}", full(&asm))];
     let file = tu.file.replace('/', "\\");
-    let mut dirs = vec![];
-    if let Some((d, _)) = tu.file.rsplit_once('/') {
-        dirs.push(d.replace('/', "\\"));
-    }
-    dirs.push("include".to_string());
     std::fs::write(full(&src), crate::edit::encode(&format!("#line 1 \"{}\"\n{text}", file.replace('\\', "\\\\")))).map_err(err)?;
-    let r = crate::compile::compile_as_built(p, &tools, tu, &src, &obj, &extra, &dirs);
+    let r = crate::compile::compile_as_built(p, tu, &src, &obj, &extra);
     let out = std::fs::read(full(&asm)).map(|b| String::from_utf8_lossy(&b).replace("\r\n", "\n"));
     // DCP_KEEP_LISTING keeps the files (build/trial/<unit>-lst.*) for reading
     if std::env::var_os("DCP_KEEP_LISTING").is_none() {

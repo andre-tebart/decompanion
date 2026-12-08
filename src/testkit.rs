@@ -9,12 +9,6 @@ pub fn vc6_root() -> Option<String> {
         .filter(|r| Path::new(r).join("VC98/Bin/CL.EXE").exists())
 }
 
-/// The DirectX 6.1 SDK's lib directory of the e2e tests (`DCP_DXSDK6`: the SDK's directory), when it holds dxguid.lib.
-pub fn dxsdk6_lib() -> Option<String> {
-    std::env::var("DCP_DXSDK6").ok().map(|r| format!("{}/lib", r.replace('\\', "/").trim_end_matches('/')))
-        .filter(|l| Path::new(l).join("dxguid.lib").exists())
-}
-
 pub const BASE: u32 = 0x1000_0000;
 const TEXT: u32 = 0x1000;
 const DATA: u32 = 0x2000;
@@ -99,40 +93,6 @@ pub fn rich_header(entries: &[(u32, u32, u32)], key: u32) -> Vec<u8> {
     out.extend(b"Rich");
     out.extend(key.to_le_bytes());
     out
-}
-
-/// A COFF archive of one object per (prodid, build): no sections, only the absolute `@comp.id` symbol.
-pub fn build_lib(path: &Path, comp_ids: &[(u32, u32)]) -> PathBuf {
-    let mut members = vec![];
-    for (k, &(prodid, build)) in comp_ids.iter().enumerate() {
-        let mut sym = b"@comp.id".to_vec();
-        sym.extend(((prodid << 16) | build).to_le_bytes());
-        sym.extend((-1i16).to_le_bytes());
-        sym.extend(0u16.to_le_bytes());
-        sym.extend([3u8, 0]);
-        let mut obj = vec![];
-        obj.extend(0x14cu16.to_le_bytes());
-        obj.extend(0u16.to_le_bytes());
-        obj.extend(0u32.to_le_bytes());
-        obj.extend(20u32.to_le_bytes());
-        obj.extend(1u32.to_le_bytes());
-        obj.extend(0u16.to_le_bytes());
-        obj.extend(0u16.to_le_bytes());
-        obj.extend(sym);
-        obj.extend(4u32.to_le_bytes());
-        let pad = |s: &str, n: usize| format!("{s:<n$}");
-        let hdr = format!("{}{}{}{}{}{}`\n", pad(&format!("o{k}.obj/"), 16), pad("0", 12), pad("0", 6), pad("0", 6), pad("644", 8), pad(&obj.len().to_string(), 10));
-        members.extend(hdr.as_bytes());
-        let odd = obj.len() & 1 == 1;
-        members.extend(obj);
-        if odd {
-            members.push(b'\n');
-        }
-    }
-    let mut out = b"!<arch>\n".to_vec();
-    out.extend(members);
-    std::fs::write(path, out).unwrap();
-    path.to_path_buf()
 }
 
 fn put32(b: &mut [u8], o: usize, v: u32) {
@@ -255,21 +215,15 @@ pub fn build_pe(path: &Path, variant: u32, rich: Option<&[(u32, u32, u32)]>) -> 
 
 const TARGET: &str = r#"name = "{n}"
 path = "{p}"
-compiler = "cl 12.00.9044"
-linker = "link 6.00.8447"
-cflags = ["/O2"]
-archives = []
-kind = "dll"
-reason = "test project"
 "#;
 
+/// The build is the root's build.ninja: none until `client_build` writes it (the build not configured).
 const CONFIG: &str = r#"{targets}
-[toolchain]
-root = "C:/nowhere/vc6"
-reason = "test project"
-
 [analyzer]
 root = "C:/nowhere/ghidra"
+
+[build]
+dir = "."
 "#;
 
 /// The synthetic project: tiny.dll as the target `tiny` (the single table `[target]`); with `two`, the list of
@@ -296,23 +250,18 @@ pub fn ninja_exe() -> Option<String> {
 }
 
 /// The synthetic project made a client's build: build.ninja in the root (written by `ninja_file`), each target's
-/// build keys gone and its image `out/<name>.dll`, `[build]` naming the root and DCP_NINJA.
+/// image `out/<name>.dll`, `[build]` naming DCP_NINJA.
 pub fn client_build(d: &Path, vc6: &str, ninja: &str) {
     let cfg = std::fs::read_to_string(d.join("decompanion.toml")).unwrap();
     let mut out = String::new();
     for l in cfg.lines() {
-        let k = l.split(" = ").next().unwrap_or("");
-        if ["compiler", "linker", "cflags", "archives", "kind"].contains(&k) || l == "root = \"C:/nowhere/vc6\"" {
-            continue;
-        }
         out.push_str(l);
         out.push('\n');
         if let Some(n) = l.strip_prefix("name = \"").and_then(|n| n.strip_suffix('"')) {
             out.push_str(&format!("output = \"out/{n}.dll\"\n"));
         }
     }
-    out = out.replace("[toolchain]\nreason = \"test project\"\n", "");
-    out.push_str(&format!("\n[build]\ndir = \".\"\nninja = \"{ninja}\"\n"));
+    let out = out.replace("[build]\ndir = \".\"\n", &format!("[build]\ndir = \".\"\nninja = \"{ninja}\"\n"));
     write(d, "decompanion.toml", &out);
     write(d, ".vc6", vc6);
     ninja_file(d);

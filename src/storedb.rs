@@ -200,17 +200,6 @@ pub fn st_drop_blobs(path: &str, kind: &str) -> Result<()> {
     with_db(path, |db| db.execute("DELETE FROM blob WHERE kind=?", [kind]).map(|_| ()))
 }
 
-/// Every blob of one kind: {hash: data}.
-#[cfg(test)]
-pub fn st_blobs(path: &str, kind: &str) -> Result<std::collections::HashMap<String, Vec<u8>>> {
-    let rows: Vec<(String, Vec<u8>)> = with_db(path, |db| {
-        let mut st = db.prepare("SELECT hash, data FROM blob WHERE kind=?")?;
-        let rows = st.query_map([kind], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        rows.collect()
-    })?;
-    Ok(rows.into_iter().collect())
-}
-
 // ------------------------------------------------------------------------------------------------ translation units
 
 

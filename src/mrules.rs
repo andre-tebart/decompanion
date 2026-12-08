@@ -23,34 +23,23 @@ pub fn m_compile(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
     let (base, end) = (img.base as i64, img.end() as i64);
     let in_image = |a: i64| base <= a && a < end;
     let err = |e: String| Error::runtime(e);
-    for o in plan::unit_overrides(&p) {
-        let reason = o.get("reason").map(|r| r.as_str().map(|s| s.to_string()).unwrap_or_else(|| crate::project::toml_json(r).to_string())).unwrap_or_default();
-        if reason.trim().is_empty() {
-            let glob = match o.get("glob") {
-                Some(toml::Value::String(s)) => crate::decl::quote_str(s),
-                Some(v) => crate::project::toml_json(v).to_string(),
-                None => "none".into(),
-            };
-            out.finding("error", "M.compile", base, base + 1, format!("[[toolchain.unit]] glob={glob}: an override without a reason"), "");
-        }
-    }
-    let tools = crate::vc6::Tools::of(&p);
+    let available = p.toolchain_available();
     let rows = tu_rows_of(db).map_err(|e| Error::runtime(e.to_string()))?;
     let root = p.root.to_string_lossy().into_owned();
     for a in plan::plan(&p).map_err(err)?.iter() {
         let at = a.first_addr().filter(|&x| in_image(x)).unwrap_or(base);
-        let flags = plan::compile_flags(&p, &a.target, &a.unit).map_err(err)?;
+        let flags = plan::unit_flags(&p, &a.target, &a.unit).unwrap_or_default();
         let Some(row) = rows.get(&a.unit) else {
             let mut v = json!({"tu": a.unit, "ok": false, "stale": true, "errors": ["not compiled"], "warnings": 0, "functions": a.functions.len()});
             if let Some(k) = a.order {
                 v["order"] = json!(k);
             }
             out.claim(at, at + 1, "build", v, OBSERVED);
-            if tools.available() {
+            if available {
                 out.finding("error", "M.compile.stale", at, at + 1, format!("unit {} is not compiled (dcp build)", a.unit), "");
             } else {
-                out.finding("warn", "M.compile.stale", at, at + 1, format!("unit {} is not compiled: the toolchain is not available (root {})", a.unit,
-                                                                      tools.root.as_deref().unwrap_or("none")), "");
+                out.finding("warn", "M.compile.stale", at, at + 1, format!("unit {} is not compiled: the client's build is not configured or its toolchain is not \
+                                                                      installed (root {})", a.unit, p.toolchain_root().as_deref().unwrap_or("none")), "");
             }
             continue;
         };
@@ -61,7 +50,7 @@ pub fn m_compile(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
         let mut v = json!({"tu": a.unit, "ok": row.ok, "stale": stale, "flags": row.flags.join(" "), "warnings": warnings,
                            "functions": a.functions.len(), "file": a.file});
         if let Some(k) = a.order {
-            v["order"] = json!(k); // the declared units' order: the link's
+            v["order"] = json!(k); // the build's link order
         }
         if row.ok {
             v["obj"] = json!(row.obj_hash.chars().take(16).collect::<String>());

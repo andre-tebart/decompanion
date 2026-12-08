@@ -591,7 +591,7 @@ fn vc6_diags(p: &Project, tools: &crate::vc6::Tools, a: &crate::plan::Tu, rel: &
     if !tools.available() {
         return Ok(None);
     }
-    let flags = crate::plan::compile_flags(p, &a.target, &a.unit)?;
+    let flags = crate::plan::unit_flags(p, &a.target, &a.unit).unwrap_or_default();
     let res = tools.syntax_check(rel, &flags, &["include".to_string()], root)?;
     Ok(Some(res.diags.iter().map(|d| Dg {
         file: if d.file.is_empty() { String::new() } else { project_rel(root, &d.file) },

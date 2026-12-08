@@ -1,6 +1,5 @@
-//! Every command and rule per target and across targets, on the synthetic dll as two targets (tiny, other): the
-//! toolchain declaration and the Rich candidates, library archives, the loaders' target prefixes, decl add, layout,
-//! the analyzer, setup --all-targets.
+//! Every command and rule per target and across targets, on the synthetic dll as two targets (tiny, other): the Rich
+//! candidates, the loaders' target prefixes, decl add, layout, the analyzer, setup --all-targets.
 
 use super::*;
 use serde_json::{json, Value};
@@ -22,90 +21,23 @@ fn rich_candidates_per_target() {
     assert_eq!(builds(&ov, "compilers"), [8047, 9044, 9178].into());
     assert_eq!(builds(&ov, "linkers"), [8447, 9049].into());
     assert!(tv.get("compiler_build").is_none()); // nothing is picked
-    // both declare cl 12.00.9044 / link 6.00.8447: candidates of both
     let (code, out) = dcp(&t, &["check"]);
     assert_eq!(code, 0, "{out}");
 }
 
 #[test]
-fn toolchain_declaration_per_target() {
-    let t = tiny2();
-    target_set(&t, "other", "compiler = \"cl 12.00.9044\"", "compiler = \"cl 13.00.9178\"");
-    target_set(&t, "other", "reason = \"test project\"", "reason = \"the VC7 object, on purpose\"");
-    let d = project(&t, Some("other")).toolchain_decl().unwrap();
-    assert!(d["compiler"] == "cl 13.00.9178" && d["linker"] == "link 6.00.8447" && d["from"]["compiler"] == "target", "{d}");
-    assert!(d["from"]["linker"] == "target" && d["cflags"] == json!(["/O2"]), "{d}");
-    assert_eq!(project(&t, None).toolchain_decl().unwrap()["compiler"], "cl 12.00.9044");
-    assert_eq!(dcp(&t, &["check"]).0, 0); // 9178 is a compiler candidate of other
-    // the same declaration on tiny is wrong there only
-    target_set(&t, "tiny", "compiler = \"cl 12.00.9044\"", "compiler = \"cl 13.00.9178\"");
-    let (code, _) = dcp(&t, &["check"]);
-    assert_eq!(code, 1);
-    let bad = findings_of(&t, Some("tiny"), "C.toolchain");
-    assert!(bad.len() == 1 && bad[0].4.contains("names build 9178") && bad[0].4.contains("cl 12.00.9044 (Utc12_2_C x3)"), "{bad:?}");
-    assert!(findings_of(&t, Some("other"), "C.toolchain").is_empty());
-    let (_, out) = dcp(&t, &["toolchain"]);
-    for w in ["target=tiny", "target=other", "C.toolchain: 1 error(s)", "C.toolchain: ok", "cl 13.00.9178 (Utc13_C C x1)",
-              "key=linker  value='link 6.00.8447'  level=declared  source=target  why='test project'",
-              "key=compiler  value='cl 13.00.9178'  level=declared  source=target  why='the VC7 object, on purpose'"] {
-        assert!(out.contains(w), "{w}: {out}");
-    }
-    let (_, out) = dcp(&t, &["--target", "other", "toolchain"]);
-    assert!(!out.contains("target=tiny") && out.contains("target=other"), "{out}");
-}
-
-#[test]
-fn toolchain_missing_reason_and_compiler() {
-    let t = tiny2();
-    target_set(&t, "tiny", "compiler = \"cl 12.00.9044\"\n", "");
-    target_set(&t, "tiny", "reason = \"test project\"", "reason.cflags = \"declared\"\nreason.archives = \"declared\"");
-    target_set(&t, "other", "reason = \"test project\"", "reason.compiler = \"declared\"\nreason.archives = \"declared\"");
-    let (code, out) = dcp(&t, &["check"]);
-    assert_eq!(code, 1);
-    // tiny: no compiler at all -> C.toolchain waits, the obligation fails the gate; the linker has no reason
-    assert!(findings_of(&t, Some("tiny"), "C.toolchain").is_empty());
-    assert!(out.contains("obligation=toolchain.compiler  target=tiny  missing=\"the compiler build that made the user's objects (missing)\""), "{out}");
-    assert!(out.contains("obligation=toolchain.linker  target=tiny  missing='the linker build (declared without a reason)'"), "{out}");
-    let (_, rules) = dcp(&t, &["rules"]);
-    assert!(rules.contains("C.toolchain        v2   reproduced waiting") && rules.contains("waiting: toolchain.compiler  (dcp findings --category obligation)"), "{rules}");
-    // other: its compiler with a reason; its linker and cflags have none -> C.toolchain errors
-    let msgs: Vec<String> = findings_of(&t, Some("other"), "C.toolchain").into_iter().map(|c| c.4).collect();
-    assert_eq!(msgs, ["target other: the cflags declaration has no reason", "target other: the linker declaration has no reason"]);
-}
-
-#[test]
 fn unknown_target_key() {
     let t = tiny2();
-    target_set(&t, "other", "compiler = ", "compilr = ");
+    target_set(&t, "other", "path = ", "compilr = \"x\"\npath = ");
     let Err(e) = crate::project::Project::find(Some(&t.to_string_lossy()), None) else { panic!("no error") };
     assert!(e.to_string().contains("unknown keys compilr"), "{e}");
-}
-
-#[test]
-fn archives_per_target() {
-    let t = tiny2();
-    let lib = build_lib(&t.join("crt.lib"), &[(0x0a, 8047), (0x0a, 8047)]);
-    target_set(&t, "other", "archives = []", &format!("archives = [\"{}\"]", posix(&lib)));
-    assert!(project(&t, None).lib_archives().unwrap().is_empty());
-    assert_eq!(project(&t, Some("other")).lib_archives().unwrap().iter().map(|a| a.replace('\\', "/")).collect::<Vec<_>>(), [posix(&lib)]);
-    assert_eq!(dcp(&t, &["setup", "--all-targets"]).0, 0);
-    let crt = |target: &str| toolchain(&t, Some(target))["compilers"].as_array().unwrap().iter().find(|c| c["build"] == 8047).unwrap()["archive_objects"].as_i64().unwrap();
-    assert_eq!((crt("tiny"), crt("other")), (0, 2));
-    // a changed archive reruns the rules of the target that names it, not the other's
-    build_lib(&lib, &[(0x0a, 8047)]);
-    crate::fsmemo::new_epoch();
-    assert!(!engine_ran(&t, Some("tiny")));
-    assert!(engine_ran(&t, Some("other")));
-    assert_eq!(crt("other"), 1);
-    let (_, out) = dcp(&t, &["--target", "other", "toolchain"]);
-    assert!(out.contains("archives=crt.lib  source=target"), "{out}");
 }
 
 #[test]
 fn setup_all_targets_and_memo() {
     let t = tiny2();
     let (code, out) = dcp(&t, &["setup", "--all-targets"]);
-    assert!(code == 0 && out.contains("target=tiny") && out.contains("target=other") && out.contains("toolchain: compiler='cl 12.00.9044'"), "{out}");
+    assert!(code == 0 && out.contains("target=tiny") && out.contains("target=other"), "{out}");
     let (code, _, err) = dcp3(&t, &["setup", "--all-targets"]);
     assert!(code == 0 && !err.contains("rules:"), "{err}"); // a second setup runs no rule
     let (_, out) = dcp(&t, &["report", "--target", "other"]);

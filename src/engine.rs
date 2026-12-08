@@ -5,9 +5,6 @@
 //!   the hash of every named input it reads). A run with the same key is made current instead of running
 //!   again.
 //! - A rule's code hash is the core's source hash with its id and version.
-//! - A rule whose inputs wait on a human's declaration (Project.waiting_for: `libs` without archives, `toolchain`
-//!   without compiler / linker) does not run its criterion: its run is empty, keyed by what it waits on, so the
-//!   rules that need it run on its (empty) output and the declaration that ends the wait changes the key.
 //! - A native rule's output is checked against its declaration: only its declared outputs, no level above its
 //!   max support, declared producers (decl: / src:) only from a loader.
 //!
@@ -142,8 +139,8 @@ pub fn run_native(r: &RuleDef, ctx: &Ctx) -> Result<(usize, usize, String, f64, 
     Ok((nf, nc, h, computed, t1.elapsed().as_secs_f64() * 1000.0))
 }
 
-/// One rule of a refresh: whether it ran, its time, its output's size, the obligations it waits on, and the time
-/// its run took to compute and to record.
+/// One rule of a refresh: whether it ran, its time, its output's size, and the time its run took to compute and to
+/// record.
 #[derive(Default)]
 pub struct Result_ {
     pub rule: &'static str,
@@ -151,7 +148,6 @@ pub struct Result_ {
     pub ms: i64,
     pub facts: usize,
     pub conflicts: usize,
-    pub waiting: Vec<String>,
     pub ms_run: f64,
     pub ms_rec: f64,
 }
@@ -198,17 +194,15 @@ impl<'a> Engine<'a> {
             return Ok(b.clone());
         }
         let p = self.project;
-        let cfg = |e: String| Error::config(e);
         let tc = crate::toolchain::Vc6;
-        let waits = !p.waiting("libs").map_err(cfg)?.is_empty();
-        // the libraries: none while they wait, else the declared ones (an archive that does not exist is an error then)
-        let libs = if waits { vec![] } else { p.lib_archives().map_err(cfg)? };
+        // the archives of the client's link line (none before the build is configured)
+        let libs = p.lib_archives();
         let root = p.toolchain_root();
         let b = Rc::new(Inputs {
             root,
             archives: libs.clone(),
             libs,
-            decl: p.toolchain_decl().map_err(cfg)?,
+            decl: p.toolchain(),
             target: p.target_name.clone(),
             targets: p.targets.iter().map(|t| t.name.clone()).collect(),
             images: p.targets.iter().map(|t| (t.name.clone(), t.path.clone())).collect(),
@@ -297,22 +291,7 @@ impl<'a> Engine<'a> {
     /// now current. `was`: its current run id before this refresh.
     fn step(&mut self, r: &'static RuleDef, force: bool, was: Option<i64>, outs: &HashMap<String, String>, results: &mut Vec<Result_>) -> Result<String> {
         let needed = needs(r)?;
-        let inputs: Vec<String> = r.inputs.iter().map(|s| s.to_string()).collect();
-        let waits = self.project.waiting_for(&inputs).map_err(Error::config)?;
         let code = self.code_hash(r)?;
-        if !waits.is_empty() {
-            let mut parts = vec![code.clone(), r.version.to_string(), "waiting".into()];
-            parts.extend(waits.iter().cloned());
-            let ih = sha256_parts(&parts);
-            if let Some((run_id, out)) = crate::storedb::st_find_run(&self.db, r.id, &ih)? {
-                self.make_current_if(r, run_id, was)?;
-                results.push(Result_ { rule: r.id, waiting: waits, ..Default::default() });
-                return Ok(out);
-            }
-            let (_, out) = with_db(&self.db, |db| write_run(db, &self.db, r.id, r.version, &code, &ih, &[], &[], 0, true))?;
-            results.push(Result_ { rule: r.id, ran: true, waiting: waits, ..Default::default() });
-            return Ok(out);
-        }
         let ih = self.run_key(r, &code, needed, outs)?;
         let found = if force { None } else { crate::storedb::st_find_run(&self.db, r.id, &ih)? };
         if let Some((run_id, out)) = found {
@@ -338,7 +317,7 @@ impl<'a> Engine<'a> {
 }
 
 /// Refresh the rules (all, or `ids` and what they need) of a project's current target: [(rule, ran, ms, facts,
-/// conflicts, waiting, ms computing, ms recording)].
+/// conflicts, ms computing, ms recording)].
 pub fn engine_run(p: &crate::project::Project, ids: Option<&[String]>, force: bool) -> Result<Vec<Result_>> {
     Engine::new(p, &p.core_hash).run(ids, force)
 }
@@ -375,7 +354,7 @@ mod tests {
         let d = crate::testkit::scratch("engine");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("net.dll"), crate::pe::testpe::build(None)).unwrap();
-        std::fs::write(d.join("decompanion.toml"), "[[target]]\nname = \"net\"\npath = \"net.dll\"\n").unwrap();
+        std::fs::write(d.join("decompanion.toml"), "[[target]]\nname = \"net\"\npath = \"net.dll\"\n\n[build]\ndir = \"out\"\n").unwrap();
         let p = Project::open(&d, None, "core").unwrap();
         let mut e = Engine::new(&p, "core");
         let ids = ["S.sections".to_string()];

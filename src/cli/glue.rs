@@ -63,18 +63,14 @@ pub fn refresh(io: &mut Io, p: &Project, verbose: bool, force: bool) -> Result<V
     }
     let res = crate::timing::phase("refresh", || crate::engine::engine_run(p, None, force))?;
     for r in &res {
-        if r.ran && r.waiting.is_empty() {
+        if r.ran {
             crate::timing::add("refresh.rules", r.ms as f64);
             crate::timing::add(&format!("rule.{}", r.rule), r.ms as f64);
             crate::timing::add(&format!("rule.{}.run", r.rule), r.ms_run);
             crate::timing::add(&format!("rule.{}.record", r.rule), r.ms_rec);
         }
         if verbose && r.ran {
-            if r.waiting.is_empty() {
-                io.warn(&format!("ran {}: {} claims, {} findings, {} ms", r.rule, r.facts, r.conflicts, r.ms));
-            } else {
-                io.warn(&format!("waiting {}: {}", r.rule, r.waiting.join(", ")));
-            }
+            io.warn(&format!("ran {}: {} claims, {} findings, {} ms", r.rule, r.facts, r.conflicts, r.ms));
         }
     }
     // a unit dcp rewrote, compiled now: a function of it that fell is said loudly (written.rs)
@@ -109,7 +105,7 @@ pub struct Compiled {
 /// Bring the objects of the target up to date (compile.rs); the inputs the compile changed are forgotten. `log`:
 /// print the compile's lines.
 pub fn ensure(io: &mut Io, p: &Project, log: bool, force: bool) -> Result<Compiled> {
-    let (_, units, compiled, _failed, removed, _pre, ms, _unavailable, lines) = crate::compile::compile_ensure(p, force, None)?;
+    let (_, units, compiled, _failed, removed, ms, _unavailable, lines) = crate::compile::compile_ensure(p, force)?;
     for name in ["objects", "src", "decl"] {
         p.forget_input(name);
     }

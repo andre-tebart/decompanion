@@ -20,12 +20,8 @@
 //! name stands (local_refs); a name without one (a type, a field) by its words.
 //!
 //! A rename the check after its rebuild finds new errors with (NEW declared already with another type, a placeholder
-//! of no start) is refused like any other: every file, names.log and the tu rows are put back and the tree rebuilt.
-//!
-//! The rebuild after the write compiles only what the rename changed: a unit that reads a renamed file and whose
-//! preprocessed text (CL /E, before and after the write) differs only by the names keeps its object with the symbols
-//! renamed (compile.rs rename_after); a unit where a name is stringified, pasted or tested by #ifdef compiles, as
-//! does one that defines a renamed datum in .bss or has a common (cl's layout of those follows the names).
+//! of no start) is refused like any other: every file and names.log are put back and the tree rebuilt (the client's
+//! build compiles what the rename changed, and again what the putting back changed).
 
 use crate::error::{Error, Result};
 use crate::cliread::{record, Tok};
@@ -474,12 +470,6 @@ pub fn rename_command(p: &crate::project::Project, pairs: Vec<(String, String, S
         return Ok((x.out, errs, 0));
     }
     let mut edits: Vec<&mut Plan> = plans.iter_mut().filter(|p| !p.recorded).collect();
-    // the units that read a file the rename writes, preprocessed before the write: one whose text changes only by
-    // the names keeps its object with the symbols renamed instead of compiling again (compile.rs rename_after)
-    let touched: Vec<String> = edits.iter().flat_map(|p| p.files.keys().cloned()).filter(|f| !f.starts_with("decl/")).collect();
-    let pre = crate::compile::rename_before(p, &touched).map_err(err)?;
-    // the tu rows as they are: a rename refused after the write puts them back with the files (no compile)
-    let tu_rows = crate::compile::tu_snapshot(p).map_err(err)?;
     // all or nothing: every file the rename writes is kept as it reads now; a failed write of a source, a decl file
     // or names.log puts every one back
     let mut kept: Vec<(String, Vec<u8>)> = vec![];
@@ -576,12 +566,6 @@ pub fn rename_command(p: &crate::project::Project, pairs: Vec<(String, String, S
             }
         }
     }
-    let mapping: BTreeMap<String, String> = edits.iter().map(|p| (p.old.clone(), p.new.clone())).collect();
-    let (read, reused) = (pre.len(), crate::compile::rename_after(p, pre, &mapping).map_err(err)?);
-    if read > 0 {
-        x.out.push(format!("build: {} of {read} unit(s) that read the renamed files keep their objects, the symbols renamed (their preprocessed \
-                            text differs only by the names)", reused.len()));
-    }
     rebuild()?;
     // an error from before keeps its rule and address; its message names the new names now (or still the old ones:
     // M1 names a function by the baseline's name)
@@ -613,7 +597,6 @@ pub fn rename_command(p: &crate::project::Project, pairs: Vec<(String, String, S
         x.out.push(record(&[("rename", s(pl.old.clone())), ("to", s(pl.new.clone())), ("error", s(msg.clone()))]));
     }
     if stuck.is_empty() {
-        crate::compile::tu_restore(p, &tu_rows).map_err(err)?;
         rebuild()?;
         x.out.push(format!("rename: refused, every file put back as it was, nothing renamed ({})", pairs_txt.join(", ")));
         errs.push(format!("dcp rename: {msg}: nothing written"));

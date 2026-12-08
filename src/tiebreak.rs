@@ -357,8 +357,7 @@ pub(crate) struct Job<'a> {
 /// error.
 pub(crate) fn compile(p: &Project, jobs: &[Job]) -> Result<Vec<std::result::Result<Obj, String>>> {
     let root = p.root.to_string_lossy().into_owned();
-    let tools = crate::vc6::Tools::of(p);
-    if !tools.available() {
+    if !p.toolchain_available() {
         return Ok(jobs.iter().map(|_| Err("the toolchain is not available".to_string())).collect());
     }
     let full = |r: &str| native_path(&format!("{root}/{r}"));
@@ -369,17 +368,12 @@ pub(crate) fn compile(p: &Project, jobs: &[Job]) -> Result<Vec<std::result::Resu
     let res = crate::compile::run_threads(n, jobs, |j| -> std::result::Result<Obj, String> {
         let (src, obj) = (format!("build/trial/{}-{}.c", j.unit.unit, j.tag), format!("build/obj/trial/{}-{}.obj", j.unit.unit, j.tag));
         let file = j.unit.file.replace('/', "\\");
-        let mut dirs = vec![];
-        if let Some((d, _)) = j.unit.file.rsplit_once('/') {
-            dirs.push(d.replace('/', "\\"));
-        }
-        dirs.push("include".to_string());
         let pre = if j.prefix.is_empty() { String::new() } else { format!("{}\n", j.prefix) };
         let text = format!("{pre}#line 1 \"{}\"\n{}", file.replace('\\', "\\\\"), j.text);
         let _ = std::fs::remove_file(full(&obj));
         // the unit's bytes as the file has them (edit::read_src kept a Latin-1 byte as its private-use character)
         std::fs::write(full(&src), crate::edit::encode(&text)).map_err(|e| e.to_string())?;
-        let r = crate::compile::compile_as_built(p, &tools, j.unit, &src, &obj, &[], &dirs);
+        let r = crate::compile::compile_as_built(p, j.unit, &src, &obj, &[]);
         let data = std::fs::read(full(&obj));
         for f in [&src, &obj] {
             let _ = std::fs::remove_file(full(f));
@@ -616,7 +610,7 @@ pub(crate) fn measured_line(m: &Measured) -> String {
 /// lines say what was measured.
 pub fn build_sweeps(p: &Project, compiled: &[String]) -> Result<Vec<String>> {
     let root = p.root.to_string_lossy().into_owned();
-    if !crate::vc6::Tools::of(p).available() {
+    if !p.toolchain_available() {
         return Ok(vec![]);
     }
     let db = p.store_path();
@@ -714,7 +708,7 @@ fn restore_reverted(p: &Project, compiled: &[String]) -> Result<Vec<String>> {
 /// `dcp grade NAME`'s measurement: a function close to its original and below byte whose text has no record under
 /// its unit's inputs is swept (to byte). The line, when one was swept.
 pub fn grade_sweep(p: &Project, name: &str) -> Result<Option<String>> {
-    if !crate::vc6::Tools::of(p).available() {
+    if !p.toolchain_available() {
         return Ok(None);
     }
     let rows = crate::grades::function_grades(&p.store_path())?;
@@ -1375,7 +1369,7 @@ pub fn sample_function(p: &Project, name: &str, n: usize, seed: u64) -> Result<s
     let Some(text) = fn_text(&root, &file, comment, end) else { return Ok(Err(format!("{name}: its text is not readable"))) };
     // the unit preprocessed as the trial compiles it (its directory, then include/)
     let tools = crate::vc6::Tools::of(p);
-    let flags = crate::plan::compile_flags(p, &t.target, &t.unit).map_err(err)?;
+    let flags = crate::plan::unit_flags(p, &t.target, &t.unit).unwrap_or_default();
     let mut dirs = vec![];
     if let Some((d, _)) = t.file.rsplit_once('/') {
         dirs.push(d.replace('/', "\\"));

@@ -647,7 +647,7 @@ mod tests {
         // the plan keeps the file as a unit of every target (its compile shows what is wrong), without functions;
         // NetOpen has an address of tiny only: other's unit lists it without one (not linked into other)
         for t in ["tiny", "other"] {
-            let units = crate::plan::units(&root, &sc, t, "tiny", &HashMap::new(), None, &Default::default()).unwrap();
+            let units = crate::plan::units(&root, &sc, t, "tiny", None, &Default::default()).unwrap();
             let got: Vec<(&str, usize)> = units.iter().map(|u| (u.unit.as_str(), u.functions.len())).collect();
             assert_eq!(got, [("gv", 0), ("net", 3)], "{t}");
             let open = units[1].functions.iter().find(|f| f.1 == "NetOpen").unwrap();
@@ -657,8 +657,8 @@ mod tests {
         assert_eq!(ph, ["FUN_10001020"]);
     }
 
-    /// Two targets: the server declares its units (its own copy of ai.c, a unit of data only for it, a shared file
-    /// with `#ifdef SERVER` from its declared defines), the exe takes its units from its address comments. A name is
+    /// Two targets of a client's build (its model seeded, no Ninja run): the server links its own copy of ai.c, a
+    /// unit of data only for it and a shared file it compiles with /DSERVER; the exe every src/<unit>.c. A name is
     /// defined once per target; each target reads functions and data from its own view; the per-target fact; the
     /// units the image holds.
     #[test]
@@ -666,8 +666,7 @@ mod tests {
         if library(None).is_none() {
             return;
         }
-        let cfg = "[[target]]\nname = \"exe\"\npath = \"game.exe\"\n\n[[target]]\nname = \"server\"\npath = \"server.dll\"\n\
-                   units = [\"src/srv/ai.c\", \"src/gs.c\", \"src/compress.c\", \"src/cm.c\"]\ndefines = [\"SERVER\"]\nreason.units = \"u\"\nreason.defines = \"d\"\n";
+        let cfg = "[[target]]\nname = \"exe\"\npath = \"game.exe\"\n\n[[target]]\nname = \"server\"\npath = \"server.dll\"\n\n[build]\ndir = \"out\"\n";
         let ai = "int ai_Count = 1;  /* 0x402000 */\nint ai_Shared = 0;  /* 0x402010, server:0x10005000 */\n\n/* 0x401000, thinks */\nint ai_Think(void)\n{\n    return ai_Count;\n}\n";
         let srv_ai = "int ai_State = 0;  /* server:0x10002f00 */\n\n/* server:0x10001000, thinks */\nint ai_Think(void)\n{\n    return ai_State;\n}\n";
         let gs = "int ai_NextCrimeId = 1;  /* 0x402100, server:0x10003000 */\nint gs_Exe = 2;  /* 0x402104 */\n\n/* 0x401100, steps */\nvoid gs_Step(void)\n{\n}\n";
@@ -677,7 +676,25 @@ mod tests {
         let root = tree("targets", &[("decompanion.toml", cfg), ("src/ai.c", ai), ("src/srv/ai.c", srv_ai), ("src/gs.c", gs), ("src/cm.c", cm),
                                      ("src/tab.c", "int tab_X = 3;  /* 0x402200 */\n"),
                                      // the server's file of no address (its code removed by /OPT:REF)
-                                     ("src/compress.c", "/* removed by /OPT:REF: nothing calls it */\nint compress(void)\n{\n    return 0;\n}\n")]);
+                                     ("src/compress.c", "/* removed by /OPT:REF: nothing calls it */\nint compress(void)\n{\n    return 0;\n}\n"),
+                                     ("out/build.ninja", "# seeded\n")]);
+        let out = format!("{root}\\out");
+        let cc = |file: &str, obj: &str, defs: &str| {
+            serde_json::json!({"directory": out, "command": format!("C:\\vc\\VC98\\Bin\\CL.EXE /nologo /c /O2 {defs}/Fo{obj} ..\\{file}"),
+                               "file": format!("..\\{file}"), "output": obj})
+        };
+        let (exe, srv) = (["ai", "cm", "compress", "gs", "tab"], [("srv\\ai", "sai"), ("gs", "sgs"), ("compress", "scompress"), ("cm", "scm")]);
+        let mut db: Vec<serde_json::Value> = exe.iter().map(|u| cc(&format!("src\\{u}.c"), &format!("{u}.obj"), "")).collect();
+        db.extend(srv.iter().map(|(u, o)| cc(&format!("src\\{u}.c"), &format!("{o}.obj"), "/DSERVER ")));
+        // `ninja -t commands OUTPUT`: the compiles, then the link
+        let link = |out: &str, objs: Vec<String>| {
+            let cl: Vec<&str> = db.iter().filter(|e| objs.iter().any(|o| e["output"] == o.as_str())).map(|e| e["command"].as_str().unwrap()).collect();
+            format!("{}\nC:\\vc\\VC98\\Bin\\LINK.EXE /NOLOGO /OUT:{out} {}\n", cl.join("\n"), objs.join(" "))
+        };
+        let commands = [("game.exe".to_string(), link("game.exe", exe.iter().map(|u| format!("{u}.obj")).collect())),
+                        ("server.dll".to_string(), link("server.dll", srv.iter().map(|(_, o)| format!("{o}.obj")).collect()))];
+        let b = crate::ninja::ClientBuild { dir: out.clone(), ninja: "ninja".into(), command: vec![] };
+        crate::ninja::seed(&root, &b, &serde_json::Value::Array(db).to_string(), &commands).unwrap();
         let sc = scan(&root, None).unwrap();
         // ai_Think: once per target, each from its target's file
         let mut think: Vec<(&str, Vec<String>)> = sc.functions().filter(|f| f.0 .3 == "ai_Think").map(|f| (f.0 .0.as_str(), f.1 .3.clone())).collect();
@@ -692,7 +709,7 @@ mod tests {
         let errs: Vec<String> = sc.parts.iter().flat_map(|p| p.errors.iter()).chain(sc.own_errors.iter()).map(|e| format!("{}:{} {} {}", e.0, e.1, e.2, e.3)).collect();
         assert_eq!(errs, ["src/ai.c:2 L16 ai_Shared: its address comment lists server, whose units do not list src/ai.c"]);
         let plan = |t: &str, declared: Option<&[String]>, claimed: &std::collections::HashSet<&str>| {
-            crate::plan::units(&root, &sc, t, "exe", &HashMap::new(), declared, claimed).unwrap()
+            crate::plan::units(&root, &sc, t, "exe", declared, claimed).unwrap()
         };
         let declared: Vec<String> = ["src/srv/ai.c", "src/gs.c", "src/compress.c", "src/cm.c"].iter().map(|s| s.to_string()).collect();
         let srv = plan("server", Some(&declared), &Default::default());

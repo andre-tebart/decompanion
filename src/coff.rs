@@ -42,9 +42,6 @@ impl Section {
     pub fn code(&self) -> bool {
         self.chars & SCN_CODE != 0
     }
-    pub fn uninitialized(&self) -> bool {
-        self.chars & SCN_UDATA != 0
-    }
     pub fn discard(&self) -> bool {
         self.chars & (SCN_LNK_INFO | SCN_LNK_REMOVE) != 0
     }
@@ -483,22 +480,6 @@ pub fn archive_members(b: &[u8]) -> Result<Vec<(String, &[u8])>, String> {
     Ok(out)
 }
 
-/// The public symbols of an archive's first linker member (`/`): a big-endian count N, N offsets, N names;
-/// empty without one.
-pub fn archive_symbol_table(b: &[u8]) -> Result<Vec<String>, String> {
-    if b.len() < 8 || &b[..8] != b"!<arch>\n" {
-        return Err("not an archive".into());
-    }
-    if b.len() < 68 || latin1(&b[8..24]).trim() != "/" {
-        return Ok(vec![]);
-    }
-    let size: usize = std::str::from_utf8(&b[56..66]).ok().and_then(|s| s.trim().parse().ok()).ok_or("bad member size")?;
-    let d = &b[68..(68 + size).min(b.len())];
-    let n = u32::from_be_bytes([d[0], d[1], d[2], d[3]]) as usize;
-    let names = &d[(4 + 4 * n).min(d.len())..];
-    Ok(names.split(|&c| c == 0).take(n).map(latin1).collect())
-}
-
 pub fn is_import_member(d: &[u8]) -> bool {
     d.len() >= 4 && d[..4] == [0, 0, 0xff, 0xff]
 }
@@ -516,27 +497,6 @@ pub fn archive_objects(b: &[u8]) -> Result<Vec<Obj>, String> {
     Ok(out)
 }
 
-#[cfg(test)]
-/// symbol -> (dll, import name or `#ordinal`) of an import library's short members.
-pub fn import_symbols(b: &[u8]) -> Result<Vec<(String, String, String)>, String> {
-    let mut out = vec![];
-    for (_, d) in archive_members(b)? {
-        if !is_import_member(d) || d.len() < 20 {
-            continue;
-        }
-        let hint = u16_at(d, 16);
-        let typ = u16_at(d, 18);
-        let strings: Vec<String> = d[20..].split(|&c| c == 0).map(latin1).collect();
-        if strings.len() < 2 {
-            continue;
-        }
-        let (sym, dll) = (strings[0].clone(), strings[1].clone());
-        let name = crate::importfix::short_import_name(&sym, typ >> 2 & 7).unwrap_or_else(|| format!("#{hint}"));
-        out.push((sym, dll, name));
-    }
-    Ok(out)
-}
-
 /// raw `@comp.id` value -> the number of objects that carry it.
 pub fn comp_ids<'a>(objs: impl IntoIterator<Item = &'a Obj>) -> std::collections::BTreeMap<u32, u32> {
     let mut out = std::collections::BTreeMap::new();
@@ -547,66 +507,6 @@ pub fn comp_ids<'a>(objs: impl IntoIterator<Item = &'a Obj>) -> std::collections
     }
     out
 }
-
-/// The object with its symbols renamed: a symbol whose undecorated name (`_f`, `_f@12`, `@f@8`, `f`) is a key of
-/// mapping takes the value, decorated alike; every other byte stays (a long new name is appended to the string
-/// table, whose old strings stay where section names may point). None when the object is not laid out as CL writes
-/// one (the string table ends the file) or names a renamed symbol where no symbol entry is (a .drectve or .debug
-/// section holds the old name).
-pub fn rename_symbols(b: &[u8], mapping: &std::collections::BTreeMap<String, String>) -> Option<Vec<u8>> {
-    if b.len() < 20 {
-        return None;
-    }
-    let nsec = u16_at(b, 2) as usize;
-    let symptr = u32_at(b, 8) as usize;
-    let nsym = u32_at(b, 12) as usize;
-    let optsz = u16_at(b, 16) as usize;
-    let strtab = symptr + 18 * nsym;
-    if strtab + 4 > b.len() || strtab + u32_at(b, strtab) as usize != b.len() {
-        return None;
-    }
-    for k in 0..nsec {
-        let h = 20 + optsz + 40 * k;
-        let name = rstrip_nul(&b[h..h + 8]);
-        if name == b".drectve" || name.starts_with(b".debug") {
-            let (size, raw) = (u32_at(b, h + 16) as usize, u32_at(b, h + 20) as usize);
-            let data = b.get(raw..raw + size)?;
-            if mapping.keys().any(|o| data.windows(o.len()).any(|w| w == o.as_bytes())) {
-                return None;
-            }
-        }
-    }
-    let mut out = b.to_vec();
-    let mut more: Vec<u8> = vec![];
-    let mut i = 0;
-    while i < nsym {
-        let o = symptr + 18 * i;
-        let raw = &b[o..o + 8];
-        let name = if raw[..4] == [0, 0, 0, 0] { cstr(b, strtab + u32_at(raw, 4) as usize) } else { latin1(rstrip_nul(raw)) };
-        let core = undecorate(&name);
-        if let Some(new) = mapping.get(&core) {
-            let at = usize::from(name.starts_with('@') || name.starts_with('_')); // undecorate's prefix
-            let renamed = format!("{}{new}{}", &name[..at], &name[at + core.len()..]);
-            if renamed.len() <= 8 {
-                out[o..o + 8].fill(0);
-                out[o..o + renamed.len()].copy_from_slice(renamed.as_bytes());
-            } else {
-                let off = (b.len() - strtab + more.len()) as u32;
-                more.extend(renamed.as_bytes());
-                more.push(0);
-                out[o..o + 4].fill(0);
-                out[o + 4..o + 8].copy_from_slice(&off.to_le_bytes());
-            }
-        }
-        i += 1 + b[o + 17] as usize;
-    }
-    let size = (b.len() - strtab + more.len()) as u32;
-    out[strtab..strtab + 4].copy_from_slice(&size.to_le_bytes());
-    out.extend(more);
-    Some(out)
-}
-
-// ------------------------------------------------------------------------------------------------ tests
 
 #[cfg(test)]
 pub(crate) mod testlib {
@@ -743,13 +643,11 @@ mod tests {
         let members = archive_members(&a).unwrap();
         let names: Vec<&str> = members.iter().map(|m| m.0.as_str()).collect();
         assert_eq!(names, ["a_rather_long_member_name.obj", "o1.obj", "o2.obj", "k32.obj"]);
-        assert_eq!(archive_symbol_table(&a).unwrap(), ["_first", "_second"]);
         let objs = archive_objects(&a).unwrap();
         assert_eq!(objs.len(), 3);
         assert_eq!(objs[0].name, "a_rather_long_member_name.obj");
         let ids = comp_ids(&objs);
         assert_eq!(ids.into_iter().collect::<Vec<_>>(), [((0x0a << 16) | 8047, 1), ((0x30 << 16) | 9044, 2)]);
-        assert_eq!(import_symbols(&a).unwrap(), [("_GetTickCount@0".to_string(), "KERNEL32.dll".to_string(), "GetTickCount".to_string())]);
         assert!(archive_members(b"MZ").is_err());
     }
 
@@ -799,16 +697,6 @@ mod tests {
         assert_eq!(c.key("x.obj"), "x.obj:??_C@_05hello");
     }
 
-    #[test]
-    fn symbols_renamed() {
-        let b = symbols_object(&["_a", "_b", "_get@4", "__x"]);
-        let m: std::collections::BTreeMap<String, String> = [("get".to_string(), "read_counter".to_string()), ("_x".into(), "y".into()),
-                                                             ("a".into(), "b2".into())].into();
-        let o = Obj::parse(&rename_symbols(&b, &m).unwrap()).unwrap();
-        let names: Vec<&str> = o.symbols.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["_b2", "_b", "_read_counter@4", "_y"]); // short in place, long appended, decoration kept
-        assert!(rename_symbols(&b[..b.len() - 1], &m).is_none()); // the string table does not end the file
-    }
 }
 
 #[cfg(test)]

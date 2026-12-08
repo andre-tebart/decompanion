@@ -56,7 +56,7 @@ pub static CHECKS: &[(&str, Category)] = &[
     ("C.overlap", Category::Contradiction),      // owner: two objects own one byte
     ("C.ref.target", Category::Contradiction),   // start: a call lands inside a function
     ("C.walk", Category::Contradiction),         // owner: the walk runs into another function's bytes
-    ("C.toolchain", Category::Contradiction),    // toolchain: the declaration against the Rich header
+    ("C.toolchain", Category::Contradiction),    // toolchain: the build's against the Rich header
     ("S7", Category::Contradiction),             // section: the entry or an export outside code
     ("S.crt.refs", Category::Contradiction),     // ref: one symbol resolves to two addresses
     ("S.crt.data", Category::Contradiction),     // owner: a member's data placed at two bases
@@ -208,9 +208,9 @@ pub static RULES: &[RuleDef] = &[
         doc: "φ many-to-one without a reason, an error: several names of ours at one address\n(the address comments of functions, data definitions and externs; decl names) that neither the toolchain\nnor the image explains (a library fold, an export of our function) and no alias declares (a view, `#define B\nA`); two definitions at one address are L.src's. Also a placeholder spelling (`ai_Unk5049e0`, a cast macro\n`ai_Unk5a9e40K`) of an address φ names otherwise while the spelling is no object of φ: a stale name a rename\ndid not reach. C.name.extern (a gap, a warning): an extern no definition holds whose address no symbol owns\n(unknown data). Native: native/dcp_core/src/layout.rs c_name_alias.",
     },
     RuleDef {
-        id: "C.toolchain", version: "2", max_support: REPRODUCED, phase: "C", loader: false,
+        id: "C.toolchain", version: "3", max_support: REPRODUCED, phase: "C", loader: false,
         needs: &["S.rich"], outputs: &[], inputs: &["toolchain"],
-        doc: "The target's toolchain declaration ([[target]] compiler / linker with reason.compiler / reason.linker, or\nthe [toolchain] defaults it inherits; written by `dcp toolchain declare`) against the Rich header's\ncandidates (S.rich): a declared compiler, linker or cflags without a reason is an error; when the Rich\nheader lists compiler entries, the declared compiler must name the build of one of them (the last number of\nthe declaration); the same for the linker and the linker entries. Waits until both are declared (the\nobligations toolchain.compiler / toolchain.linker).",
+        doc: "The toolchain of the client's build (the VC6 installation its compiles name, and the compiler and linker\nbuilds it reports) against the Rich header's candidates (S.rich): when the Rich header lists compiler entries,\nthe build's compiler must be the build of one of them; the same for the linker and the linker entries. Nothing\nbefore the build is configured.",
     },
     RuleDef {
         id: "S2.rich.members", version: "2", max_support: REPRODUCED, phase: "S2", loader: false,
@@ -228,9 +228,9 @@ pub static RULES: &[RuleDef] = &[
         doc: "Unknown code between the first and the last placed library section is library code no member explains\n(a member not in the configured archives, or a section too short or ambiguous to place).",
     },
     RuleDef {
-        id: "M.compile", version: "3", max_support: REPRODUCED, phase: "M", loader: false,
+        id: "M.compile", version: "4", max_support: REPRODUCED, phase: "M", loader: false,
         needs: &["S.sections"], outputs: &["build"], inputs: &["objects", "src", "decl", "targets", "config", "toolchain"],
-        doc: "One `build` fact per translation unit of the current target (a unit with at least one\nfunction of the target), at its least function address (the image base when it has none): tu, ok, the\nobject's hash, the flags, its errors (the compiler's diagnostics, file and line in the unit's file) and its\nwarning count, and `stale` when the unit's text or flags changed since the compile the tu table records.\nGate errors (check M.compile): a unit that failed to compile (the first errors), a unit never compiled\n(a warning when the toolchain is not installed: nothing can be compiled on this machine); a stale unit is a\nwarning (`dcp build` compiles it; `dcp check` builds first). An override table\n([[toolchain.unit]]) without a reason is an error. M.gen, the object-vs-source cross-check: every\nfunction the unit's object defines has an address comment of the target (or\n`unlinked`) in the unit, and every such function is defined by the object; either side alone is an error.",
+        doc: "One `build` fact per translation unit of the current target (a unit with at least one\nfunction of the target), at its least function address (the image base when it has none): tu, ok, the\nobject's hash, the flags, its errors (the compiler's diagnostics, file and line in the unit's file) and its\nwarning count, and `stale` when the unit's text or its flags in the client's build changed since the build the tu table records.\nGate errors (check M.compile): a unit that failed to compile (the first errors), a unit never compiled\n(a warning when the toolchain is not installed: nothing can be compiled on this machine); a stale unit is a\nwarning (`dcp build` compiles it; `dcp check` builds first). M.gen, the object-vs-source cross-check: every\nfunction the unit's object defines has an address comment of the target (or\n`unlinked`) in the unit, and every such function is defined by the object; either side alone is an error.",
     },
     RuleDef {
         id: "M.match", version: "1", max_support: REPRODUCED, phase: "M", loader: false,

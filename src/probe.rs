@@ -75,7 +75,7 @@ pub fn probe(p: &Project) -> Result<(Value, String), String> {
     let row_units: BTreeSet<&str> = rows.iter().filter_map(|r| r["unit"].as_str()).collect();
     for unit in row_units {
         let Some(a) = units.get(unit) else { continue };
-        let flags = crate::plan::compile_flags(p, &a.target, unit)?;
+        let flags = crate::plan::unit_flags(p, &a.target, unit).unwrap_or_default();
         let anchors = rows.iter().filter(|r| r["unit"] == unit)
             .map(|r| { let x = r["addr"].as_i64().unwrap_or(0); (format!("{x:#010x}"), r["name"].as_str().unwrap_or("").to_string(), x) }).collect();
         let text = fsmemo::read_text(&native_path(&format!("{root}/{}", a.file))).map_err(|e| e.to_string())?;
@@ -244,7 +244,7 @@ pub fn probe(p: &Project) -> Result<(Value, String), String> {
         }
         out_combos.push(json!({"flags": combo, "matched": matched, "refused": refused, "failed": failed}));
     }
-    let decl = p.toolchain_decl()?;
+    let decl = p.toolchain();
     let result = json!({"grid": GRID.iter().map(|(g, a)| json!([g, a])).collect::<Vec<_>>(), "anchors": anchors_out, "combos": out_combos,
                         "declared": decl["cflags"], "defaults": DEFAULTS});
     crate::storedb::st_set_meta(&db, "probe", &canonical(&result)).map_err(|e| e.to_string())?;

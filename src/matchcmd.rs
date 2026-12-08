@@ -797,7 +797,7 @@ pub(crate) fn link_report_lines(r: &crate::link::LinkReport) -> (Vec<String>, bo
     }
     let mut out = vec![head];
     let class = |k: &str| r.unresolved.iter().find(|(c, _)| c == k).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
-    for k in ["data", "renames", "aliases", "undrafted", "library", "other"] {
+    for k in crate::link::CLASSES {
         let lines = class(k);
         if !lines.is_empty() {
             out.push(format!("  unresolved {k}={}", lines.len()));

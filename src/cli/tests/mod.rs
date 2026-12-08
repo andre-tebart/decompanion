@@ -118,13 +118,6 @@ pub fn findings_of(root: &Path, target: Option<&str>, check: &str) -> Vec<Findin
     findings(root, target).into_iter().filter(|c| c.1 == check).collect()
 }
 
-/// The rules of a target refreshed as a command refreshes them: whether any ran.
-pub fn engine_ran(root: &Path, target: Option<&str>) -> bool {
-    let p = project(root, target);
-    storedb::st_open(&p.store_path()).unwrap();
-    crate::engine::engine_run(&p, None, false).unwrap().iter().any(|r| r.ran)
-}
-
 /// Switch the project's analyzer to Ghidra: a stand-in installation beside the project whose analyzeHeadless copies
 /// the batch_decompile file `export` to where the post-script would write it.
 pub fn use_fake_ghidra(root: &Path, export: &Path) {

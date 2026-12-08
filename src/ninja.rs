@@ -117,7 +117,19 @@ const LINKERS: [&str; 2] = ["link.exe", "link"];
 /// A path as the build names it, absolute (against `dir`), native, for comparison lower case.
 fn abs(dir: &str, p: &str) -> String {
     let p = p.trim_matches('"');
-    if Path::new(p).is_absolute() || p.get(1..2) == Some(":") { native_path(p) } else { native_path(&format!("{dir}/{p}")) }
+    let full = if Path::new(p).is_absolute() || p.get(1..2) == Some(":") { native_path(p) } else { native_path(&format!("{dir}/{p}")) };
+    // `.` and `..` resolved in the text (a hand-written build.ninja names its sources ..\src\x.c)
+    let mut parts: Vec<&str> = vec![];
+    for c in full.split('\\') {
+        match c {
+            "." => {}
+            ".." if parts.len() > 1 && parts.last() != Some(&"..") => {
+                parts.pop();
+            }
+            _ => parts.push(c),
+        }
+    }
+    parts.join("\\")
 }
 
 fn key(p: &str) -> String {
@@ -403,7 +415,7 @@ fn included(dir: &str) -> Vec<String> {
     text.lines().filter_map(|l| l.strip_prefix("include ").or_else(|| l.strip_prefix("subninja "))).map(|f| abs(dir, f.trim())).collect()
 }
 
-const MODEL_VERSION: &str = "2";
+const MODEL_VERSION: &str = "3";
 
 #[derive(Serialize, Deserialize)]
 struct Cached {
@@ -453,6 +465,15 @@ pub fn model(root: &str, b: &ClientBuild, outputs: &[String]) -> Result<Option<A
     let m = store(root, b, outputs, model);
     MEMO.lock().unwrap().insert(memo_key, (key_of(&included(&b.dir)), m.clone()));
     Ok(Some(m))
+}
+
+/// A test's build without Ninja: the model of these `ninja -t compdb` and `ninja -t commands` outputs written to the
+/// cache under the key of the build.ninja that is there now.
+#[cfg(test)]
+pub fn seed(root: &str, b: &ClientBuild, compdb: &str, commands: &[(String, String)]) -> Result<(), String> {
+    let outputs: Vec<String> = commands.iter().map(|c| c.0.clone()).collect();
+    store(root, b, &outputs, model_of(root, &b.dir, compdb, commands)?);
+    Ok(())
 }
 
 /// The model written to the cache under the build's current key.

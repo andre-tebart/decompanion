@@ -87,21 +87,7 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
                 Ok(0)
             }
             Some(ToolchainCmd::Probe(ToolchainProbeArgs { verbose })) => probe(io, sel, verbose),
-            Some(ToolchainCmd::Declare(ToolchainDeclareArgs { pairs, why })) => toolchain_declare(io, sel, pairs, why),
         },
-        Cmd::Resources(ResourcesArgs { sub: ResourcesCmd::Extract(ResourcesExtractArgs { rc }) }) => {
-            let p = glue::config(sel, None)?;
-            match crate::resources::extract(&p, rc) {
-                Ok(x) => {
-                    io.report("resources extract", &x.lines, None, 0);
-                    for l in &x.rc {
-                        io.say(l);
-                    }
-                    Ok(0)
-                }
-                Err(e) => Ok(io.report("resources extract", &[], Some(&e), 2)),
-            }
-        }
         Cmd::Exports(ExportsArgs { sub: ExportsCmd::Def }) => {
             let p = glue::config(sel, None)?;
             match crate::link::exports_def_command(&p) {
@@ -115,55 +101,6 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
                 Err(e) => Ok(io.report("exports def", &[], Some(&e), 2)),
             }
         }
-        Cmd::Libs(LibsArgs { sub }) => match sub {
-            LibsCmd::Candidates(LibsCandidatesArgs { force, verbose }) => {
-                let p = open(sel, None)?;
-                if p.toolchain_root().is_none() {
-                    return Ok(io.report("libs candidates", &[], Some("no toolchain root declared: dcp toolchain declare root=DIR --why \"...\" first"), 2));
-                }
-                refresh(io, &p, false, false)?;
-                let (lines, log) = crate::libcand::libs_candidates_lines(&p, crate::CORE_HASH, force)?;
-                if verbose {
-                    for l in &log {
-                        io.warn(l);
-                    }
-                }
-                Ok(io.report("libs candidates", &lines, None, 0))
-            }
-            LibsCmd::Hints(LibsHintsArgs { dirs }) => {
-                let p = glue::config(sel, None)?;
-                match crate::implib::hints_command(&p, &dirs) {
-                    Ok(l) => Ok(io.report("libs hints", &l, None, 0)),
-                    Err(e) => Ok(io.report("libs hints", &[], Some(&e), 2)),
-                }
-            }
-            LibsCmd::Def(LibsDefArgs { dll }) => {
-                let p = glue::config(sel, None)?;
-                match crate::implib::def_command(&p, &dll) {
-                    Ok(x) => {
-                        io.report("libs def", &x.lines, None, 0);
-                        for l in &x.draft {
-                            io.say(l);
-                        }
-                        Ok(0)
-                    }
-                    Err(e) => Ok(io.report("libs def", &[], Some(&e), 2)),
-                }
-            }
-            LibsCmd::Declare(LibsDeclareArgs { archives, why }) => {
-                let p = glue::config(sel, None)?;
-                let (l, e, c) = crate::decide::decide_libs_declare(&p, archives, why)?;
-                let code = io.report("libs declare", &l, e.as_deref(), c);
-                if code != 0 {
-                    return Ok(code);
-                }
-                if let Some(p) = rerun(io, sel, &p.target_name)? {
-                    let l = crate::decide::decide_libs_after(&p)?;
-                    io.report("libs declare", &l, None, 0);
-                }
-                Ok(0)
-            }
-        },
         Cmd::Analyzer(AnalyzerArgs { sub: AnalyzerCmd::Declare(AnalyzerDeclareArgs { pairs, why }) }) => {
             let p = glue::config(sel, None)?;
             let (l, e, c) = crate::decide::decide_analyzer_declare(&p, pairs, why)?;
@@ -474,17 +411,6 @@ fn setup(io: &mut Io, sel: &Sel, verbose: bool, force: bool, all_targets: bool, 
         }
         let p = open(sel, name.as_deref())?;
         refresh(io, &p, verbose, force)?;
-        // the opaque assets of the image's resources for the build (resources.rs); an image without any says nothing
-        match crate::resources::extract(&p, false) {
-            Ok(x) if x.none => {}
-            Ok(x) => {
-                io.report("setup", &x.lines, None, 0);
-            }
-            Err(e) => {
-                io.warn(&format!("resources: {e}"));
-                failed = true;
-            }
-        }
         if !no_analyzer {
             let (out, errs, ok, exported) = crate::analyzers::analyzer_step(&p, analyzer_force)?;
             io.report("setup", &out, None, 0);
@@ -525,12 +451,7 @@ fn check(io: &mut Io, sel: &Sel, strict: bool, against: Option<String>) -> Resul
                 reasons.push(why.unwrap_or_default());
             }
         } else if built {
-            io.say(&rec(&[("link", s(name.clone())), ("skipped", s("the toolchain is not available"))]));
-        }
-        let open_ = crate::decide::decide_gate(&p)?; // after the link: libs.archives reads the link's `library` class
-        io.report("check", &open_, None, 0);
-        if !open_.is_empty() {
-            reasons.insert(0, format!("obligations={}", open_.len()));
+            io.say(&rec(&[("link", s(name.clone())), ("skipped", s("the client's build is not configured or names no VC6"))]));
         }
         if let (Some(rev), Some(base)) = (&against, &base) {
             let falls = crate::grades::grades_regressions(&p.target_name, &p.store_path(), base)?;
@@ -576,18 +497,6 @@ fn rerun(io: &mut Io, sel: &Sel, target: &str) -> Result<Option<Project>> {
         return Ok(None);
     }
     Ok(Some(refreshed(io, sel, Some(target))?))
-}
-
-fn toolchain_declare(io: &mut Io, sel: &Sel, pairs: Vec<String>, why: Option<String>) -> Result<i32> {
-    let p = glue::config(sel, None)?;
-    let (lines, error, code, root) = crate::decide::decide_toolchain_declare(&p, pairs, why)?;
-    if error.is_some() || code != 0 {
-        return Ok(io.report("toolchain declare", &lines, error.as_deref(), code));
-    }
-    io.report("toolchain declare", &lines, None, 0);
-    let Some(p) = rerun(io, sel, &p.target_name)? else { return Ok(0) };
-    let (lines, code) = crate::decide::decide_toolchain_after(&p, root)?;
-    Ok(io.report("toolchain declare", &lines, None, code))
 }
 
 // ------------------------------------------------------------------------------------------------ match
@@ -660,7 +569,7 @@ fn build(io: &mut Io, sel: &Sel, all_targets: bool, force: bool, units: bool, va
         // the full link follows the objects (cached when none changed): what reads build/link/ (dcp rich, dcp layout
         // icf, a project's own data tools) never reads a link older than the build. Its failure is dcp check's; its
         // line goes in front of the summary, whose `grades:` totals stay the target's last line
-        if !bad && crate::vc6::Tools::of(&p).available() {
+        if !bad && p.toolchain_available() {
             let r = crate::link::full_link(&p).map_err(Error::runtime)?;
             let (link_lines, _) = crate::matchcmd::link_report_lines(&r);
             io.report("build", &link_lines[..1].iter().map(|l| format!("  {l}")).collect::<Vec<_>>(), None, 0);

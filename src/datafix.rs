@@ -710,7 +710,6 @@ struct Trial<'a> {
     p: &'a Project,
     root: String,
     img: Rc<crate::pe::Image>,
-    tools: crate::vc6::Tools,
     units: HashMap<String, crate::plan::Tu>,
     relocs: Option<Vec<u32>>,
     starts: Vec<u32>,
@@ -768,7 +767,7 @@ impl<'a> Trial<'a> {
         let fill_forms: Vec<Vec<u8>> = tc.fill_forms().iter().map(|f| f.to_vec()).collect();
         let align = tc.function_alignment() as i64;
         let phi = crate::names::ledger_phi(&db)?;
-        Ok(Trial { p, root, img, tools: crate::vc6::Tools::of(p), units, relocs, starts, sources, graded, forms: crate::compare::fill_order(&fill_forms),
+        Ok(Trial { p, root, img, units, relocs, starts, sources, graded, forms: crate::compare::fill_order(&fill_forms),
                    fill_forms, phi, walk, align })
     }
 
@@ -789,7 +788,7 @@ impl<'a> Trial<'a> {
             let k = TRIAL.fetch_add(1, Ordering::Relaxed);
             texts.push((format!("build/trial/{unit}-{k}.c"), format!("build/obj/trial/{unit}-{k}.obj"), text, a));
         }
-        let (root, tools, p) = (&self.root, &self.tools, self.p);
+        let (root, p) = (&self.root, self.p);
         let done: Vec<Compiled> = crate::compile_threads(&texts, |(src, obj, text, unit)| {
             let full = |r: &str| native_path(&format!("{root}/{r}"));
             for r in [src, obj] {
@@ -798,7 +797,7 @@ impl<'a> Trial<'a> {
                 }
             }
             let error = match std::fs::write(full(src), text).map_err(|e| e.to_string())
-                .and_then(|_| crate::compile::compile_as_built(p, tools, unit, src, obj, &[], &["include".to_string()])) {
+                .and_then(|_| crate::compile::compile_as_built(p, unit, src, obj, &[])) {
                 Err(e) => Some(e),
                 Ok(r) if !r.ok => Some(r.diags.iter().find(|d| d.severity == "error")
                     .map(|d| format!("{}({}): {} {}", d.file, d.line, d.code, d.message)).unwrap_or_else(|| "does not compile".into())),

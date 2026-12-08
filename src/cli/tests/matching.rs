@@ -31,7 +31,7 @@ fn all_errors(sc: &crate::frontend::Scan) -> Vec<(String, i64, String, String)> 
 
 /// {unit: [(address or None, name)]} of one target's translation units (plan.rs).
 fn units(root: &Path, sc: &crate::frontend::Scan, target: &str) -> std::collections::BTreeMap<String, Vec<(Option<i64>, String)>> {
-    crate::plan::plan_scan_units(&root.to_string_lossy(), sc, target, "tiny", None).unwrap().into_iter().map(|(_, u, _, fns, _, _)| (u, fns)).collect()
+    crate::plan::plan_scan_units(&root.to_string_lossy(), sc, target, "tiny").unwrap().into_iter().map(|(_, u, _, fns, _)| (u, fns)).collect()
 }
 
 #[test]
@@ -390,18 +390,17 @@ fn replay_gives_the_builds_bytes() {
     let p = project(&t, None);
     let units = crate::plan::plan(&p).unwrap();
     let a = units.iter().find(|a| a.unit == "net").unwrap();
-    let tools = crate::vc6::Tools::of(&p);
     let sections = |rel: &str| -> Vec<(String, Vec<u8>)> {
         let o = crate::coff::Obj::parse(&std::fs::read(t.join(rel)).unwrap()).unwrap();
         o.sections.iter().filter(|s| !s.name.is_empty() && s.name != ".debug$S").map(|s| (s.name.clone(), s.data.clone().unwrap_or_default())).collect()
     };
     let built = sections("obj/tiny/net.obj");
     assert!(built.iter().any(|(_, d)| d.windows(9).any(|w| w == b"src\\net.c")), "__FILE__ as the build spells it");
-    let r = crate::compile::compile_as_built(&p, &tools, a, "src/net.c", "build/obj/trial/same.obj", &[], &[]).unwrap();
+    let r = crate::compile::compile_as_built(&p, a, "src/net.c", "build/obj/trial/same.obj", &[]).unwrap();
     assert!(r.ok, "{}", r.log);
     assert_eq!(sections("build/obj/trial/same.obj"), built);
     write(&t, "build/trial/net-x.c", &format!("#line 1 \"src\\\\net.c\"\n{text}"));
-    let r = crate::compile::compile_as_built(&p, &tools, a, "build/trial/net-x.c", "build/obj/trial/x.obj", &[], &[]).unwrap();
+    let r = crate::compile::compile_as_built(&p, a, "build/trial/net-x.c", "build/obj/trial/x.obj", &[]).unwrap();
     assert!(r.ok, "{}", r.log);
     assert_eq!(sections("build/obj/trial/x.obj"), built);
 }

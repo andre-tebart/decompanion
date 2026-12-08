@@ -46,7 +46,7 @@ fn single_table_form() {
     let d = tmp("old").join("old");
     std::fs::create_dir_all(&d).unwrap();
     let pe = build_pe(&d.join("Server.dll"), 0, None);
-    write(&d, "decompanion.toml", &format!("[target]\npath = \"{}\"\narchives = []\n\n[toolchain]\nreason = \"x\"\n", posix(&pe)));
+    write(&d, "decompanion.toml", &format!("[target]\npath = \"{}\"\n\n[build]\ndir = \"out\"\n", posix(&pe)));
     let p = project(&d, None);
     assert!(p.target_name == "server" && p.targets.len() == 1 && p.is_default_target());
     assert!(p.store_path().ends_with("server.sqlite"));
@@ -56,7 +56,5 @@ fn single_table_form() {
     let p = project(&d, None);
     assert_eq!(p.targets.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["server", "b"]);
     assert!(read(&d, "decompanion.toml").starts_with("[[target]]\nname = \"server\"\npath = "));
-    // the first target keeps its declarations, the new one has none
-    assert!(p.waiting("libs").unwrap().is_empty());
-    assert_eq!(project(&d, Some("b")).waiting("libs").unwrap(), ["libs.archives"]);
+    assert!(read(&d, "decompanion.toml").contains("[build]\ndir = \"out\"\n"));
 }
