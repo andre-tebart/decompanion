@@ -1,5 +1,5 @@
 //! The rules. Each runs on the store directly: it reads the current facts of its needed runs, builds its facts and
-//! conflicts and records its run. A rule's criterion is its doc text in registry.rs (`dcp rules -v` prints it).
+//! conflicts and records its run. A rule's criterion is its doc text in registry.rs.
 
 use crate::error::{Error, Result};
 use crate::compare::{compare, Compared};
@@ -21,7 +21,6 @@ pub struct Ctx {
     pub root: String,
     pub image: String,
     pub fill_forms: Vec<Vec<u8>>,
-    pub record: bool,
     pub shortcuts: bool,
     pub inputs: Rc<Inputs>,
 }
@@ -1199,7 +1198,7 @@ pub(crate) fn dispatch(ctx: &Ctx) -> Result<Out> {
         "S.codewalk" => crate::walk::s_codewalk(ctx, db, &mut out),
         "S.extent" => crate::extent::s_extent(ctx, db, &mut out),
         "M.compile" => crate::mrules::m_compile(ctx, db, &mut out),
-        "M.flags.probe" => crate::mrules::m_flags_probe(ctx, db, &mut out),
+
         "L.decl.start" => crate::decl::l_decl_start(ctx, db, &mut out),
         "L.analyzer" => crate::layout::l_analyzer(ctx, db, &mut out),
         "L.analyze" => crate::layout::l_analyze(ctx, db, &mut out),
@@ -1257,7 +1256,7 @@ pub(crate) mod testkit {
 
     /// The declaration a test's toy rule name runs under (every output, any level).
     pub static TEST_RULE: crate::registry::RuleDef = crate::registry::RuleDef {
-        id: "T", version: "1", max_support: REPRODUCED, phase: "T", loader: true, needs: &[], outputs: &[
+        id: "T", version: "1", max_support: REPRODUCED, loader: true, needs: &[], outputs: &[
             "section", "region", "symbol", "start", "name", "source", "unit", "boundary", "toolchain", "ref", "experiment", "build", "evidence"],
         inputs: &[], doc: "",
     };
@@ -1284,7 +1283,7 @@ pub(crate) mod testkit {
             Ctx { rule: rule.into(), version: "1".into(), code_hash: "test".into(), input_hash: format!("test:{rule}"), db: self.db.clone(),
                   needed: needed.iter().map(|s| s.to_string()).collect(), root: self.dir.to_string_lossy().into_owned(),
                   image: self.image.clone(), fill_forms: vec![vec![0x90], vec![0xcc], vec![0x8b, 0xff], vec![0x8d, 0x49, 0x00]],
-                  record: true, shortcuts: true, inputs: Rc::new(Inputs::of(extra)) }
+                  shortcuts: true, inputs: Rc::new(Inputs::of(extra)) }
         }
 
         /// A rule's output, sorted as recorded.

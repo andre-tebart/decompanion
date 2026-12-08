@@ -52,7 +52,6 @@ fn err(e: impl std::fmt::Display) -> Error {
 }
 
 fn rank(c: &str) -> Option<usize> {
-    let c = crate::grade::code_of(c);
     crate::grade::CODE.iter().position(|x| *x == c)
 }
 
@@ -80,7 +79,7 @@ pub fn parse(text: &str) -> Vec<Record> {
             return None;
         }
         Some(Record { target: f[0].into(), addr: crate::layout::int16(f[1])?, name: f[2].into(), unit: f[3].into(), text: f[4].into(),
-                      sensitive: f[5] == "yes", best: crate::grade::code_of(f[6]).into(), witness: f[7].into(), inputs: f.get(8).map(|x| x.to_string()).unwrap_or_default() })
+                      sensitive: f[5] == "yes", best: f[6].into(), witness: f[7].into(), inputs: f.get(8).map(|x| x.to_string()).unwrap_or_default() })
     }).collect()
 }
 
@@ -1621,9 +1620,7 @@ mod tests {
         // a record of an older dcp (8 columns) has no inputs: it answers for no build's inputs
         let old = parse("target\taddress\tname\tunit\ttext\tsensitive\tbest\twitness\nexe\t0x00401000\tf\ta\tab\tyes\tbyte\tcontrol=draft p1=byte*\n");
         assert_eq!(old[0].inputs, "");
-        // a best of the gone shape grade reads as draft
-        let gone = parse("target\taddress\tname\tunit\ttext\tsensitive\tbest\twitness\nexe\t0x00401000\tf\ta\tab\tyes\tshape\tw\n");
-        assert_eq!(gone[0].best, "draft");
+
         let tb = json!({"best": "byte", "inputs": "", "file": "x.c", "comment": 1, "end": 2});
         let ch = crate::cause::Changes::of("abc", &[]);
         assert_eq!(declaration_move(".", &ch, &tb, "x.c", "byte", "abc"), None);

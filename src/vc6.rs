@@ -1,5 +1,4 @@
-//! CL.EXE of Visual C++ 6 outside the client's build (the flag probe, the head-region checks, a unit preprocessed for
-//! the declaration-set samples): the environment it runs in, and the diagnostics of CL and LINK.
+//! CL.EXE of Visual C++ 6 outside the client's build (a unit preprocessed for the declaration-set samples): the environment it runs in, and the diagnostics of CL and LINK.
 //!
 //! The environment: VC98/Bin and Common/MSDev98/Bin (MSPDB60.DLL) on PATH, `[toolchain] include_dirs` then
 //! VC98/Include on INCLUDE. The toolchain's root is the one the client's build's compiles name.
@@ -36,7 +35,6 @@ pub struct CompileResult {
     pub ok: bool,
     pub log: String,
     pub diags: Vec<Diag>,
-    pub refused: Vec<String>,
 }
 
 /// The VC6 installation under the toolchain root and the system header directories of the configuration.
@@ -86,46 +84,6 @@ impl Tools {
         }
         let out = cmd.output().map_err(|e| format!("CL.EXE: {e}"))?;
         Ok((out.status.code().unwrap_or(-1), cp1252(&out.stdout), cp1252(&out.stderr)))
-    }
-
-    fn missing(&self) -> CompileResult {
-        let msg = format!("VC6 not found under the toolchain root {} (VC98/Bin/CL.EXE)", self.root.as_deref().unwrap_or("none"));
-        CompileResult { ok: false, log: format!("{msg}\n"), diags: vec![Diag { file: "".into(), line: 0, severity: "error".into(), code: "toolchain".into(), message: msg }], refused: vec![] }
-    }
-
-    /// CL /nologo /c <flags> /I<dirs> /Fo<obj> <src>: one process, one unit.
-    pub fn compile(&self, src: &str, obj: &str, flags: &[String], include_dirs: &[String], cwd: &str) -> Result<CompileResult, String> {
-        if !self.available() {
-            return Ok(self.missing());
-        }
-        let mut args: Vec<String> = vec!["/nologo".into(), "/c".into()];
-        args.extend(flags.iter().cloned());
-        args.extend(include_dirs.iter().map(|d| format!("/I{d}")));
-        args.push(format!("/Fo{obj}"));
-        args.push(src.into());
-        let (code, out, err) = self.run(&args, cwd)?;
-        let log = format!("{out}{err}").replace("\r\n", "\n");
-        let (diags, refused) = diagnostics(&log);
-        let ok = code == 0 && Path::new(cwd).join(obj).exists() && refused.is_empty();
-        Ok(CompileResult { ok, log, diags, refused })
-    }
-
-    /// CL /nologo /Zs <flags> /I<dirs> <src>: the syntax and type checks of the front end, no object.
-    pub fn syntax_check(&self, src: &str, flags: &[String], include_dirs: &[String], cwd: &str) -> Result<CompileResult, String> {
-        if !self.available() {
-            return Ok(self.missing());
-        }
-        let mut args: Vec<String> = vec!["/nologo".into(), "/Zs".into()];
-        args.extend(flags.iter().filter(|f| {
-            let u = f.to_uppercase();
-            u != "/C" && u != "/ZS" && !["/FO", "/FA", "/FD", "/FR"].iter().any(|p| u.starts_with(p))
-        }).cloned());
-        args.extend(include_dirs.iter().map(|d| format!("/I{d}")));
-        args.push(src.into());
-        let (code, out, err) = self.run(&args, cwd)?;
-        let log = format!("{out}{err}").replace("\r\n", "\n");
-        let (diags, refused) = diagnostics(&log);
-        Ok(CompileResult { ok: code == 0 && refused.is_empty(), log, diags, refused })
     }
 
     /// CL /E of a unit: its preprocessed text, or the failure.

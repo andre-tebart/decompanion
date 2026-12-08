@@ -652,7 +652,7 @@ fn model_rs(a: &Api, t: &Tu, root: &str, text: &str) -> Result<ModelOut> {
     let mut out = Files { order: vec![], by: HashMap::new() };
     let diags = diag_list(a, tu);
     let mut errors: Option<HashSet<(String, i64)>> = None;
-    let mut enum_at: Option<Pos> = None;
+
     let mut recs: Vec<CXCursor> = vec![];
     visit(a, unsafe { (a.clang_getTranslationUnitCursor)(tu) }, |c| {
         recs.push(c);
@@ -761,7 +761,6 @@ fn model_rs(a: &Api, t: &Tu, root: &str, text: &str) -> Result<ModelOut> {
                     out.entry(&n.0).types.push((n.1, name));
                 }
             }
-            enum_at = if k == ENUM_DECL { n } else { None };
             if k == ENUM_DECL {
                 let mut consts = vec![];
                 visit(a, c, |x| {
@@ -770,7 +769,7 @@ fn model_rs(a: &Api, t: &Tu, root: &str, text: &str) -> Result<ModelOut> {
                     }
                     CONTINUE
                 });
-                if enum_at.is_some() {
+                if n.is_some() {
                     for x in consts {
                         if let Some(xn) = w.loc(a, unsafe { (a.clang_getCursorLocation)(x) }) {
                             out.entry(&xn.0).types.push((xn.1, spelling(a, x)));

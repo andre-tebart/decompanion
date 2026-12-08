@@ -1,5 +1,4 @@
-//! The reading commands: disasm, dump, refs, layout literals, layout fptrs, layout
-//! starts. One record per line, key=value tokens, addresses 0x%08x, counts before lists; every line is a fact of the
+//! The reading commands: disasm, dump, refs, layout literals, layout starts. One record per line, key=value tokens, addresses 0x%08x, counts before lists; every line is a fact of the
 //! store, a byte of the image, or a line of the sources. Each command returns the lines it prints (and an error
 //! for stderr when it has nothing to show).
 
@@ -808,50 +807,7 @@ fn layout_literals(r: &Reader, v: &View, what: Option<&str>) -> Result<Out> {
     Ok((out, None))
 }
 
-// ------------------------------------------------------------------------------------------------ layout fptrs, starts
-
-fn layout_fptrs(r: &Reader, v: &View, what: Option<&str>) -> Result<Out> {
-    let starts: BTreeSet<i64> = r.all_starts()?.into_iter().collect();
-    let (mut by_site, mut by_target) = (None, None);
-    match what {
-        None => {}
-        Some(w) if w.to_lowercase().starts_with("0x") => {
-            let (lo, hi) = parse_range(w).map_err(Error::runtime)?;
-            if r.img.section_of(lo as u32).is_some_and(|s| s.holds_code()) { by_target = Some((lo, hi)) } else { by_site = Some((lo, hi)) }
-        }
-        Some(w) => match v.units.iter().find(|u| u.tu == w) {
-            Some(u) => by_target = Some((u.lo, u.hi)),
-            None => return Ok((vec![], Some(format!("no unit {} (dcp layout units), and not a range 0xLO..0xHI", crate::decl::quote_str(w))))),
-        },
-    }
-    let mut rows: Vec<(i64, String, i64)> = vec![];
-    for f in r.facts("ref")? {
-        let to = f.value.get("to").and_then(|x| x.as_i64()).unwrap_or(-1);
-        if f.s("rkind") != Some("reloc") || !starts.contains(&to) {
-            continue;
-        }
-        let Some(sec) = r.img.section_of(f.lo as u32) else { continue };
-        if sec.holds_code() {
-            continue;
-        }
-        rows.push((f.lo, sec.name.clone(), to));
-    }
-    rows.sort();
-    let mut prev: HashMap<String, i64> = HashMap::new();
-    let mut lines = vec![];
-    for (site, sec, to) in rows {
-        let delta = prev.get(&sec).map(|p| site - p);
-        prev.insert(sec.clone(), site);
-        if by_site.is_some_and(|(lo, hi)| !(lo <= site && site < hi)) || by_target.is_some_and(|(lo, hi)| !(lo <= to && to < hi)) {
-            continue;
-        }
-        lines.push(record(&[("site", Tok::I(site)), ("section", s(sec)), ("to", Tok::I(to)), ("name", os(r.name(to))),
-                            ("unit", os(v.unit_index(to).map(|i| v.units[i].tu.clone()))), ("delta", oi(delta))]));
-    }
-    let mut out = vec![record(&[("target", s(r.p.target_name.clone())), ("fptrs", Tok::I(lines.len() as i64)), ("what", os(what))])];
-    out.extend(lines.into_iter().map(|l| format!("  {l}")));
-    Ok((out, None))
-}
+// ------------------------------------------------------------------------------------------------ layout starts
 
 fn layout_starts(r: &Reader, v: &View, range: Option<&str>) -> Result<Out> {
     let (glo, ghi, _) = v.game;
@@ -910,7 +866,7 @@ fn skeleton(r: &Reader, a: i64) -> Result<Out> {
 // ------------------------------------------------------------------------------------------------ entry points
 
 /// One reading command: (the lines it prints, the error it prints instead when there is nothing to show).
-/// `cmd`: disasm | disasm-ours | dump | refs | literals | fptrs | starts; `args`: its arguments by name.
+/// `cmd`: disasm | disasm-ours | dump | refs | literals | starts; `args`: its arguments by name.
 pub fn read_command(p: &crate::project::Project, cmd: &str, args: HashMap<String, Option<String>>) -> Result<Out> {
     let r = Reader::open(p)?;
     let arg = |k: &str| args.get(k).cloned().flatten();
@@ -933,7 +889,6 @@ pub fn read_command(p: &crate::project::Project, cmd: &str, args: HashMap<String
         "dump" => dump(&r, &arg("addr").unwrap_or_default(), arg("len").as_deref(), flag("str"), flag("dword"), flag("float")),
         "refs" => refs(&r, &arg("what").unwrap_or_default()),
         "literals" => layout_literals(&r, &view()?, arg("what").as_deref()),
-        "fptrs" => layout_fptrs(&r, &view()?, arg("what").as_deref()),
         "starts" => layout_starts(&r, &view()?, arg("range").as_deref()),
         "skeleton" => skeleton(&r, parse_addr(&arg("addr").unwrap_or_default()).map_err(Error::runtime)?),
         _ => Err(Error::runtime(format!("no reading command {cmd}"))),

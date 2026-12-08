@@ -1,5 +1,5 @@
 //! Checks that catch source decisions the link and the byte match let pass: A1 (an image address literal cast to a
-//! pointer), L13 (a data declaration at a function's code), L15 (views), and `dcp headers conflicts`.
+//! pointer), L13 (a data declaration at a function's code) and L15 (views).
 
 use super::*;
 
@@ -85,122 +85,6 @@ fn l15_views() {
     let names: std::collections::BTreeMap<String, i64> = facts(&t, "name", None).iter().filter(|f| f.value.get("view").is_some_and(|v| !v.is_null() && v != false))
         .map(|f| (f.value["name"].as_str().unwrap().to_string(), f.lo)).collect();
     assert_eq!(names, [("rec_Alias".to_string(), 0x10002000), ("rec_All".to_string(), 0x10002000), ("rec_Count".to_string(), 0x10002004)].into());
-}
-
-#[test]
-#[ignore = "e2e: libclang"]
-fn headers_conflicts() {
-    if !has_clang() {
-        return;
-    }
-    let t = tiny();
-    write(&t, "include/net.h", "extern int counter;\nextern short width;\nint add2(int a, int b);\n");
-    unit(&t, "net", &["extern int counter;  /* the same as net.h */\nextern char width;\n", "/* 0x10001030, logs hello */\nvoid log_hello(void)\n{\n    add2(1);\n    other(2);\n}\n"]);
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "net"]);
-    assert_eq!(code, 1, "{out}");
-    for w in ["supersedes=1  call=1", "duplicate=1", "kind=supersedes  name=width  at=src/net.c:2  header=include/net.h:2", "kind=duplicate  name=counter  at=src/net.c:1",
-              "kind=call  name=add2  at=src/net.c:7", "too few arguments", "fn=0x10001030"] {
-        assert!(out.contains(w), "{w}: {out}");
-    }
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "net", "--write"]);
-    assert!(code == 1 && out.contains("write=refused"), "{out}");
-    assert!(read(&t, "src/net.c").contains("extern char width;"));
-    let f = "/* 0x10001030, logs hello */\nvoid log_hello(void)\n{\n    add2(1, 2);\n}\n";
-    unit(&t, "net", &["extern int counter;  /* the same as net.h */\n", f]);
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "net.h", "--write"]);
-    assert!(code == 0 && out.contains("dropped=1"), "{out}");
-    assert_eq!(read(&t, "src/net.c"), format!("#include \"net.h\"\n\n{f}"));
-}
-
-#[test]
-#[ignore = "e2e: libclang"]
-fn headers_conflicts_exempt_and_shifted() {
-    if !has_clang() {
-        return;
-    }
-    let t = tiny();
-    write(&t, "include/net.h", "int add2(int a, int b);\n");
-    unit(&t, "net", &["extern int counter;\n", "/* 0x10001030, logs hello */\nvoid log_hello(void)\n{\n    add2(1);  /* @original the original pushes one argument */\n    counter = nope;\n}\n"]);
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "net"]);
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains("call=0  vc6=0  other=0") && out.contains("kind=call  name=add2  at=src/net.c:6  decl=include/net.h:1  exempt=@original") && !out.contains("nope"), "{out}");
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "net", "--write"]);
-    assert!(code == 0 && out.contains("write=src/net.c"), "{out}");
-    assert!(read(&t, "src/net.c").contains("#include \"net.h\""));
-    write(&t, "include/net.h", "extern short width;\n");
-    unit(&t, "net", &["extern char width;  /* @original the unit reads a byte */\n", "/* 0x10001030, logs hello */\nvoid log_hello(void)\n{\n    width = 1;\n}\n"]);
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "net"]);
-    assert!(code == 1 && out.contains("supersedes=1") && out.contains("kind=supersedes  name=width  at=src/net.c:1  header=include/net.h:1  exempt=-"), "{out}");
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "net", "--write"]);
-    assert!(code == 1 && out.contains("write=refused"), "{out}");
-}
-
-#[test]
-#[ignore = "e2e: libclang"]
-fn headers_conflicts_warnings() {
-    if !has_clang() {
-        return;
-    }
-    let t = tiny();
-    write(&t, "include/net.h", "int add2(int a, int b);  /* 0x10001020 */\nvoid setf(float f);\nint spare(void);\n");
-    let head = "int add2(int a, int b);  /* 0x10001020, adds two numbers */\n";
-    let add2 = "/* 0x10001020 */\nint add2(int a, int b)\n{\n    return a + b;\n}\n";
-    unit(&t, "net", &[head, add2, "/* 0x10001030, logs hello */\nvoid log_hello(int x)\n{\n    setf(1);\n    setf(x);\n    g(1, \"a\");\n}\n"]);
-    let (_, out) = dcp(&t, &["headers", "conflicts", "net", "net"]);
-    for w in ["vc6_trial=unavailable", "kind=prototyped  name=setf", "safe=0 (constant arguments", "regrade=2",
-              "src/net.c:12 (an integer constant to a floating parameter: re-grade)", "src/net.c:13 (expressions: re-grade)",
-              "warning=declaration-set  added=2  duplicates=1  functions=2  byte=0"] {
-        assert!(out.contains(w), "{w}: {out}");
-    }
-    write(&t, "include/net.h", "int add2(int a, int b);\nint add3(int a, char *s);\n");
-    unit(&t, "net", &[head, add2, "/* 0x10001030, logs hello */\nvoid log_hello(int x)\n{\n    add3(-1, (char *)\"a\");\n}\n"]);
-    let (_, out) = dcp(&t, &["headers", "conflicts", "net", "net"]);
-    assert!(out.contains("kind=prototyped  name=add3") && out.contains("safe=1") && out.contains("regrade=0") && out.contains("src/net.c:12 (constants: safe)"), "{out}");
-}
-
-#[test]
-#[ignore = "e2e: libclang"]
-fn headers_conflicts_multi_name_and_position() {
-    if !has_clang() {
-        return;
-    }
-    let t = tiny();
-    write(&t, "include/net.h", "extern int counter;\nextern int width;\nextern int height;\n");
-    write(&t, "include/late.h", "typedef int LATE;\n");
-    write(&t, "include/base.h", "typedef int BASE;\n");
-    let get = "/* 0x10001020, reads */\nint get(void)\n{\n    return counter + depth;\n}\n";
-    unit(&t, "net", &["#include \"base.h\"\nextern int counter, width, depth;  /* 0x10002000, the counter */\nextern int height;\nint *pw = &width;\n#include \"late.h\"\nLATE spare;\n", get]);
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "net"]);
-    assert_eq!(code, 0, "{out}");
-    for (n, ln) in [("counter", 2), ("width", 2), ("height", 3)] {
-        assert!(out.contains(&format!("kind=duplicate  name={n}  at=src/net.c:{ln}")), "{out}");
-    }
-    assert!(out.contains("duplicate=3"), "{out}");
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "net", "--write"]);
-    assert!(code == 0 && out.contains("at=4") && out.contains("dropped=3  lines=2"), "{out}");
-    assert_eq!(read(&t, "src/net.c"), format!("#include \"base.h\"\nextern int depth;  /* 0x10002000, the counter */\n#include \"net.h\"\nint *pw = &width;\n#include \"late.h\"\nLATE spare;\n\n{get}"));
-    write(&t, "include/net2.h", "extern int depth;\n");
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "net2", "--write", "--at", "1"]);
-    assert!(code == 0 && out.contains("at=1"), "{out}");
-    assert!(read(&t, "src/net.c").starts_with("#include \"net2.h\"\n#include \"base.h\"\n#include \"net.h\"\n"));
-}
-
-/// clang accepts a struct parameter by value whose type the unit never completes; VC6 rejects it (C2079): the VC6
-/// trial reports it as a blocking `vc6` item and --write refuses.
-#[test]
-#[ignore = "e2e: VC6 and libclang"]
-fn headers_conflicts_vc6() {
-    let (Some(vc6), Some(ninja)) = (vc6_root().filter(|_| has_clang()), ninja_exe()) else {
-        return;
-    };
-    let t = tiny();
-    client_build(&t, &vc6, &ninja);
-    write(&t, "include/net.h", "void paint(struct COLOR c);\n");
-    unit(&t, "net", &["int counter = 1;  /* 0x10002000 */\n", "/* 0x10001020, reads */\nint get(void)\n{\n    return counter;\n}\n"]);
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "net"]);
-    assert!(code == 1 && out.contains("supersedes=0") && out.contains("vc6=1") && out.contains("kind=vc6") && out.contains("C2079") && out.contains("COLOR"), "{out}");
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "net", "--write"]);
-    assert!(code == 1 && out.contains("write=refused"), "{out}");
 }
 
 /// The byte map after a rerun with the same output names current facts only.

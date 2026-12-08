@@ -302,34 +302,6 @@ fn headers_sweep_names_the_text() {
 
 #[test]
 #[ignore = "e2e: VC6"]
-fn headers_conflicts_trial_grades() {
-    if !has_vc6() {
-        return;
-    }
-    let t = tiny();
-    with_vc6(&t);
-    net_decl(&t);
-    unit(&t, "net", &["/* 0x10001020, reads the counter */\nint get(void)\n{\n    return *(int *)\"\\x34\\x12\";\n}\n"]);
-    assert_eq!(dcp(&t, &["build"]).0, 0);
-    write(&t, "include/plain.h", "int spare(void);\n");
-    write(&t, "include/slow.h", "#pragma optimize(\"\", off)\n");
-    let before = read(&t, "src/net.c");
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "plain", "--trial"]);
-    assert!(code == 0 && out.contains("trial=compiled  functions=1  m1=0  lower=0  higher=0  same=1"), "{out}");
-    // below the current grade, but no baseline holds it: no fall M1 reports
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "slow", "--trial"]);
-    assert!(code == 0 && out.contains("m1=0  lower=1") && out.contains("  fn=0x10001020  name=get  now=byte  baseline=-  trial=draft  m1=no"), "{out}");
-    // the baseline holds byte: a fall
-    assert_eq!(dcp(&t, &["promote"]).0, 0);
-    let (code, out) = dcp(&t, &["headers", "conflicts", "net", "slow", "--trial"]);
-    assert!(code == 1 && out.contains("m1=1  lower=1") && out.contains("  fn=0x10001020  name=get  now=byte  baseline=byte  trial=draft  m1=yes"), "{out}");
-    assert_eq!(read(&t, "src/net.c"), before);
-    assert!(std::fs::read_dir(t.join("build/obj/trial")).map(|d| d.count() == 0).unwrap_or(true));
-    assert!(dcp(&t, &["grade", "get"]).1.contains("experiment=byte"));
-}
-
-#[test]
-#[ignore = "e2e: VC6"]
 fn promote_raises_only_and_accept() {
     if !has_vc6() {
         return;

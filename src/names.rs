@@ -45,7 +45,7 @@ pub fn draft_values(db: &rusqlite::Connection) -> rusqlite::Result<Vec<Value>> {
 const END_MIN: i64 = 0x10;
 
 /// The rules whose `name` claims place a name at an address (the ledger's names, φ without the analyzer's): G.grade
-/// needs them all, so its reference check and its binding (refcheck.rs, equiv::bind) rerun when one changes.
+/// needs them all, so its reference check and its binding (refcheck.rs: bind) rerun when one changes.
 pub const NAME_RULES: &[&str] = &["L.decl", "L.src", "S.imports", "S.exports", "S.crt.code", "S.lib.data", "S.crt.refs", "S.crt.data",
                                   "S.thunk", "S.entry.user"];
 

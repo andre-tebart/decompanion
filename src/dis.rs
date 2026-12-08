@@ -1,9 +1,9 @@
 //! The x86-32 decoder: iced-x86, pure Rust, compiled into the binary. Two faces over one decode:
 //! - `disasm`: every instruction's text, MASM syntax as iced writes it (`mov eax, dword ptr [ebp - 4]`, `fld st(1)`,
 //!   `rep movsd`, hex as `0x..` from 10 up, negative immediates signed): what listings, asmdiff and disasm print;
-//! - `decode`: the typed record (`Ins`): mnemonic id, flow, operands (register / immediate / memory with base,
+//! - `decode`: the typed record (`Ins`): mnemonic, flow, operands (register / immediate / memory with base,
 //!   index, scale, displacement, size), the offsets of its displacement and immediate fields in the bytes (the link
-//!   to a relocation), and its register def-use sets.
+//!   to a relocation), and the registers it writes.
 //!
 //! Both stop at the first byte sequence that does not decode (or runs past the end).
 
@@ -245,14 +245,11 @@ pub fn reg_name(r: Reg) -> String {
     }
 }
 
-/// One decoded instruction, typed. `mnemonic`, `uses` and `defs` wait for their reader: the dataflow lift
-/// (equiv.rs).
+/// One decoded instruction, typed.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct Ins {
     pub addr: u32,
     pub size: u32,
-    pub mnemonic: Mnemonic,
     /// the lower-case mnemonic, prefixes left out (`movsd` of `rep movsd`)
     pub mn: &'static str,
     pub flow: Flow,
@@ -263,9 +260,7 @@ pub struct Ins {
     pub imm: Field,
     pub imm2: Field,
     pub branch: Field,
-    /// the registers it reads and writes (partial registers as their full register; a written partial register
-    /// counts as read too, the rest of it survives), flags as FLAGS
-    pub uses: RegSet,
+    /// the registers it writes (partial registers as their full register), flags as FLAGS
     pub defs: RegSet,
     /// the first operand is a 32-bit general register written whole without being read (`mov esi, [esi + 0x10]`
     /// reads esi through its address, not through the operand): the register's old value dies here
@@ -341,40 +336,23 @@ thread_local! {
     static INFO: RefCell<InstructionInfoFactory> = RefCell::new(InstructionInfoFactory::new());
 }
 
-/// (uses, defs, whether the first operand is a 32-bit general register the instruction writes without reading it).
-fn def_use(i: &Instruction) -> (RegSet, RegSet, bool) {
+/// (defs, whether the first operand is a 32-bit general register the instruction writes without reading it).
+fn def_use(i: &Instruction) -> (RegSet, bool) {
     INFO.with(|f| {
         let mut f = f.borrow_mut();
         let info = f.info(i);
-        let (mut uses, mut defs) = (0, 0);
+        let mut defs = 0;
         for u in info.used_registers() {
-            let b = gpr_bit(u.register());
-            let partial = u.register().size() < 4;
-            match u.access() {
-                OpAccess::Read | OpAccess::CondRead => uses |= b,
-                OpAccess::Write | OpAccess::CondWrite => {
-                    defs |= b;
-                    if partial {
-                        uses |= b;
-                    }
-                }
-                OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
-                    uses |= b;
-                    defs |= b;
-                }
-                _ => {}
+            if matches!(u.access(), OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite) {
+                defs |= gpr_bit(u.register());
             }
-        }
-        // the memory operands' address registers are reads (used_registers lists them as Read already)
-        if i.rflags_read() != 0 {
-            uses |= FLAGS;
         }
         if i.rflags_modified() != 0 {
             defs |= FLAGS;
         }
         let kill = i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().size() == 4 && gpr(i.op0_register()).is_some()
             && info.op0_access() == OpAccess::Write;
-        (uses, defs, kill)
+        (defs, kill)
     })
 }
 
@@ -391,11 +369,10 @@ fn record(d: &Decoder, i: &Instruction) -> Ins {
         OpKind::NearBranch16 | OpKind::NearBranch32 => (Field::default(), field(c.immediate_offset(), c.immediate_size())),
         _ => (field(c.immediate_offset(), c.immediate_size()), Field::default()),
     };
-    let (uses, defs, kill) = def_use(i);
+    let (defs, kill) = def_use(i);
     Ins {
         addr: i.ip32(),
         size: i.len() as u32,
-        mnemonic: i.mnemonic(),
         mn: mnemonic_name(i.mnemonic()),
         flow,
         target,
@@ -404,7 +381,6 @@ fn record(d: &Decoder, i: &Instruction) -> Ins {
         imm,
         imm2: field(c.immediate_offset2(), c.immediate_size2()),
         branch,
-        uses,
         defs,
         kill,
         rep: i.has_rep_prefix() || i.has_repne_prefix(),
@@ -470,14 +446,13 @@ mod tests {
         assert_eq!(i.field_at(3), Some(FieldKind::Disp));
         assert_eq!(i.field_at(6), Some(FieldKind::Disp));
         assert_eq!(i.field_at(2), None);
-        assert_eq!(i.uses, gpr_bit(Reg::ECX));
         assert_eq!(i.defs, gpr_bit(Reg::EAX));
         let c = &decode(&[0xe8, 0x10, 0, 0, 0], 0x401000)[0];
         assert_eq!((c.flow, c.target, c.field_at(1)), (Flow::Call, Some(0x401015), Some(FieldKind::Branch)));
         let j = &decode(&[0x74, 0x05], 0x401000)[0];
         assert_eq!((j.flow, j.target, j.branch), (Flow::CondJump, Some(0x401007), Field { at: 1, size: 1 }));
         let p = &decode(&[0x8a, 0x60, 0x01], 0)[0]; // mov ah, [eax+1]: writes part of eax, keeps the rest
-        assert_eq!((p.uses, p.defs), (gpr_bit(Reg::EAX), gpr_bit(Reg::EAX)));
+        assert_eq!(p.defs, gpr_bit(Reg::EAX));
         let x = &decode(&[0x83, 0xe4, 0xf8], 0)[0]; // and esp, -8
         assert_eq!((x.ops[1].imm, x.imm), (-8, Field { at: 2, size: 1 }));
         assert_eq!(x.defs & FLAGS, FLAGS);

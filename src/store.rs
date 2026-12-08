@@ -154,9 +154,6 @@ impl Question {
         }
     }
 
-    pub fn parse(s: &str) -> Option<Question> {
-        Question::ALL.iter().copied().find(|q| q.name() == s)
-    }
 
     /// The kinds whose claims answer it.
     pub fn kinds(self) -> &'static [&'static str] {

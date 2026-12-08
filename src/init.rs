@@ -6,8 +6,7 @@
 //! original binary is referenced by path and pinned by sha256; it is never copied into the repository (a PE32
 //! image of an x86 machine). The build is the project's own (CMake + Ninja, or a build.ninja written by hand):
 //! `[build] dir` names its directory and dcp reads the toolchain, the flags, the libraries and the link from it.
-//! Init declares nothing: the analyzer is an obligation (decide.rs), resolved by `dcp analyzer declare` with a
-//! reason; the [analyzer] table holds the Ghidra installation this machine has until it is confirmed.
+//! Init declares nothing; the [analyzer] table holds the Ghidra installation this machine has.
 
 use crate::error::Result;
 use crate::project::{is_identifier, CONFIG_NAME};
@@ -33,8 +32,7 @@ include = ["include"]
 
 [analyzer]
 # Ghidra, which `dcp setup` runs headless for a draft of every function (root, java_home, timeout = seconds per
-# function). Its function starts are declarations.
-# Written by `dcp init` from what this machine has; an obligation until `dcp analyzer declare` confirms it.
+# function). Its function starts are declarations. Written by `dcp init` from what this machine has.
 {analyzer}
 "#;
 
@@ -137,7 +135,7 @@ fn init(dir: &str, target: &str, name: Option<String>) -> Result<Vec<String>, St
         ("names.log", String::new()),
         ("claims.log", String::new()),
         ("ledger/grades.tsv", String::new()),
-        ("README.md", format!("# {name}\n\nA decompanion target project for `{target_file}`. Run `dcp setup`; `dcp findings --category obligation` names the open declarations, `dcp progress` the state.\n")),
+        ("README.md", format!("# {name}\n\nA decompanion target project for `{target_file}`. Run `dcp setup`; `dcp findings` names what contradicts itself, `dcp progress` the state.\n")),
     ];
     for (rel, text) in &files {
         let p = dir.join(rel);
@@ -153,8 +151,8 @@ fn init(dir: &str, target: &str, name: Option<String>) -> Result<Vec<String>, St
     }
     let out = vec![
         format!("initialised {} for {target_file} (sha256 {})", dir.display(), &sha[..16]),
-        "  declared: nothing (the build: [build] dir; the analyzer: the obligation finding of dcp setup)".to_string(),
-        format!("  analyzer (to confirm): {}", analyzer.iter().filter(|l| !l.starts_with('#')).cloned().collect::<Vec<_>>().join("  ")),
+        "  declared: nothing (the build: [build] dir)".to_string(),
+        format!("  analyzer: {}", analyzer.iter().filter(|l| !l.starts_with('#')).cloned().collect::<Vec<_>>().join("  ")),
     ];
     Ok(out)
 }

@@ -1,5 +1,5 @@
 //! The layout tooling on the synthetic dll: the reading commands (disasm, dump, refs, layout literals / starts),
-//! drafting (unit new, draft, rename, unit rename, unit join, names.log), L9, L10, declared dead bytes owned by their
+//! drafting (unit new, unit split, draft, rename, names.log), L9, L10, declared dead bytes owned by their
 //! unit, the analyzer lines of the report, the queries (functions, progress) and the journal.
 
 use super::*;
@@ -94,12 +94,7 @@ fn layout_starts_and_literals() {
     let (code, out2) = dcp(&t, &["layout", "starts", "0x10001000", "0x10001060"]); // LO HI as two words
     let out3 = dcp(&t, &["layout", "starts", "0x10001000..0x10001060"]).1;
     assert!(code == 0 && out2.lines().skip(1).eq(out3.lines().skip(1)));
-    // the table of pointers in .data: one function pointer, to f4
-    let (code, out) = dcp(&t, &["layout", "fptrs"]);
-    assert!(code == 0 && out.contains("fptrs=1"), "{out}");
-    let row = line_with(&out, "  site=");
-    assert!(row.contains("section=.data") && row.contains("to=0x10001050") && row.contains("delta=-"), "{row}");
-    assert!(dcp(&t, &["layout", "fptrs", "0x10001000..0x10001040"]).1.contains("fptrs=0"));
+
     let (code, out) = dcp(&t, &["layout", "literals", "0x10001000..0x10001060"]);
     assert_eq!(code, 0, "{out}");
     let lit = line_with(&out, "  lit=0x10002030");
@@ -158,51 +153,6 @@ fn unit_new_draft_rename() {
     assert!(log.lines().last().unwrap().split_once(' ').unwrap().1.starts_with("0x10001020 func net_10001020 -> GetCounter by:main why:returns the counter"), "{log}");
     assert_eq!(dcp(&t, &["rename", "net_10001030", "GetCounter", "--why", "x"]).0, 1);
     assert_eq!(errors(&t).len(), n_err);
-    // unit rename: its file, header, guard, includes, boundary lines, placeholders
-    let (code, out) = dcp(&t, &["unit", "rename", "net", "netcode", "--by", "tag", "--why", "the tag string 'net:'"]);
-    assert_eq!(code, 0, "{out}");
-    assert!(!t.join("src/net.c").exists() && t.join("src/netcode.c").exists());
-    let hdr = read(&t, "include/netcode.h");
-    assert!(hdr.contains("NETCODE_H") && !hdr.contains("NET_H") && !t.join("include/net.h").exists());
-    let text = read(&t, "src/netcode.c");
-    assert!(text.starts_with("/* netcode:") && text.contains("#include \"netcode.h\"") && text.contains("netcode_10001000"), "{text}");
-    let text = read(&t, "decl/text.dcl");
-    assert!(text.contains("boundary start by=tag tu=netcode") && !text.contains("tu=net "), "{text}");
-    let log = read(&t, "names.log");
-    assert!(log.contains("- unit net -> netcode") && log.contains("0x10001000 func net_10001000 -> netcode_10001000"), "{log}");
-    assert_eq!(errors(&t).len(), n_err);
-    let (_, out) = dcp(&t, &["layout", "units"]);
-    assert!(out.contains("unit=netcode") && out.contains("named_by=tag"), "{out}");
-}
-
-#[test]
-fn unit_join() {
-    let t = tiny();
-    stub_drafts(&t, &[0x10001000, 0x10001020, 0x10001030, 0x10001050]);
-    assert_eq!(dcp(&t, &["unit", "new", "a", "--range", "0x10001000..0x10001030", "--by", "guess", "--why", "first half"]).0, 0);
-    assert_eq!(dcp(&t, &["unit", "new", "b", "--range", "0x10001030..0x10001060", "--by", "guess", "--why", "second half"]).0, 0);
-    for a in ["0x10001000", "0x10001020", "0x10001030", "0x10001050"] {
-        assert_eq!(dcp(&t, &["draft", a]).0, 0);
-    }
-    assert!(read(&t, "src/b.c").contains("/* 0x10001050, b_10001050"));
-    let before = errors(&t).len();
-    assert_eq!(dcp(&t, &["unit", "join", "b", "a", "--why", "x"]).0, 1); // the earlier unit first
-    let (code, out) = dcp(&t, &["unit", "join", "a", "b", "--why", "one literal block"]);
-    assert_eq!(code, 0, "{out}");
-    assert!(!t.join("src/b.c").exists() && !t.join("include/b.h").exists());
-    let text = read(&t, "src/a.c");
-    let at: Vec<usize> = [0x10001000, 0x10001020, 0x10001030, 0x10001050].iter().map(|a: &i64| text.find(&format!("/* {a:#010x}")).unwrap()).collect();
-    let mut sorted = at.clone();
-    sorted.sort();
-    assert!(at == sorted && text.matches("#include \"a.h\"").count() == 1 && !text.contains("/* b:"), "{text}");
-    assert!(text.contains("a_10001030") && read(&t, "include/a.h").contains("a_10001050(void);"));
-    let decl: Vec<String> = read(&t, "decl/text.dcl").lines().filter(|l| l.contains("boundary")).map(|l| l.to_string()).collect();
-    // b ran to the end of the game code without an end line: a's end at b's start goes, a runs on
-    assert!(decl.len() == 1 && decl[0].starts_with("0x10001000 boundary start by=guess tu=a"), "{decl:?}");
-    assert!(read(&t, "names.log").contains("- unit b -> a by:main why:join: one literal block"));
-    assert!(errors(&t).len() == before && out.contains("grades_changed=0"), "{out}");
-    let (_, out) = dcp(&t, &["layout", "units"]);
-    assert!(out.contains("units=1") && out.contains("unit=a  range=0x10001000..0x10001060"), "{out}");
 }
 
 /// A unit file with a head (a data definition), two functions, the declarations and data between them, two
@@ -264,19 +214,9 @@ fn unit_split() {
     assert!(out.contains("unit=a  range=0x10001000..0x10001030") && out.contains("unit=b  range=0x10001030..0x10001060"), "{out}");
     assert_eq!(errors(&t).len(), n_err, "{:?}", errors(&t));
     assert!(!findings(&t, None).iter().any(|c| ["L7", "L.src"].contains(&c.1.as_str())), "{:?}", findings(&t, None));
-    // a join merges them again (not back to the text): the functions in address order
-    let (code, out) = dcp(&t, &["unit", "join", "a", "b", "--why", "undo the split"]);
-    assert_eq!(code, 0, "{out}");
-    assert!(!t.join("src/b.c").exists() && !t.join("include/b.h").exists());
-    let a = read(&t, "src/a.c");
-    let at: Vec<usize> = ["0x10001000", "0x10001020", "0x10001030", "0x10001050"].iter().map(|x| a.find(&format!("/* {x}")).unwrap()).collect();
-    assert!(at.windows(2).all(|w| w[0] < w[1]) && a.contains("a_10001050"), "{a}");
-    let (_, out) = dcp(&t, &["layout", "units"]);
-    assert!(out.contains("units=1") && out.contains("unit=a  range=0x10001000..0x10001060"), "{out}");
-    assert_eq!(errors(&t).len(), n_err, "{:?}", errors(&t));
 }
 
-/// dcp unit split, dcp rename, dcp unit join over a unit with a Latin-1 byte (0xfc) in a string of a function that
+/// dcp unit split and dcp rename over a unit with a Latin-1 byte (0xfc) in a string of a function that
 /// stays and one that moves: every write keeps the byte (a lossy read made it U+FFFD, or read the file as empty).
 #[test]
 fn unit_edits_keep_latin1_bytes() {
@@ -299,10 +239,6 @@ fn unit_edits_keep_latin1_bytes() {
     let (a, b) = (bytes("src/a.c"), bytes("src/b.c"));
     assert!(has(&a, b"int SecondOne(void)") && has(&a, b"puts(\"Pr\xfcfung\");") && clean(&a), "{}", String::from_utf8_lossy(&a));
     assert!(has(&b, b"TWICE(SecondOne())") && has(&b, b"puts(\"gr\xfcn\");") && clean(&b), "{}", String::from_utf8_lossy(&b));
-    let (code, out) = dcp(&t, &["unit", "join", "a", "b", "--why", "undo the split"]);
-    assert_eq!(code, 0, "{out}");
-    let a = bytes("src/a.c");
-    assert!(has(&a, b"puts(\"Pr\xfcfung\");") && has(&a, b"puts(\"gr\xfcn\");") && clean(&a), "{}", String::from_utf8_lossy(&a));
 }
 
 /// A unit file whose head defines addressed data (the original's .data: one datum the kept function uses, then the
@@ -390,62 +326,6 @@ fn unit_split_bss_and_commons() {
     assert!(!e.contains("\nint cache[4];") && !e.contains("\nint tail_n;") && !e.contains("\nint zero_k = 0;") && e.contains("\nint shared_s;"), "{e}");
 }
 
-const MOVE_A: &str = "/* a: the first half */\n#include \"a.h\"\nextern int a_data;\nint counter = 1;  /* 0x10002000 */\n\n\
-/* 0x10001000, first */\nint a_10001000(void)\n{\n    return counter;\n}\n\n\
-/* 0x10001020, second */\nint a_10001020(void)\n{\n    return a_data;\n}\n\n\
-int a_data;\n";
-
-const MOVE_B: &str = "/* b: the second half */\n#include \"b.h\"\n\n\
-/* 0x10001030, third */\nint Third(void)\n{\n    return b_10001050();\n}\n\n\
-/* 0x10001050, fourth */\nint b_10001050(void)\n{\n    return 0;\n}\n";
-
-/// dcp unit move: the tail of a unit into the front of the next one (its common along), and back as the front of
-/// that unit into the end of the one before; the boundary lines follow, placeholders take the new unit's prefix.
-#[test]
-fn unit_move_boundary() {
-    let t = tiny();
-    assert_eq!(dcp(&t, &["unit", "new", "a", "--range", "0x10001000..0x10001030", "--by", "guess", "--why", "the first half"]).0, 0);
-    assert_eq!(dcp(&t, &["unit", "new", "b", "--range", "0x10001030..0x10001060", "--by", "guess", "--why", "the second half"]).0, 0);
-    write(&t, "src/a.c", MOVE_A);
-    write(&t, "src/b.c", MOVE_B);
-    let n_err = errors(&t).len();
-    // refusals: an address outside FROM, a unit that is no neighbour, no unit
-    assert_eq!(dcp(&t, &["unit", "move", "a", "0x10001040", "b", "--why", "x"]).0, 1);
-    assert_eq!(dcp(&t, &["unit", "move", "a", "0x10001020", "a", "--why", "x"]).0, 1);
-    assert_eq!(dcp(&t, &["unit", "move", "a", "0x10001020", "nosuch", "--why", "x"]).0, 1);
-    // the dry run
-    let (code, out) = dcp(&t, &["unit", "move", "a", "0x10001020", "b", "--why", "second is b's", "--dry-run"]);
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains("move=a  at=0x10001020  to=b  side=tail  moved=1  kept=1  data_moved=1  data_kept=0"), "{out}");
-    assert!(out.contains("fn=0x10001020  name=a_10001020") && out.contains("data=a_data") && out.contains("(a common)"), "{out}");
-    assert!(out.contains("rename a_10001020 -> b_10001020") && out.contains("0x10001020 boundary start") && out.contains("dry run: nothing written"), "{out}");
-    assert!(read(&t, "src/a.c") == MOVE_A && read(&t, "src/b.c") == MOVE_B);
-    // the move: the function and its common at b's front, b's head keeps its own lines and takes a's it lacks
-    let (_, out) = dcp(&t, &["unit", "move", "a", "0x10001020", "b", "--why", "second is b's"]);
-    assert!(out.contains("errors_before="), "{out}");
-    let (a, b) = (read(&t, "src/a.c"), read(&t, "src/b.c"));
-    assert!(!a.contains("0x10001020") && !a.contains("\nint a_data;") && a.contains("int a_10001000(void)"), "{a}");
-    assert!(b.starts_with("/* b: the second half */\n#include \"b.h\"\n") && b.contains("extern int counter;") && b.contains("extern int a_data;"), "{b}");
-    let (s2, t3) = (b.find("/* 0x10001020, second */\nint b_10001020(void)").unwrap(), b.find("/* 0x10001030, third */").unwrap());
-    assert!(b.find("\nint a_data;").unwrap() < s2 && s2 < t3, "{b}");
-    let (_, out) = dcp(&t, &["layout", "units"]);
-    assert!(out.contains("unit=a  range=0x10001000..0x10001020") && out.contains("unit=b  range=0x10001020..0x10001060"), "{out}");
-    assert!(read(&t, "decl/text.dcl").contains("0x10001020 boundary start by=guess tu=b -- second is b's"), "{}", read(&t, "decl/text.dcl"));
-    assert_eq!(errors(&t).len(), n_err, "{:?}", errors(&t));
-    // and back: the front of b (below 0x10001030) to the end of a; b's rest calls nothing of it
-    let (code, out) = dcp(&t, &["unit", "move", "b", "0x10001030", "a", "--why", "second is a's after all", "--dry-run"]);
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains("move=b  at=0x10001030  to=a  side=front  moved=1  kept=2"), "{out}");
-    let (_, out) = dcp(&t, &["unit", "move", "b", "0x10001030", "a", "--why", "second is a's after all"]);
-    assert!(out.contains("errors_before="), "{out}");
-    let (a, b) = (read(&t, "src/a.c"), read(&t, "src/b.c"));
-    let (f1, f2) = (a.find("int a_10001000(void)").unwrap(), a.find("/* 0x10001020, second */\nint a_10001020(void)").unwrap());
-    assert!(f1 < f2 && !b.contains("0x10001020"), "{a}\n----\n{b}");
-    let (_, out) = dcp(&t, &["layout", "units"]);
-    assert!(out.contains("unit=a  range=0x10001000..0x10001030") && out.contains("unit=b  range=0x10001030..0x10001060"), "{out}");
-    assert_eq!(errors(&t).len(), n_err, "{:?}", errors(&t));
-}
-
 #[test]
 fn l9_and_analyzer_report() {
     let t = tiny();
@@ -453,7 +333,7 @@ fn l9_and_analyzer_report() {
     analyze(&t, &[(0x10001000, "FUN_10001000", F1, &[(0x10001000, 0x10001040)]), (0x10001058, "FUN_10001058", F2, &[(0x10001058, 0x1000105b)])]);
     let l9 = findings_of(&t, None, "L9");
     assert!(l9.len() == 1 && l9[0].0 == "warn" && l9[0].4.contains("0x10001020") && l9[0].4.contains("0x10001030"), "{l9:?}");
-    let (code, out) = dcp(&t, &["report"]);
+    let (code, out) = dcp(&t, &["setup", "--no-analyzer"]);
     assert!(code == 0 && out.contains("analyzer=ghidra  drafts=2  export=up-to-date"), "{out}");
     assert!(out.contains("l9=1") && out.contains("analyzer_only=1") && out.contains("ours_only=3") && out.contains("analyzer_only=0x10001058"), "{out}");
     let (code, out) = dcp(&t, &["check", "--strict"]);
@@ -782,7 +662,7 @@ fn rename_several_pairs() {
 
 /// A read-only mapping of a file held open (as `git diff` maps the files it reads): Windows refuses to truncate it.
 #[cfg(windows)]
-struct Mapped(*mut std::ffi::c_void, *mut std::ffi::c_void, std::fs::File);
+struct Mapped(*mut std::ffi::c_void, *mut std::ffi::c_void, #[allow(dead_code)] std::fs::File);
 
 #[cfg(windows)]
 impl Mapped {

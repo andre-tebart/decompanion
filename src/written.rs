@@ -1,5 +1,5 @@
-//! The unit files dcp itself rewrote (edit::write: dcp try --apply, dcp migrate journal, dcp unit split / move,
-//! dcp rename, dcp headers --write ...), so that a build which sees a function of such a unit fall says so loudly: a
+//! The unit files dcp itself rewrote (edit::write: dcp try --apply, dcp unit split,
+//! dcp rename ...), so that a build which sees a function of such a unit fall says so loudly: a
 //! dcp writer must change only what it names, and a fall elsewhere in the unit is a dcp bug (a lossy read once made
 //! a Latin-1 byte of another function's string U+FFFD, and the function fell with nothing but the grade totals to
 //! show it).

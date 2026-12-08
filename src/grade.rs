@@ -20,10 +20,6 @@ fn err(e: rusqlite::Error) -> Error {
 
 pub(crate) const CODE: [&str; 2] = ["draft", "byte"];
 
-/// A code grade as a file written while there was a grade between draft and byte spells it: `shape` reads as draft.
-pub(crate) fn code_of(c: &str) -> &str {
-    if c == "shape" { "draft" } else { c }
-}
 
 /// The outcome of an experiment that did not run (its unit has no object): open, no grade, so below none of CODE
 /// and no fall; M.compile / M.compile.stale say why, M1 counts it per unit.
@@ -50,7 +46,7 @@ struct Row {
 /// What one function's code grade is computed from besides its compare: its bytes and relocation mask, where its
 /// code ends (code_len), the targets of the relocated fields after it (its switch tables: offset, width, target
 /// inside the function), its address, the next start, the walk's or the source extent's end, and per relocation
-/// its symbol's name, a literal's bytes and φ's addresses of the object (the prover binds through φ, the
+/// its symbol's name, a literal's bytes and φ's addresses of the object (refcheck::bind binds through φ, the
 /// reference check reads the bytes: a changed callee, string or address comment leaves the code bytes as they
 /// were). The reference check itself runs on every run (refcheck.rs: φ against the held sites).
 type Key = (Vec<u8>, Vec<u8>, Option<u32>, Vec<(u32, u32, Option<i64>)>, i64, u32, Option<i64>, Vec<(String, Option<Vec<u8>>, Vec<i64>)>);
@@ -85,7 +81,7 @@ struct Held {
     o: diffclass::Original,
     matched_sites: Vec<Site>,
     verdict: std::cell::OnceCell<Judged>,
-    /// the reference census's input (no byte match: refcheck::census_input over the prover's binding)
+    /// the reference census's input (no byte match: refcheck::census_input over refcheck::bind's binding)
     census: std::cell::OnceCell<crate::refcheck::CensusInput>,
 }
 
@@ -134,8 +130,8 @@ fn verdict(env: &Env, obj: &crate::coff::Obj, code: &crate::coff::FunctionCode, 
 }
 
 /// The code grade: byte when the bytes match (M.match's compare) and every reference agrees with the original's
-/// (the reference check, refcheck.rs), else draft. The one decision G.grade, the header trial and data fix's trial
-/// share (an experiment has one implementation).
+/// (the reference check, refcheck.rs), else draft. The one decision G.grade and the trials share (an experiment
+/// has one implementation).
 pub(crate) fn code_grade(matched: bool, chk: &crate::refcheck::Check) -> &'static str {
     if matched && chk.differs().next().is_none() { "byte" } else { "draft" }
 }
@@ -148,18 +144,10 @@ pub(crate) struct Grader<'a> {
 }
 
 impl Grader<'_> {
-    /// One function's code grade as G.grade gives it: `matched` the compare's byte match (M.match's), `next` the next
-    /// start, `whi` the walk's or the source extent's end.
-    pub(crate) fn grade(&self, obj: &crate::coff::Obj, code: &crate::coff::FunctionCode, lo: i64, next: u32, whi: Option<i64>,
-                        matched: bool) -> &'static str {
-        if !matched {
-            return "draft";
-        }
-        self.grade_refs(obj, code, lo, next, whi, matched).0
-    }
-
-    /// `grade`, and the rule of each reference that differs from the original's (M8 / M9 / M10: what a build's
-    /// grade lines name; a byte match with a crossed field is draft for that alone).
+    /// One function's code grade as G.grade gives it (`matched` the compare's byte match, M.match's; `next` the next
+    /// start, `whi` the walk's or the source extent's end), and the rule of each reference that differs from the
+    /// original's (M8 / M9 / M10: what a build's grade lines name; a byte match with a crossed field is draft for that
+    /// alone).
     pub(crate) fn grade_refs(&self, obj: &crate::coff::Obj, code: &crate::coff::FunctionCode, lo: i64, next: u32, whi: Option<i64>,
                              matched: bool) -> (&'static str, Vec<&'static str>) {
         let refs = Refs::new(obj, code, self.phi);
@@ -272,7 +260,7 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
         // does, whatever the alignment; no byte match only (equal bytes refer alike)
         let census_inp = (!is_byte).then(|| h.census.get_or_init(|| crate::timing::phase("g.census", || {
             let sites = &judged().1;
-            let (bound, unbound) = crate::equiv::bind(&f.obj.0, &f.code, &img, lo as u32, sites, &refs[i], &phi);
+            let (bound, unbound) = crate::refcheck::bind(&f.obj.0, &f.code, &img, lo as u32, sites, &refs[i], &phi);
             let data = img.read(lo as u32, h.o.code.max(0) as usize);
             crate::refcheck::census_input(&f.obj.0, &f.code, &refs[i], &bound, unbound, &data, lo as u32, &img)
         })));
@@ -431,7 +419,7 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
         let sensitive = tb.is_some_and(|t| t.value["sensitive"].as_bool() == Some(true));
         if let Some(t) = tb {
             e["tiebreak"] = t.value.clone();
-            let best = code_of(t.s("best").unwrap_or(""));
+            let best = t.s("best").unwrap_or("");
             if sensitive && r.code != NOT_RUN && CODE.contains(&best) && rank(best) > rank(&r.code) {
                 e["proven"] = json!(best);
                 raised.entry(unit.clone()).or_default().push((s.lo, name.to_string(), r.code.clone(), best.to_string()));

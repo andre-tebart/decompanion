@@ -3,7 +3,7 @@
 //! one of three things:
 //! - its unit's own text changed;
 //! - a header of its include closure changed (with the include chain that reaches it from the unit);
-//! - nothing it compiles from changed: a rule or prover change, or another object's φ.
+//! - nothing it compiles from changed: a rule change, or another object's φ.
 //!
 //! The changes are read from git once (`git diff --name-only REV` against the working tree, plus the untracked
 //! files) and only when a grade moved, so a clean build pays nothing. The include chain follows the quoted
@@ -145,7 +145,7 @@ impl Cause {
             parts.push(format!("{} more headers changed", self.headers.len() - max));
         }
         if parts.is_empty() {
-            format!("nothing it compiles from changed since {since}: a rule or prover change, or another object's φ")
+            format!("nothing it compiles from changed since {since}: a rule change, or another object's φ")
         } else {
             format!("since {since}: {}", parts.join("; "))
         }
@@ -169,7 +169,7 @@ mod tests {
         crate::fsmemo::new_epoch();
         let none = Changes::of("abc1234", &[("include/other.h", true)]).of_unit(&root, "src/a.c");
         assert_eq!(none, Cause { unit: None, headers: vec![] });
-        assert_eq!(none.text("abc1234", 3), "nothing it compiles from changed since abc1234: a rule or prover change, or another object's φ");
+        assert_eq!(none.text("abc1234", 3), "nothing it compiles from changed since abc1234: a rule change, or another object's φ");
         let c = Changes::of("abc1234", &[("include/T.h", true), ("src/local.h", false), ("src/a.c", false)]).of_unit(&root, "src/a.c");
         assert_eq!(c.text("abc1234", 3), "since abc1234: its unit src/a.c changed; include/t.h changed, uncommitted (src/a.c > include/a.h > include/t.h); src/local.h changed");
         assert_eq!(c.text("abc1234", 1), "since abc1234: its unit src/a.c changed; include/t.h changed, uncommitted (src/a.c > include/a.h > include/t.h); 1 more headers changed");

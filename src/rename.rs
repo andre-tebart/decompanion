@@ -43,9 +43,12 @@ fn oi(x: Option<i64>) -> Tok {
     x.map(Tok::I).unwrap_or(Tok::No)
 }
 
-/// The `name OLD` of a declaration line: preceded by ` name `, followed by a space or the line's end.
-fn decl_name(old: &str) -> fancy_regex::Regex {
-    fancy_regex::Regex::new(&format!(r"(?m)(?<= name ){}(?= |$)", regex::escape(old))).unwrap()
+/// The offsets of the `name OLD` of the declaration lines of a text: OLD preceded by ` name `, followed by a space or
+/// the line's end.
+fn decl_names(text: &str, old: &str) -> Vec<usize> {
+    let key = format!(" name {old}");
+    text.match_indices(&key).map(|(i, _)| i + key.len() - old.len())
+        .filter(|&i| matches!(text.as_bytes().get(i + old.len()), None | Some(b' ' | b'\n'))).collect()
 }
 
 fn decl_files(root: &str) -> Vec<std::path::PathBuf> {
@@ -270,9 +273,8 @@ fn plan_rename(x: &mut Ctx, old_arg: &str, new: &str, why: &str) -> Result<Resul
         let at_start = starts.iter().any(|f| f.lo == a);
         kind = if matches!(sk.as_deref(), Some("func" | "thunk")) && (sym.as_ref().is_some_and(|f| f.lo == a) || at_start) { "func" } else { "data" };
     }
-    let pat = decl_name(&old);
     let decls: Vec<String> = decl_files(&x.root).into_iter().map(|p| p.to_string_lossy().into_owned())
-        .filter(|p| pat.is_match(&std::fs::read_to_string(p).unwrap_or_default()).unwrap_or(false)).collect();
+        .filter(|p| !decl_names(&std::fs::read_to_string(p).unwrap_or_default(), &old).is_empty()).collect();
     let used = E::uses(&x.root, &old);
     let mut plan = Plan { old: old.clone(), new: new.to_string(), why: why.to_string(), a, kind, decls, recorded: false, used, skip: None,
                           files: BTreeMap::new(), decl_lines: 0, lines: BTreeMap::new(), comments: vec![] };
@@ -373,12 +375,19 @@ fn write_renames(root: &str, plans: &mut [&mut Plan]) -> Result<(), String> {
     }
     for p in plans.iter_mut() {
         p.decl_lines = 0;
-        let pat = decl_name(&p.old);
         for path in p.decls.clone() {
             let t = E::read_src(&path).map_err(|e| e.to_string())?;
-            let k = pat.find_iter(&t).count();
+            let at = decl_names(&t, &p.old);
+            let k = at.len();
             if k > 0 {
-                let new = pat.replace_all(&t, fancy_regex::NoExpand(&p.new)).into_owned();
+                let mut new = String::with_capacity(t.len());
+                let mut from = 0;
+                for &i in &at {
+                    new.push_str(&t[from..i]);
+                    new.push_str(&p.new);
+                    from = i + p.old.len();
+                }
+                new.push_str(&t[from..]);
                 E::write(&path, &new)?;
                 p.decl_lines += k;
                 let rel = Path::new(&path).strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or(path.clone());

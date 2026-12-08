@@ -131,7 +131,6 @@ type FindingRow = (String, String, i64, i64, String, String, String);
 
 /// One finding: severity, category, check, range, message, the producers of its two sides.
 pub fn finding_line(c: &FindingRow) -> String {
-    // an obligation has no address: `-`
     let at = if c.2 == 0 && c.3 == 0 { "-".to_string() } else { fmt_range(c.2, c.3) };
     let mut out = format!("{}  {}  {}  {at}  {}", c.0, crate::registry::category(&c.1), c.1, c.4);
     if !c.5.is_empty() {
@@ -342,7 +341,7 @@ fn get(r: &[(String, J)], k: &str) -> J {
 
 // ------------------------------------------------------------------------------------------------ report
 
-/// The analyzer lines of `dcp report`: how many functions have drafts, the export's state, the starts only the
+/// The analyzer lines of the setup report: how many functions have drafts, the export's state, the starts only the
 /// analyzer has (and where they lie), the game-code starts only we have, L9 (an analyzer's function spanning one of
 /// our starts).
 fn analyzer_lines(p: &Project, db: &str, verbose: bool, out: &mut Vec<String>) -> Result<()> {
@@ -416,7 +415,7 @@ fn analyzer_lines(p: &Project, db: &str, verbose: bool, out: &mut Vec<String>) -
     Ok(())
 }
 
-/// The setup report of the current target (`dcp setup`, `dcp report`).
+/// The setup report of the current target (`dcp setup`).
 pub fn report_command(p: &crate::project::Project, verbose: bool) -> Result<Vec<String>> {
     let db = opened(p)?;
     let img = checked_image(p)?;
@@ -542,7 +541,7 @@ fn findings_at(db: &str, a: i64) -> Result<Vec<FindingRow>> {
     })
 }
 
-/// One stored row at an address as `dcp why` prints it (the toolchain's Rich candidates and probe summarised).
+/// One stored row at an address as `dcp why` prints it (the toolchain's Rich candidates summarised).
 fn why_line(k: &str, f: &Claim) -> String {
     if k == "toolchain" && f.value.get("compilers").is_some() {
         let n = |x: &str| f.value.get(x).and_then(|v| v.as_array()).map_or(0, |a| a.len());
@@ -594,20 +593,10 @@ pub fn why_command(p: &crate::project::Project, keys: Vec<String>, refs: bool) -
         let facts = facts_in(&db, None, a, a + 1)?;
         // per question: the answer (highest support, then the narrowest claim) first, the claims stacked under it after
         for q in crate::store::Question::ALL {
-            let mut cs: Vec<&(String, Claim)> = facts.iter().filter(|(k, _)| q.kinds().contains(&k.as_str()))
-                .filter(|(k, f)| !(k == "toolchain" && f.value.get("flag").is_some())).collect();
+            let mut cs: Vec<&(String, Claim)> = facts.iter().filter(|(k, _)| q.kinds().contains(&k.as_str())).collect();
             cs.sort_by(|x, y| y.1.support.cmp(&x.1.support).then((x.1.hi - x.1.lo).cmp(&(y.1.hi - y.1.lo))));
             for (i, (k, f)) in cs.iter().enumerate() {
                 out.push(format!("  {:<9} {:<7} {}", if i == 0 { q.name() } else { "" }, if i == 0 { "answer" } else { "stacked" }, why_line(k, f)));
-            }
-            if q == crate::store::Question::Toolchain {
-                let mut probed: Vec<&Claim> = facts.iter().filter(|(k, f)| k == "toolchain" && f.value.get("flag").is_some()).map(|x| &x.1).collect();
-                if let Some(first) = probed.first().copied() {
-                    probed.sort_by(|x, y| value_str(&x.value["group"]).cmp(&value_str(&y.value["group"])));
-                    out.push(format!("  {:<9} {:<7} {}  toolchain probe  {}  (dcp toolchain)  by={}", if cs.is_empty() { "toolchain" } else { "" }, "probe",
-                                     fmt_range(first.lo, first.hi),
-                                     probed.iter().map(|f| format!("{}={}", value_str(&f.value["flag"]), level(f.support))).collect::<Vec<_>>().join(" "), first.by));
-                }
             }
         }
         // φ: the our objects at this address (and at the start of the object holding it)
@@ -715,39 +704,6 @@ pub fn phi_command(p: &crate::project::Project, key: Option<String>, many: bool)
     Ok((out, None, 0))
 }
 
-/// `dcp claims RANGE [--question Q] [--kind K] [--support S] [--json]`: the stored kinds of a range, a claim's with
-/// the question it answers (φ entries, experiments, builds and intermediate results say what they are instead).
-pub fn claims_command(p: &crate::project::Project, range: &str, question: Option<crate::store::Question>, kind: Option<String>,
-                      support: Option<Support>, json: bool) -> Result<Vec<String>> {
-    let db = opened(p)?;
-    let (lo, hi) = parse_range(range).map_err(value_err)?;
-    let claims: Vec<(String, Claim)> = facts_in(&db, kind.as_deref().filter(|k| !k.is_empty()), lo, hi)?.into_iter()
-        .filter(|(k, _)| question.is_none_or(|q| q.kinds().contains(&k.as_str())))
-        .filter(|(_, f)| support.is_none_or(|s| f.support >= s)).collect();
-    if json {
-        return Ok(claims.iter().map(|(k, f)| {
-            let v = serde_json::json!({"lo": f.lo, "hi": f.hi, "kind": k, "role": role_name(k), "value": f.value, "support": level(f.support),
-                                       "by": f.by, "reason": f.reason});
-            let mut o = String::new();
-            crate::store::canon(&mut o, &v);
-            o
-        }).collect());
-    }
-    let mut filters = String::new();
-    if let Some(q) = question {
-        filters += &format!("  question={}", q.name());
-    }
-    if let Some(k) = kind.filter(|k| !k.is_empty()) {
-        filters += &format!("  kind={k}");
-    }
-    if let Some(s) = support {
-        filters += &format!("  support>={s}");
-    }
-    let mut out = vec![format!("target={}  claims={}  range={}{filters}", p.target_name, claims.len(), fmt_range(lo, hi))];
-    out.extend(claims.iter().map(|(k, f)| fact_line(k, f)));
-    Ok(out)
-}
-
 /// What a stored kind is: the question a claim of it answers, else phi / experiment / build / aux.
 pub fn role_name(kind: &str) -> &'static str {
     match crate::store::role(kind) {
@@ -763,15 +719,7 @@ pub fn role_name(kind: &str) -> &'static str {
 pub fn findings_command(p: &crate::project::Project, category: Option<crate::registry::Category>, severity: Option<String>, json: bool,
                         function: Option<&str>) -> Result<(Vec<String>, Option<String>, i32)> {
     let db = opened(p)?;
-    let mut all = findings(&db, severity.clone())?;
-    // the open setup decisions (decide.rs), computed on every call: the category obligation
-    if category.is_none_or(|c| c == crate::registry::Category::Obligation) && function.is_none() {
-        for (sev, check, msg) in crate::decide::obligation_findings(p)? {
-            if severity.as_ref().is_none_or(|s| *s == sev) {
-                all.push((sev, check, 0, 0, msg, String::new(), String::new()));
-            }
-        }
-    }
+    let all = findings(&db, severity.clone())?;
     // one function's: the findings inside its code (its slot) and the ones whose message names it
     let only = match function {
         None => None,
@@ -832,35 +780,6 @@ pub fn answers_command(p: &crate::project::Project, range: Option<String>) -> Re
             None => String::new(),
         };
         out.push(format!("{}  {:>7}  {cls:<14} {:<9} {name}{ut}{extra}", fmt_range(rlo, rhi), rhi - rlo, level(lvl)));
-    }
-    Ok(out)
-}
-
-// ------------------------------------------------------------------------------------------------ rules
-
-/// `dcp rules [-v]`: the rule graph in order with each rule's run state.
-pub fn rules_command(p: &crate::project::Project, verbose: bool) -> Result<Vec<String>> {
-    let db = opened(p)?;
-    let mut rows = vec![];
-    for r in crate::engine::order(None)? {
-        let cur = crate::storedb::st_current_run(&db, r.id)?;
-        let (n, ms) = match &cur {
-            Some(c) => crate::storedb::st_run_stats(&db, c.0)?,
-            None => (0, 0),
-        };
-        rows.push((r, cur.is_some(), ms, n));
-    }
-    let mut out = vec![record(&[("target", s(p.target_name.clone())), ("rules", Tok::I(rows.len() as i64)),
-                                ("current", Tok::I(rows.iter().filter(|x| x.1).count() as i64))])];
-    for (r, cur, ms, n) in &rows {
-        let state = if *cur { "current" } else { "missing" };
-        let needs = crate::engine::resolve_needs(r)?.join(",");
-        out.push(format!("{:<18} v{:<3} {:<9} {state:<8} {ms:>6} ms {n:>6} claims  needs={}  inputs={}{}", r.id, r.version, level(r.max_support),
-                         if needs.is_empty() { "-".into() } else { needs }, if r.inputs.is_empty() { "-".into() } else { r.inputs.join(",") },
-                         if r.loader { "  loader" } else { "" }));
-        if verbose {
-            out.extend(r.doc.split('\n').map(|l| format!("    {l}")));
-        }
     }
     Ok(out)
 }

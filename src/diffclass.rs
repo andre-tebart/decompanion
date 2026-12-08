@@ -844,8 +844,7 @@ fn judge(la: &[Line], lb: &[Line], hs: &[Hunk], tables: Option<&Tables>) -> Verd
     // hunks taken as they are (a hunk-local renaming can pair a moved instruction with another one, and leave
     // its partner to a code hunk of its own: seen with two zeroings moved apart)
     // a moved push, pop, call or stack cleanup is no move: it changes what a call gets as arguments (a nested
-    // call's partial cleanup against a merged one); the prover
-    // judges such code. The function's whole sequence of them is compared: an instruction moved past a pop of the
+    // call's partial cleanup against a merged one). The function's whole sequence of them is compared: an instruction moved past a pop of the
     // epilogue changes nothing on the stack
     // per basic block (a moved block keeps its own order)
     let tails = |side: usize| -> HashSet<usize> {
@@ -882,7 +881,7 @@ fn judge(la: &[Line], lb: &[Line], hs: &[Hunk], tables: Option<&Tables>) -> Verd
         bump(&mut weight, "branch", branches.len() as i64);
     }
     // an fpu hunk says where the FPU code differs, not that it computes the same values (an x87 stack index is a
-    // position, not a name): not explained by itself, the prover decides (he_SetLifeByAge: the x87 stack carried another
+    // position, not a name): not explained by itself (he_SetLifeByAge: the x87 stack carried another
     // value across a branch and _ftol, the loop started from it, graded shape by its fpu 22)
     let fpu: usize = hs.iter().filter(|h| h.4 == "fpu").map(|h| h.1 - h.0 + h.3 - h.2).sum();
     let explained = (code.is_empty() || moved || renamed) && !bad && branches.is_empty() && fpu == 0;
@@ -1240,8 +1239,7 @@ mod tests {
     /// he_SetLifeByAge (gildegold, 0x56fbc0): the original loads f018 before the `fnum <= f020` branch and keeps it
     /// on the x87 stack across the branch and `_ftol` (which pops only the step count), so its loop starts from
     /// f018; ours started from fnum - f020 (`fld st(0)` before `_ftol`). Every differing line is an FPU one (fpu 22),
-    /// and that class alone explained them: graded with the meaning bug in. Now an fpu hunk is never explained by itself, and
-    /// the prover does not show the two the same.
+    /// and that class alone explained them: graded with the meaning bug in. Now an fpu hunk is never explained by itself.
     /// One differing instruction 6 bytes long against our 3 (bug report try-bytes-column-counts-shift): the
     /// verdict's bytes are that instruction's (the longer side), not every byte its length shifts.
     #[test]
@@ -1261,7 +1259,7 @@ mod tests {
     }
 
     #[test]
-    fn an_fpu_hunk_needs_a_proof() {
+    fn an_fpu_hunk_is_unexplained() {
         let hex = |parts: &[&str]| -> Vec<u8> {
             let h: String = parts.concat();
             (0..h.len()).step_by(2).map(|k| u8::from_str_radix(&h[k..k + 2], 16).unwrap()).collect()
@@ -1282,7 +1280,7 @@ mod tests {
         let (hs, v) = analyse(&list(&ours), &list(&theirs), None);
         assert!(!hs.is_empty() && hs.iter().all(|h| h.4 == "fpu"), "{hs:?}");
         assert!(!v.explained && v.fpu == 22, "{:?}", v.hunks);
-        assert!(!matches!(crate::equiv::prove(&ours, &theirs, va), crate::equiv::Outcome::Equal { .. }));
+
         // the fix (the original's code): no hunk
         assert!(verdict(&list(&theirs), &list(&theirs), None).explained);
         // the same FPU instructions with other stack indices: another value added, an fpu hunk all the same

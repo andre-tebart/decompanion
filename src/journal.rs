@@ -7,22 +7,14 @@
 //! counts none. The address is the key (the name is the one the function had when the entry was written: a rename
 //! keeps its entries); appending keeps a merge of two branches' entries a plain union of lines (`dcp init` writes
 //! `ledger/journal.tsv merge=union` into .gitattributes).
-//!
-//! `dcp migrate journal` moves what earlier versions kept elsewhere into it: every `@deep` / `@hard` / `@stuck`
-//! reason of an address comment becomes a note (the tag and its reason leave the comment, the notes after the reason
-//! stay), every count of ledger/attempts.tsv becomes that many attempts, and the old ledger is removed. Run again it
-//! finds nothing to move.
 
 use crate::cliread::{record, Tok};
 use crate::error::{Error, Result};
 use crate::project::{native_path, Project};
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 pub const LEDGER: &str = "ledger/journal.tsv";
 pub const HEADER: &str = "target\taddress\tname\tdate\tcommit\tkind\ttext";
-/// The ledger of unfinished attempts before the journal (`dcp migrate journal` reads and removes it).
-const OLD_ATTEMPTS: &str = "ledger/attempts.tsv";
 
 fn err(e: impl std::fmt::Display) -> Error {
     Error::runtime(e.to_string())
@@ -189,140 +181,6 @@ pub fn list_command(p: &Project, key: Option<&str>, json: bool) -> Result<(Vec<S
     Ok((out, None, 0))
 }
 
-// ------------------------------------------------------------------------------------------------ the migration
-
-static COMMENT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?s)/\*(.*?)\*/").unwrap());
-static TAG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?:\A|\s)\s*@(deep|hard|stuck)\b").unwrap());
-
-/// The `@deep` / `@hard` / `@stuck` tags of the address comments of a C text taken out: (the new text, [(target
-/// prefix, address, tag, reason)]). A tag's reason runs to the next tag or to where srcscan::reason_end ends it; the
-/// notes after it stay in the comment. A unit that numbers by line (`#line`, `__LINE__`) keeps its line count. The
-/// same text again changes nothing.
-#[allow(clippy::type_complexity)]
-pub fn strip_tags(text: &str) -> (String, Vec<(Option<String>, i64, String, String)>) {
-    let by_line = text.contains("__LINE__") || text.contains("#line");
-    let mut found = vec![];
-    let out = COMMENT.replace_all(text, |c: &regex::Captures| {
-        let raw = &c[0];
-        let mut body = c[1].to_string();
-        let addrs = crate::srcscan::lead_addrs(&body).0;
-        if addrs.is_empty() || !TAG.is_match(&body) {
-            return raw.to_string();
-        }
-        let mut tags = vec![];
-        while let Some(m) = TAG.captures(&body) {
-            let (all, kind) = (m.get(0).unwrap(), m[1].to_string());
-            let next = TAG.find_at(&body, all.end()).map(|n| n.start()).unwrap_or(body.len());
-            let rend = crate::srcscan::reason_end(&body, all.end()).min(next);
-            tags.push((kind, one_line(&body[all.end()..rend])));
-            let head = body[..all.start()].trim_end_matches(crate::srcscan::is_space).to_string();
-            let tail = body[rend..].trim_end_matches(crate::srcscan::is_space);
-            body = if tail.trim().is_empty() { head } else { head + tail };
-        }
-        for (t, a) in &addrs {
-            for (kind, reason) in &tags {
-                found.push((t.clone(), *a as i64, kind.clone(), reason.clone()));
-            }
-        }
-        let new = format!("/*{body} */");
-        if by_line { same_lines(&new, raw.matches('\n').count()) } else { new }
-    }).into_owned();
-    (out, found)
-}
-
-/// A `/* */` comment with exactly `breaks` line breaks: the lines past the last one allowed joined onto it, or empty
-/// lines put before the closing `*/`.
-fn same_lines(c: &str, breaks: usize) -> String {
-    let lines: Vec<&str> = c.split('\n').collect();
-    if lines.len() > breaks + 1 {
-        let mut head: Vec<String> = lines[..breaks].iter().map(|l| l.to_string()).collect();
-        head.push(lines[breaks..].iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "));
-        return head.join("\n");
-    }
-    match c.strip_suffix("*/") {
-        Some(body) if lines.len() < breaks + 1 => format!("{}{}*/", body.trim_end(), "\n".repeat(breaks + 1 - lines.len()) + "   "),
-        _ => c.to_string(),
-    }
-}
-
-/// The counts of the old ledger/attempts.tsv (target, address, name, attempts).
-fn old_attempts(text: &str) -> Vec<(String, i64, String, i64)> {
-    text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#') && !l.starts_with("target\t")).filter_map(|l| {
-        let f: Vec<&str> = l.split('\t').collect();
-        (f.len() >= 4).then(|| Some((f[0].to_string(), crate::layout::int16(f[1])?, f[2].to_string(), f[3].trim().parse().ok()?)))?
-    }).collect()
-}
-
-/// `dcp migrate journal` (module docs): the lines.
-pub fn migrate_command(p: &Project) -> Result<Vec<String>> {
-    let root = p.root.to_string_lossy().into_owned();
-    let default = p.targets.first().map(|t| t.name.clone()).unwrap_or_else(|| p.target_name.clone());
-    let (date, commit) = (now(), head(&root));
-    let mut names: HashMap<(String, i64), String> = HashMap::new();
-    for t in &p.targets {
-        let db = crate::project::Project::find(Some(&root), Some(&t.name)).map(|q| q.store_path()).unwrap_or_default();
-        if std::path::Path::new(&db).is_file() {
-            for r in crate::grades::function_grades(&db)?.iter() {
-                names.insert((t.name.clone(), r["addr"].as_i64().unwrap_or(0)), r["name"].as_str().unwrap_or("").to_string());
-            }
-        }
-    }
-    let name_of = |t: &str, a: i64| names.get(&(t.to_string(), a)).cloned().unwrap_or_default();
-    let (mut entries, mut out) = (vec![], vec![]);
-    let mut files = vec![];
-    for dir in ["src", "include"] {
-        collect_c(&std::path::Path::new(&root).join(dir), &mut files);
-    }
-    files.sort();
-    for f in &files {
-        let Ok(text) = crate::edit::read_src(&f.to_string_lossy()) else { continue };
-        if !TAG.is_match(&text) {
-            continue;
-        }
-        let (new, found) = strip_tags(&text);
-        if found.is_empty() {
-            continue;
-        }
-        crate::edit::write(&f.to_string_lossy(), &new).map_err(err)?;
-        let rel = f.strip_prefix(&root).unwrap_or(f).to_string_lossy().replace('\\', "/");
-        out.push(format!("{}: {} tag(s) moved into the journal", rel.trim_start_matches('/'), found.len()));
-        for (t, a, kind, reason) in found {
-            let target = t.unwrap_or_else(|| default.clone());
-            let name = name_of(&target, a);
-            let text = if reason.is_empty() { format!("@{kind}") } else { format!("@{kind}: {reason}") };
-            entries.push(Entry { target, addr: a, name, date: date.clone(), commit: commit.clone(), attempt: false, text });
-        }
-    }
-    let old = native_path(&format!("{root}/{OLD_ATTEMPTS}"));
-    let counts = old_attempts(&std::fs::read_to_string(&old).unwrap_or_default());
-    let attempts: i64 = counts.iter().map(|c| c.3.max(0)).sum();
-    for (target, a, name, k) in &counts {
-        for _ in 0..*k {
-            entries.push(Entry { target: target.clone(), addr: *a, name: name.clone(), date: date.clone(), commit: commit.clone(), attempt: true,
-                                 text: format!("(from {OLD_ATTEMPTS})") });
-        }
-    }
-    append(&root, &entries)?;
-    if std::path::Path::new(&old).is_file() {
-        std::fs::remove_file(&old).map_err(err)?;
-        out.push(format!("{OLD_ATTEMPTS}: {attempts} attempt(s) of {} function(s) moved into the journal; removed", counts.len()));
-    }
-    out.push(format!("migrated {} entr{} into {LEDGER}", entries.len(), if entries.len() == 1 { "y" } else { "ies" }));
-    Ok(out)
-}
-
-fn collect_c(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            collect_c(&p, out);
-        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("c") || x.eq_ignore_ascii_case("h")) {
-            out.push(p);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,30 +213,5 @@ mod tests {
         assert!(text.starts_with(&format!("{HEADER}\n")) && text.lines().count() == 3, "{text}");
         assert_eq!(summary(&root, "exe")[&0x401000].entries, 2);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn tags_leave_the_comments() {
-        let orig = "/* 0x10001000, does it\n   @deep B: 50 hunks left,\n   the field stores in another order\n\n   Q1/Q2 also open\n   \
-                    @original the second store is dead there too */\nvoid f(void)\n{\n}\n\n/* 0x10001010, server:0x20001000, g @hard the switch */\n\
-                    void g(void)\n{\n}\n/* 0x10001020, plain */\nint h;\n";
-        let (new, found) = strip_tags(orig);
-        assert_eq!(new, "/* 0x10001000, does it\n\n   Q1/Q2 also open\n   @original the second store is dead there too */\nvoid f(void)\n{\n}\n\n\
-                         /* 0x10001010, server:0x20001000, g */\nvoid g(void)\n{\n}\n/* 0x10001020, plain */\nint h;\n");
-        assert_eq!(found, vec![(None, 0x10001000, "deep".into(), "B: 50 hunks left, the field stores in another order".into()),
-                               (None, 0x10001010, "hard".into(), "the switch".into()),
-                               (Some("server".into()), 0x20001000, "hard".into(), "the switch".into())]);
-        // run again: nothing left
-        assert_eq!(strip_tags(&new), (new.clone(), vec![]));
-        // two tags in one comment; a unit numbering by line keeps the comment's line count
-        let (two, found) = strip_tags("#line 1\n/* 0x1000, f @stuck tried a\n   @deep tried b\n   */\nvoid f(void) {}\n");
-        assert_eq!(found.iter().map(|x| (x.2.as_str(), x.3.as_str())).collect::<Vec<_>>(), [("stuck", "tried a"), ("deep", "tried b")]);
-        assert_eq!(two, "#line 1\n/* 0x1000, f\n\n   */\nvoid f(void) {}\n");
-    }
-
-    #[test]
-    fn old_attempts_parse() {
-        let c = old_attempts("target\taddress\tname\tattempts\nexe\t0x00401000\tf\t2\nbad\n");
-        assert_eq!(c, vec![("exe".to_string(), 0x401000, "f".to_string(), 2)]);
     }
 }

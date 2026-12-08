@@ -14,26 +14,10 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
     let sel = &sel;
     match cli.cmd {
         Cmd::Setup(SetupArgs { verbose, force, all_targets, no_analyzer, analyzer_force }) => setup(io, sel, verbose, force, all_targets, no_analyzer, analyzer_force),
-        Cmd::Report(ReportArgs { all_targets, verbose }) => {
-            for (i, name) in target_names(sel, all_targets)?.iter().enumerate() {
-                if i > 0 {
-                    io.say("");
-                }
-                let p = refreshed(io, sel, name.as_deref())?;
-                let lines = crate::clicmd::report_command(&p, verbose)?;
-                io.report("report", &lines, None, 0);
-            }
-            Ok(0)
-        }
         Cmd::Why(WhyArgs { addr, refs }) => {
             let p = refreshed(io, sel, None)?;
             let (l, e, c) = crate::clicmd::why_command(&p, addr, refs)?;
             Ok(io.report("why", &l, e.as_deref(), c))
-        }
-        Cmd::Claims(ClaimsArgs { range, question, kind, support, json }) => {
-            let p = refreshed(io, sel, None)?;
-            let l = crate::clicmd::claims_command(&p, &range, question, kind, support, json)?;
-            Ok(io.report("claims", &l, None, 0))
         }
         Cmd::Answers(AnswersArgs { range }) => {
             let p = refreshed(io, sel, None)?;
@@ -67,27 +51,17 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
         }
         Cmd::Check(CheckArgs { strict, against }) => check(io, sel, strict, against),
         Cmd::Serve(ServeArgs { stop, status, foreground }) => Ok(crate::client::serve(io, sel.root.as_deref(), stop, status, foreground)),
-        Cmd::Rules(RulesArgs { verbose }) => {
-            let p = refreshed(io, sel, None)?;
-            let l = crate::clicmd::rules_command(&p, verbose)?;
-            Ok(io.report("rules", &l, None, 0))
-        }
-        Cmd::Toolchain(ToolchainArgs { verbose, sub }) => match sub {
-            None => {
-                let _ = verbose;
-                let names = every_target(sel)?;
-                for (i, name) in names.iter().enumerate() {
-                    if i > 0 {
-                        io.say("");
-                    }
-                    let p = refreshed(io, sel, Some(name))?;
-                    let l = crate::decide::decide_toolchain_view(&p)?;
-                    io.report("toolchain", &l, None, 0);
+        Cmd::Toolchain => {
+            for (i, name) in every_target(sel)?.iter().enumerate() {
+                if i > 0 {
+                    io.say("");
                 }
-                Ok(0)
+                let p = refreshed(io, sel, Some(name))?;
+                let l = crate::decide::toolchain_view(&p)?;
+                io.report("toolchain", &l, None, 0);
             }
-            Some(ToolchainCmd::Probe(ToolchainProbeArgs { verbose })) => probe(io, sel, verbose),
-        },
+            Ok(0)
+        }
         Cmd::Exports(ExportsArgs { sub: ExportsCmd::Def }) => {
             let p = glue::config(sel, None)?;
             match crate::link::exports_def_command(&p) {
@@ -100,18 +74,6 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
                 }
                 Err(e) => Ok(io.report("exports def", &[], Some(&e), 2)),
             }
-        }
-        Cmd::Analyzer(AnalyzerArgs { sub: AnalyzerCmd::Declare(AnalyzerDeclareArgs { pairs, why }) }) => {
-            let p = glue::config(sel, None)?;
-            let (l, e, c) = crate::decide::decide_analyzer_declare(&p, pairs, why)?;
-            let code = io.report("analyzer declare", &l, e.as_deref(), c);
-            if code != 0 {
-                return Ok(code);
-            }
-            if let Some(p) = rerun(io, sel, &p.target_name)? {
-                obligation_tail(io, &p)?;
-            }
-            Ok(0)
         }
         Cmd::Data(DataArgs { sub }) => match sub {
             DataCmd::Map(DataMapArgs { unit, externs }) => {
@@ -126,31 +88,7 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
                 io.say(&lines.join("\n"));
                 Ok(status)
             }
-            DataCmd::Fix(DataFixArgs { check, unit, write, limit, verbose }) => {
-                let p = open(sel, None)?;
-                let (out, err) = (std::cell::RefCell::new(Vec::<u8>::new()), ());
-                let _ = (&out, err);
-                // sync: build and refresh the store; emit: a line on stdout
-                let io_cell = std::cell::RefCell::new(io);
-                let mut sync = || -> Result<()> {
-                    let mut io = io_cell.borrow_mut();
-                    glue::ensure(&mut io, &p, false, false)?;
-                    refresh(&mut io, &p, false, false)?;
-                    Ok(())
-                };
-                let mut emit = |line: String| -> Result<()> {
-                    io_cell.borrow_mut().say(&line);
-                    Ok(())
-                };
-                crate::datafix::data_fix(&p, check, unit, write, limit, verbose, &mut sync, &mut emit)
-            }
         },
-        Cmd::Headers(HeadersArgs { sub: HeadersCmd::Conflicts(HeadersConflictsArgs { unit, headers, write, trial, at }) }) => {
-            let p = refreshed(io, sel, None)?;
-            let (lines, status) = crate::headers::headers_conflicts(&p, &unit, headers, write, at, trial)?;
-            io.say(&lines.join("\n"));
-            Ok(status)
-        }
         Cmd::Headers(HeadersArgs { sub: HeadersCmd::Probe(HeadersProbeArgs { units, dry_run }) }) => {
             let (p, _) = build_target(io, sel, None, true, false)?;
             let (lines, status) = crate::tiebreak::probe_command(&p, units, dry_run)?;
@@ -236,11 +174,6 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
             let (p, _) = build_target(io, sel, None, true, false)?;
             let (l, e, c) = crate::matchcmd::frame_command(&p, &name)?;
             Ok(io.report("frame", &l, e.as_deref(), c))
-        }
-        Cmd::Migrate(MigrateArgs { what: _ }) => {
-            let p = refreshed(io, sel, None)?;
-            let lines = crate::journal::migrate_command(&p)?;
-            Ok(io.report("migrate", &lines, None, 0))
         }
         Cmd::Promote(PromoteArgs { accept_falls }) => promote(io, sel, accept_falls),
         Cmd::Debt(DebtArgs { sub: DebtCmd::Add(DebtAddArgs { name, to, why, waits_for }) }) => {
@@ -424,7 +357,6 @@ fn setup(io: &mut Io, sel: &Sel, verbose: bool, force: bool, all_targets: bool, 
         }
         let l = crate::clicmd::report_command(&p, verbose)?;
         io.report("setup", &l, None, 0);
-        obligation_tail(io, &p)?;
     }
     Ok(failed as i32)
 }
@@ -472,33 +404,6 @@ fn check(io: &mut Io, sel: &Sel, strict: bool, against: Option<String>) -> Resul
     Ok(failed as i32)
 }
 
-// ------------------------------------------------------------------------------------------------ decisions
-
-/// The open obligations of a target as findings (the tail of setup and of a declaration): an empty line, then one
-/// line each, or nothing when none is open.
-fn obligation_tail(io: &mut Io, p: &Project) -> Result<()> {
-    let (lines, _, _) = crate::clicmd::findings_command(p, Some(crate::registry::Category::Obligation), None, false, None)?;
-    if lines.len() > 1 {
-        io.say("");
-        for l in &lines {
-            io.say(l);
-        }
-    }
-    Ok(())
-}
-
-/// The rules again after a declaration, so the open obligations show at once: the project, or None before the first
-/// `dcp setup` of the target (no store yet: setup runs the rules the first time, a declaration made before it only
-/// writes).
-fn rerun(io: &mut Io, sel: &Sel, target: &str) -> Result<Option<Project>> {
-    let p = glue::config(sel, Some(target))?;
-    if !std::path::Path::new(&p.store_path()).exists() {
-        io.say("rules: not run yet (no store): `dcp setup` runs them and prints the open obligations");
-        return Ok(None);
-    }
-    Ok(Some(refreshed(io, sel, Some(target))?))
-}
-
 // ------------------------------------------------------------------------------------------------ match
 
 /// Lint again when a unit changed since the last lint (only the changed units parse) so the consistency
@@ -520,18 +425,6 @@ fn promote(io: &mut Io, sel: &Sel, accept_falls: bool) -> Result<i32> {
     }
     let (l, e, c) = crate::matchcmd::promote_command(&projects[0].root.to_string_lossy(), &projects, accept_falls)?;
     Ok(io.report("promote", &l, e.as_deref(), c))
-}
-
-fn probe(io: &mut Io, sel: &Sel, verbose: bool) -> Result<i32> {
-    let (p, _) = build_target(io, sel, None, true, false)?;
-    let (result, line) = crate::probe::probe_run(&p)?;
-    if verbose {
-        io.say(&line);
-    }
-    p.forget_input("probe");
-    refresh(io, &p, false, false)?;
-    let l = crate::matchcmd::probe_report(&p, &result)?;
-    Ok(io.report("toolchain probe", &l, None, 0))
 }
 
 fn build(io: &mut Io, sel: &Sel, all_targets: bool, force: bool, units: bool, variant: Option<String>) -> Result<i32> {
@@ -599,7 +492,6 @@ fn layout(io: &mut Io, sel: &Sel, sub: LayoutCmd) -> Result<i32> {
             Ok(io.report("layout units", &l, None, 0))
         }
         LayoutCmd::Literals(LayoutLiteralsArgs { what }) => read(io, sel, "layout literals", "literals", &[("what", what)]),
-        LayoutCmd::Fptrs(LayoutFptrsArgs { what }) => read(io, sel, "layout fptrs", "fptrs", &[("what", what)]),
         LayoutCmd::Starts(LayoutStartsArgs { range }) => {
             let r = (!range.is_empty()).then(|| range.join(".."));
             read(io, sel, "layout starts", "starts", &[("range", r)])
@@ -661,16 +553,6 @@ fn unit(io: &mut Io, sel: &Sel, sub: UnitCmd) -> Result<i32> {
             }
             Ok(0)
         }
-        UnitCmd::Join(UnitJoinArgs { a, b, why }) => {
-            let p = refreshed(io, sel, None)?;
-            let cell = std::cell::RefCell::new(&mut *io);
-            let mut build = || -> Result<()> {
-                build_target(&mut cell.borrow_mut(), sel, sel.target.as_deref(), true, false)?;
-                Ok(())
-            };
-            let (l, e, c) = crate::units::unit_join(&p, &a, &b, &why, &mut build)?;
-            Ok(draft_report(cell.into_inner(), "unit join", l, e, c))
-        }
         UnitCmd::Split(UnitSplitArgs { unit, at, new, dry_run, by, why }) => {
             let p = refreshed(io, sel, None)?;
             let cell = std::cell::RefCell::new(&mut *io);
@@ -680,23 +562,6 @@ fn unit(io: &mut Io, sel: &Sel, sub: UnitCmd) -> Result<i32> {
             };
             let (l, e, c) = crate::units::unit_split(&p, &unit, &at, &new, by, why, dry_run, &mut build)?;
             Ok(draft_report(cell.into_inner(), "unit split", l, e, c))
-        }
-        UnitCmd::Move(UnitMoveArgs { from, at, to, dry_run, why }) => {
-            let p = refreshed(io, sel, None)?;
-            let cell = std::cell::RefCell::new(&mut *io);
-            let mut build = || -> Result<()> {
-                build_target(&mut cell.borrow_mut(), sel, None, true, false)?;
-                Ok(())
-            };
-            let (l, e, c) = crate::units::unit_move(&p, &from, &at, &to, &why, dry_run, &mut build)?;
-            Ok(draft_report(cell.into_inner(), "unit move", l, e, c))
-        }
-        UnitCmd::Rename(UnitRenameArgs { old, new, why, by }) => {
-            let p = refreshed(io, sel, None)?;
-            let cell = std::cell::RefCell::new(&mut *io);
-            let mut rebuild = || glue::rebuilt(&mut cell.borrow_mut(), sel, None);
-            let (l, e, c) = crate::units::unit_rename(&p, &old, &new, by, &why, &mut rebuild)?;
-            Ok(draft_report(cell.into_inner(), "unit rename", l, e, c))
         }
     }
 }

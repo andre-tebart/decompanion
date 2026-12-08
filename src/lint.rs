@@ -33,7 +33,7 @@ static EXEMPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@(original|vc6)\b
 
 /// The exemption marker a source line carries (`@original why`, `@vc6 why`: the line's diagnostics are the
 /// original's or VC6's business, not clang's), the first of the line; None when it carries none. A diagnostic group
-/// is exempt when any of its lines carries one (M6, `dcp headers conflicts`).
+/// is exempt when any of its lines carries one (M6).
 pub(crate) fn exemption(line: &str) -> Option<&'static str> {
     EXEMPT.captures(line).map(|c| if &c[1] == "vc6" { "@vc6" } else { "@original" })
 }

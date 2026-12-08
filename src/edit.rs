@@ -378,54 +378,6 @@ pub fn log_names_each(root: &str, events: &[(Option<i64>, &str, String, String, 
     append(&path, &lines)
 }
 
-fn git(root: &str, args: &[&str]) -> std::process::Output {
-    std::process::Command::new("git").args(args).current_dir(root).output()
-        .unwrap_or_else(|e| std::process::Output { status: std::process::ExitStatus::default(), stdout: vec![], stderr: e.to_string().into_bytes() })
-}
-
-fn rel_of(root: &str, p: &str) -> String {
-    Path::new(p).strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| p.replace('\\', "/"))
-}
-
-fn tracked(root: &str, p: &str) -> bool {
-    git(root, &["ls-files", "--error-unmatch", &rel_of(root, p)]).status.success()
-}
-
-/// git mv when the file is tracked, else a plain rename.
-pub fn move_file(root: &str, src: &str, dst: &str) -> Result<(), String> {
-    if let Some(d) = Path::new(dst).parent() {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
-    if Path::new(root).join(".git").exists() && tracked(root, src) {
-        let r = git(root, &["mv", &rel_of(root, src), &rel_of(root, dst)]);
-        if !r.status.success() {
-            return Err(format!("git mv {src} {dst}: {}", String::from_utf8_lossy(&r.stderr).trim()));
-        }
-    } else {
-        std::fs::rename(src, dst).map_err(|e| format!("{src} -> {dst}: {e}"))?;
-    }
-    crate::fsmemo::new_epoch();
-    Ok(())
-}
-
-/// git rm (tracked) or delete a file.
-pub fn remove(root: &str, p: &str) -> Result<(), String> {
-    if !Path::new(p).exists() {
-        return Ok(());
-    }
-    if Path::new(root).join(".git").exists() && tracked(root, p) {
-        let r = git(root, &["rm", "-q", "-f", &rel_of(root, p)]);
-        if !r.status.success() {
-            return Err(format!("git rm {p}: {}", String::from_utf8_lossy(&r.stderr).trim()));
-        }
-    }
-    if Path::new(p).exists() {
-        std::fs::remove_file(p).map_err(|e| e.to_string())?;
-    }
-    crate::fsmemo::new_epoch();
-    Ok(())
-}
-
 // ------------------------------------------------------------------------------------------------ head region / headers
 
 /// The 0-based line index where a unit file's head region ends: its first function's address comment (else its first

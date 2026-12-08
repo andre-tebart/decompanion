@@ -132,13 +132,6 @@ pub fn st_set_meta(path: &str, key: &str, value: &str) -> Result<()> {
     with_db(path, |db| db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [key, value]).map(|_| ()))
 }
 
-/// (id, input_hash, out_hash) of the rule's current run in this store.
-pub fn st_current_run(path: &str, rule: &str) -> Result<Option<(i64, String, String)>> {
-    with_db(path, |db| {
-        db.query_row("SELECT id, input_hash, out_hash FROM run WHERE rule=? AND current=1", [rule], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()
-    })
-}
-
 /// Every rule's current run: rule -> (id, out_hash). One query for a refresh's run keys (each rule's key names the
 /// output of every rule it needs).
 pub fn st_current_runs(path: &str) -> Result<std::collections::HashMap<String, (i64, String)>> {
@@ -175,15 +168,6 @@ pub fn st_retire(path: &str, live: &[&str]) -> Result<usize> {
     with_db(path, |db| {
         let q = format!("UPDATE run SET current=0 WHERE current=1 AND rule NOT IN ({})", vec!["?"; live.len()].join(","));
         db.execute(&q, rusqlite::params_from_iter(live.iter()))
-    })
-}
-
-/// (facts, ms) of a run.
-pub fn st_run_stats(path: &str, run_id: i64) -> Result<(i64, i64)> {
-    with_db(path, |db| {
-        let n: i64 = db.query_row("SELECT COUNT(*) FROM claim WHERE run_id=?", [run_id], |r| r.get(0))?;
-        let ms: i64 = db.query_row("SELECT ms FROM run WHERE id=?", [run_id], |r| r.get(0)).optional()?.unwrap_or(0);
-        Ok((n, ms))
     })
 }
 

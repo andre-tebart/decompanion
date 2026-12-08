@@ -2,12 +2,12 @@
 //! and its archives). Tests that need an installation (VC6 from DCP_VC6, libclang, Ghidra) are
 //! `#[ignore = "e2e: ..."]`: `cargo test -- --ignored` runs them.
 
+mod config;
 mod layout;
 mod launch;
 mod layout_tools;
 mod matching;
 mod multitarget;
-mod obligations;
 mod source_checks;
 mod targets;
 

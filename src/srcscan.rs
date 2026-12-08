@@ -41,24 +41,6 @@ pub(crate) static UNLINKED: LazyLock<Regex> =
 /// `unlinked, `): link.rs checks that it stays out of the link.
 pub static REMOVED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\Aremoved\s+by\s+/OPT:REF\b").unwrap());
 
-/// Where a tag's reason ends in a comment body (`from`: past the tag): before the first blank line after it, or
-/// before a line that starts with a tag of its own (`@original ...`), else at the body's end. What follows is no part
-/// of the reason but notes of their own (`dcp migrate journal` moves the old level tags' reasons and keeps them).
-pub fn reason_end(body: &str, from: usize) -> usize {
-    static AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A[ \t]*@[A-Za-z]").unwrap());
-    let mut at = from;
-    while let Some(k) = body[at..].find('\n') {
-        let nl = at + k;
-        let next = &body[nl + 1..];
-        let line = next.split('\n').next().unwrap_or("");
-        if line.trim().is_empty() && !next.trim().is_empty() || AT.is_match(line) {
-            return nl;
-        }
-        at = nl + 1;
-    }
-    body.len()
-}
-static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@(?:deep|stuck|hard|rough)\b").unwrap());
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w+").unwrap());
 const TYPEP: &str = r"[^()]*(?:\([^()]*\)[^()]*)*";
@@ -110,12 +92,6 @@ fn literal_value(s: &str) -> Option<u64> {
     } else {
         s.parse().ok()
     }
-}
-
-/// text before the first @deep / @stuck / @hard / @rough (tags of an older dcp: `dcp migrate journal` moves the first
-/// three into the journal; @rough marked an unfinished body for the readability grade that is gone)
-fn before_tags(s: &str) -> &str {
-    TAGS.find(s).map(|m| &s[..m.start()]).unwrap_or(s)
 }
 
 /// srcscan.assign: a comment's addresses over n declarators.
@@ -403,6 +379,7 @@ pub(crate) struct FilePart {
     pub ptrcasts: Vec<(String, i64, String, u64)>,
     #[allow(dead_code)]
     pub views: Vec<ViewRow>,
+    #[allow(dead_code)]
     pub errors: Vec<ErrRow>,
     /// a unit file with code but no addressed function (ill-formed, L.src): its message. The plan keeps it as a unit
     /// of every target, so its compile shows what is wrong instead of the unit silently going.
@@ -463,7 +440,7 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, is_unit: bool, model: &FileMod
             None => &body[lead_end..],
         };
         let what = trim_space(trim_space(what).trim_start_matches(','));
-        let what = trim_space(&SPACES.replace_all(before_tags(what), " ")).to_string();
+        let what = trim_space(&SPACES.replace_all(what, " ")).to_string();
         let unlinked = um.is_some() && addrs.is_empty();
         functions.push(((rel.to_string(), line, unit.clone(), fname, addrs, unlinked, what),
                         (sf.line_of(sf.comments[k].0), fstatic, end.map(|e| e.0).unwrap_or(0), ts)));

@@ -25,12 +25,8 @@ pub struct Cli {
 pub enum Cmd {
     /// run every rule and print the report
     Setup(SetupArgs),
-    /// the setup report (with the analyzer's drafts)
-    Report(ReportArgs),
     /// everything known about an address (or a function / data name)
     Why(WhyArgs),
-    /// the claims intersecting a range: each with its question, value, support and producer
-    Claims(ClaimsArgs),
     /// the answers of a range: per run of bytes the owner at its highest support, its unit and section
     Answers(AnswersArgs),
     /// φ, the name map: the objects of ours at an address, a name's addresses; without either a summary
@@ -39,23 +35,20 @@ pub enum Cmd {
     /// differs from the toolchain here) markers and the declared `overrun`s (the original's access at an instruction
     /// overruns its object), each with its reason
     Exceptions,
-    /// the findings: contradictions, ill-formed sources or names, gaps, stale results, debt, open setup decisions (obligations)
+    /// the findings: contradictions, ill-formed sources or names, gaps, stale results, debt
     Findings(FindingsArgs),
     /// the gate: build, no bug or error finding, the link resolves
     Check(CheckArgs),
     /// the project's daemon: every dcp command of the project runs in it (started on demand)
     Serve(ServeArgs),
-    /// the rule graph and run status
-    Rules(RulesArgs),
-    /// the toolchain evidence (the client's build's toolchain against the image); `probe`: the flag probe
-    Toolchain(ToolchainArgs),
+    /// the toolchain evidence (the client's build's toolchain against the image)
+    Toolchain,
     /// the target's exports: `def` drafts the module definition (.def) for the build's link (/DEF)
     Exports(ExportsArgs),
-    /// the third-party analyzer
-    Analyzer(AnalyzerArgs),
-    /// the data tooling: map, fix
+
+    /// the data tooling: map, commons
     Data(DataArgs),
-    /// the include checks of a unit's head region
+    /// the declaration-set tie-breaks (tiebreak.rs): probe, sample, sweep
     Headers(HeadersArgs),
     /// the grades: counts and units, or one unit / function with the failing rules
     Grade(GradeArgs),
@@ -76,9 +69,6 @@ pub enum Cmd {
     /// VC6's own assembly listing of one function (/FAc: offsets, bytes, `; Line N`, the frame symbols `_x$ = N`),
     /// its unit compiled as the build compiles it
     Listing(ListingArgs),
-    /// one-time project migrations: `journal` moves the `@deep` / `@hard` / `@stuck` tags of the address comments
-    /// and ledger/attempts.tsv into the journal (ledger/journal.tsv); safe to run again
-    Migrate(MigrateArgs),
     /// raise the grade baseline ledger/grades.tsv to the current grades (a fall no dcp debt add covers is
     /// refused)
     Promote(PromoteArgs),
@@ -124,16 +114,6 @@ pub enum Cmd {
     SelfCmd(SelfCmdArgs),
 }
 
-fn parse_question(s: &str) -> Result<crate::store::Question, String> {
-    crate::store::Question::parse(s).ok_or_else(|| {
-        format!("no question {s:?} (one of {})", crate::store::Question::ALL.map(|q| q.name()).join(", "))
-    })
-}
-
-fn parse_support(s: &str) -> Result<crate::store::Support, String> {
-    crate::store::Support::parse(s).ok_or_else(|| format!("no support {s:?} (one of {})", crate::store::Support::ALL.map(|q| q.name()).join(", ")))
-}
-
 fn parse_category(s: &str) -> Result<crate::registry::Category, String> {
     crate::registry::Category::parse(s)
         .ok_or_else(|| format!("no category {s:?} (one of {})", crate::registry::Category::ALL.map(|q| q.name()).join(", ")))
@@ -166,22 +146,10 @@ pub enum DebtCmd {
 }
 
 #[derive(Subcommand, Debug)]
-pub enum ToolchainCmd {
-    /// the flag grid over the byte-matched functions
-    Probe(ToolchainProbeArgs),
-}
-
-#[derive(Subcommand, Debug)]
 pub enum ExportsCmd {
     /// draft the module definition of the image's export table: written to the link line's /DEF (else
     /// src/<target>.def) when no file is there yet, else printed
     Def,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum AnalyzerCmd {
-    /// confirm or change the analyzer with --why
-    Declare(AnalyzerDeclareArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -191,15 +159,11 @@ pub enum DataCmd {
     /// the original's common area by group: the names against C1's bucket order (the renames with the bucket window
     /// each needs), the gaps the alignment and cl's COMM bump do not explain, the commons another object owned
     Commons(DataCommonsArgs),
-    /// rewrite sources to answer D5 / D1 / D4 (dry run unless --write)
-    Fix(DataFixArgs),
 }
 
 #[derive(Subcommand, Debug)]
 pub enum HeadersCmd {
-    /// what including headers into a unit's head region collides with (a trial parse; nothing is written without
-    /// --write)
-    Conflicts(HeadersConflictsArgs),
+
     /// which functions VC6's tie-breaks move by the declaration set alone: each unit compiled with unused typedefs
     /// before its text and graded; recorded in ledger/tiebreak.tsv (every unit when none is named)
     Probe(HeadersProbeArgs),
@@ -234,8 +198,6 @@ pub enum LayoutCmd {
     Units(LayoutUnitsArgs),
     /// the literal-pool view of a unit or range: first users, blocks, interleaving (B-LIT)
     Literals(LayoutLiteralsArgs),
-    /// every function pointer in data (tables of functions) with its unit
-    Fptrs(LayoutFptrsArgs),
     /// every function start in a range with its evidence
     Starts(LayoutStartsArgs),
     /// the functions of the sources this target holds byte for byte, found by another target's objects
@@ -279,15 +241,8 @@ pub struct ProposeArgs {
 pub enum UnitCmd {
     /// declare a unit (layout unit propose) and write its skeleton files
     New(UnitNewArgs),
-    /// join unit B (directly after A) into unit A
-    Join(UnitJoinArgs),
     /// split unit UNIT at AT: its functions at or above AT into a new unit NEW (src/NEW.c, include/NEW.h, its boundaries)
     Split(UnitSplitArgs),
-    /// move the boundary between neighbouring units FROM and TO to AT: FROM's functions at or above AT go to the
-    /// front of TO (TO after FROM), or those below AT to the end of TO (TO before FROM), with the data they own
-    Move(UnitMoveArgs),
-    /// rename a unit (directory, header, includes, boundaries, placeholders)
-    Rename(UnitRenameArgs),
 }
 
 #[derive(Args, Debug)]
@@ -344,17 +299,6 @@ pub struct SetupArgs {
     pub analyzer_force: bool,
 }
 
-/// `Cmd::Report`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct ReportArgs {
-    /// every target in config order
-    #[arg(long)]
-    pub all_targets: bool,
-    /// list every analyzer-only and ours-only start
-    #[arg(short, long)]
-    pub verbose: bool,
-}
-
 /// `Cmd::Why`'s arguments (its own type: clap builds and reads them in a function of their own).
 #[derive(Args, Debug)]
 pub struct WhyArgs {
@@ -362,23 +306,6 @@ pub struct WhyArgs {
     pub addr: Vec<String>,
     #[arg(long)]
     pub refs: bool,
-}
-
-/// `Cmd::Claims`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct ClaimsArgs {
-    pub range: String,
-    /// the claims answering one question: section, owner, start, unit, ref, toolchain
-    #[arg(long, value_parser = parse_question)]
-    pub question: Option<crate::store::Question>,
-    /// one stored kind (also the kinds that are no claims: name (φ), grade, build, evidence)
-    #[arg(long)]
-    pub kind: Option<String>,
-    /// the claims of this support or above: declared, derived, observed, reproduced
-    #[arg(long, value_parser = parse_support)]
-    pub support: Option<crate::store::Support>,
-    #[arg(long)]
-    pub json: bool,
 }
 
 /// `Cmd::Phi`'s arguments (its own type: clap builds and reads them in a function of their own).
@@ -394,7 +321,7 @@ pub struct PhiArgs {
 /// `Cmd::Findings`'s arguments (its own type: clap builds and reads them in a function of their own).
 #[derive(Args, Debug)]
 pub struct FindingsArgs {
-    /// contradiction, ill-formed, gap, stale, debt, obligation
+    /// contradiction, ill-formed, gap, stale, debt
     #[arg(long, value_parser = parse_category)]
     pub category: Option<crate::registry::Category>,
     #[arg(long)]
@@ -431,35 +358,11 @@ pub struct ServeArgs {
     pub foreground: bool,
 }
 
-/// `Cmd::Rules`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct RulesArgs {
-    /// print each rule's criterion
-    #[arg(short, long)]
-    pub verbose: bool,
-}
-
-/// `Cmd::Toolchain`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct ToolchainArgs {
-    #[arg(short, long)]
-    pub verbose: bool,
-    #[command(subcommand)]
-    pub sub: Option<ToolchainCmd>,
-}
-
 /// `Cmd::Exports`'s arguments (its own type: clap builds and reads them in a function of their own).
 #[derive(Args, Debug)]
 pub struct ExportsArgs {
     #[command(subcommand)]
     pub sub: ExportsCmd,
-}
-
-/// `Cmd::Analyzer`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct AnalyzerArgs {
-    #[command(subcommand)]
-    pub sub: AnalyzerCmd,
 }
 
 /// `Cmd::Data`'s arguments (its own type: clap builds and reads them in a function of their own).
@@ -636,14 +539,6 @@ pub struct JournalAddArgs {
     /// the entry counts one attempt at the function
     #[arg(long)]
     pub attempt: bool,
-}
-
-/// `Cmd::Migrate`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct MigrateArgs {
-    /// the migration: `journal`
-    #[arg(value_parser = ["journal"])]
-    pub what: String,
 }
 
 /// `Cmd::Promote`'s arguments (its own type: clap builds and reads them in a function of their own).
@@ -842,24 +737,6 @@ pub struct DebtAddArgs {
     pub waits_for: Option<String>,
 }
 
-/// `ToolchainCmd::Probe`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct ToolchainProbeArgs {
-    #[arg(short, long)]
-    pub verbose: bool,
-}
-
-/// `AnalyzerCmd::Declare`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct AnalyzerDeclareArgs {
-    /// root= java_home= timeout=
-    #[arg(value_name = "KEY=VALUE")]
-    pub pairs: Vec<String>,
-    /// the reason (required)
-    #[arg(long)]
-    pub why: Option<String>,
-}
-
 /// `DataCmd::Commons`'s arguments (its own type: clap builds and reads them in a function of their own).
 #[derive(Args, Debug)]
 pub struct DataCommonsArgs {
@@ -877,45 +754,6 @@ pub struct DataMapArgs {
     /// list the extern declarations too
     #[arg(long)]
     pub externs: bool,
-}
-
-/// `DataCmd::Fix`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct DataFixArgs {
-    /// comma-separated subset of D5,D1,D4 (default: all, in that order)
-    #[arg(long)]
-    pub check: Option<String>,
-    /// only this unit's fixes
-    #[arg(long)]
-    pub unit: Option<String>,
-    /// apply, compile, keep only units where no byte function falls (graded as G.grade grades)
-    #[arg(long)]
-    pub write: bool,
-    /// edits listed per check (default 40)
-    #[arg(long, default_value_t = 40)]
-    pub limit: usize,
-    /// list every edit
-    #[arg(short, long)]
-    pub verbose: bool,
-}
-
-/// `HeadersCmd::Conflicts`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct HeadersConflictsArgs {
-    pub unit: String,
-    #[arg(value_name = "HEADER", required = true, num_args = 1..)]
-    pub headers: Vec<String>,
-    /// insert the includes and drop the head's duplicates when no other conflict is left
-    #[arg(long)]
-    pub write: bool,
-    /// compile the unit as --write would leave it (in build/obj/trial/, removed after) and grade each of its
-    /// functions: the ones whose code grade would fall (exit 1) or rise; writes nothing
-    #[arg(long)]
-    pub trial: bool,
-    /// insert the includes before the unit file's line LINE (default: after its last include, or before the
-    /// first statement using a name the headers declare when that comes first)
-    #[arg(long, value_name = "LINE")]
-    pub at: Option<i64>,
 }
 
 /// `HeadersCmd::Probe`'s arguments (its own type: clap builds and reads them in a function of their own).
@@ -1015,14 +853,6 @@ pub struct LayoutLiteralsArgs {
     pub what: Option<String>,
 }
 
-/// `LayoutCmd::Fptrs`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct LayoutFptrsArgs {
-    /// a unit or code range: the functions pointed to; a data range: the sites; default: all
-    #[arg(value_name = "UNIT|LO..HI")]
-    pub what: Option<String>,
-}
-
 /// `LayoutCmd::Starts`'s arguments (its own type: clap builds and reads them in a function of their own).
 #[derive(Args, Debug)]
 pub struct LayoutStartsArgs {
@@ -1066,15 +896,6 @@ pub struct UnitNewArgs {
     pub why: String,
 }
 
-/// `UnitCmd::Join`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct UnitJoinArgs {
-    pub a: String,
-    pub b: String,
-    #[arg(long, required = true)]
-    pub why: String,
-}
-
 /// `UnitCmd::Split`'s arguments (its own type: clap builds and reads them in a function of their own).
 #[derive(Args, Debug)]
 pub struct UnitSplitArgs {
@@ -1093,35 +914,6 @@ pub struct UnitSplitArgs {
     /// the reason on the boundary lines (default: split from UNIT at AT)
     #[arg(long)]
     pub why: Option<String>,
-}
-
-/// `UnitCmd::Move`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct UnitMoveArgs {
-    /// the unit that gives functions
-    pub from: String,
-    /// the boundary's new address: FROM keeps the side of AT away from TO
-    pub at: String,
-    /// the neighbouring unit that takes them
-    pub to: String,
-    /// print what would move (functions, data, lines, boundary lines) without writing
-    #[arg(long)]
-    pub dry_run: bool,
-    /// the reason on the moved boundary lines
-    #[arg(long, required = true)]
-    pub why: String,
-}
-
-/// `UnitCmd::Rename`'s arguments (its own type: clap builds and reads them in a function of their own).
-#[derive(Args, Debug)]
-pub struct UnitRenameArgs {
-    pub old: String,
-    pub new: String,
-    #[arg(long, required = true)]
-    pub why: String,
-    /// the new name's origin (the start boundary's by=)
-    #[arg(long, value_parser = ["leaked", "tag", "guess"])]
-    pub by: Option<String>,
 }
 
 /// `Cmd::Answers`'s arguments (its own type: clap builds and reads them in a function of their own).

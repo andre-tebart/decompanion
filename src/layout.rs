@@ -833,7 +833,7 @@ pub fn m1_baseline(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
     let rank = |c: &str| ctx.inputs.code_rank.get(c).copied();
     let path = std::path::Path::new(&ctx.root).join("ledger").join("grades.tsv");
     let text = std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    // the last line of an address wins (an older file's columns read as grades::parse_baseline reads them)
+    // the last line of an address wins (grades::parse_baseline)
     let base: std::collections::BTreeMap<i64, crate::grades::Entry> =
         crate::grades::parse_baseline(&text).into_iter().filter(|x| x.0 .0 == target).map(|x| (x.0 .1, x.1)).collect();
     // the experiment's outcome of every graded function, now
@@ -1718,15 +1718,13 @@ mod tests_2b {
 
     #[test]
     fn leak_paths_keep_their_directories() {
-        let caps = |s: &str| -> Vec<(String, String)> {
-            super::LEAK.captures_iter(s).map(|m| {
-                let m = m.unwrap();
-                (m[1].to_string(), m[2].to_string())
-            }).collect()
-        };
+        let caps = |s: &str| -> Vec<(String, String)> { super::leaks(s).into_iter().map(|m| (m.0.to_string(), m.1.to_string())).collect() };
         assert_eq!(caps(r"c:\src\net\net.c"), [(r"c:\src\net\net.c".to_string(), "net".to_string())]);
         assert_eq!(caps("assert in d:/proj/net_main.cpp line"), [("d:/proj/net_main.cpp".to_string(), "net_main".to_string())]);
         assert!(caps("%s.c").is_empty());
+        // two paths one character apart: the character after the first is the one before the second
+        assert_eq!(caps("ab.c;cd.h"), [("ab.c".to_string(), "ab".to_string()), ("cd.h".to_string(), "cd".to_string())]);
+        assert!(caps("ab.cpp.bak").is_empty() && caps("xab.c").len() == 1 && caps("x%ab.c").is_empty());
     }
 
     #[test]
@@ -1776,9 +1774,24 @@ pub fn l_analyzer(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
     Ok(())
 }
 
-/// layout.LEAK: a path with a .c / .cpp / .h suffix in a string (an __FILE__).
-static LEAK: std::sync::LazyLock<fancy_regex::Regex> =
-    std::sync::LazyLock::new(|| fancy_regex::Regex::new(r"(?i)(?<![%\w])((?:[a-z]:)?[\w.\\/ -]*?([\w-]{2,})\.(cpp|c|h))(?![\w.])").unwrap());
+/// layout.LEAK: a path with a .c / .cpp / .h suffix in a string (an __FILE__), not after `%` or a word character
+/// and not followed by a word character or `.`: the character before the path and the one after it are matched,
+/// not kept (group 1: the path, 2: its stem, 3: its suffix).
+static LEAK: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)(?:\A|[^%\w])((?:[a-z]:)?[\w.\\/ -]*?([\w-]{2,})\.(cpp|c|h))(?:[^\w.]|\z)").unwrap());
+
+/// The LEAK paths of a text: (path, stem, suffix). A search goes on at the end of a path, so the character after it
+/// can be the one before the next.
+fn leaks(text: &str) -> Vec<(&str, &str, &str)> {
+    let mut out = vec![];
+    let mut at = 0;
+    while let Some(c) = LEAK.captures_at(text, at) {
+        let (p, stem, ext) = (c.get(1).unwrap(), c.get(2).unwrap(), c.get(3).unwrap());
+        out.push((p.as_str(), stem.as_str(), ext.as_str()));
+        at = p.end();
+    }
+    out
+}
 
 /// L.analyze: boundary evidence (lit, leak, fill) once per image.
 pub fn l_analyze(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
@@ -1826,11 +1839,10 @@ pub fn l_analyze(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
         out.claim(s.lo, s.hi, "evidence", serde_json::json!({"ekind": "lit", "first": first.lo, "users": us.len(), "data_refs": data_refs.get(&s.lo).copied().unwrap_or(0),
                                                             "section": sec}), lvl);
         let text: String = img.cstr(s.lo as u32).iter().map(|&c| c as char).collect();
-        for m in LEAK.captures_iter(&text) {
-            let m = m.map_err(|e| Error::runtime(format!("L.analyze: {e}")))?;
-            let path = m.get(1).unwrap().as_str().trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c));
-            let stem = m.get(2).unwrap().as_str().to_lowercase();
-            let header = m.get(3).unwrap().as_str().eq_ignore_ascii_case("h");
+        for (path, stem, ext) in leaks(&text) {
+            let path = path.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c));
+            let stem = stem.to_lowercase();
+            let header = ext.eq_ignore_ascii_case("h");
             for u in &us {
                 out.claim(u.lo, u.lo + 1, "evidence", serde_json::json!({"ekind": "leak", "path": path, "stem": stem, "header": header, "string": s.lo}),
                          lvl.min(u.support).min(REPRODUCED));

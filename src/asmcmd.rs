@@ -19,13 +19,10 @@ pub struct Reading {
     /// with `named`, per line the values behind its X fields in text order: ours what each resolves to, the
     /// original's the number (Reading::same_values)
     pub values: Option<(Vec<Vec<Val>>, Vec<Vec<i64>>)>,
-    /// the dataflow-equivalence prover's verdict (equiv.rs), and how many of our relocations it could not bind to
-    /// the original's addresses
-    pub proof: (crate::equiv::Outcome, usize),
-    /// a concrete difference (equiv::witness: a call or a global store one side has and the other never refers
+    /// a concrete difference (refcheck::witness: a call or a global store one side has and the other never refers
     /// to), said with the ledger's name of its address
     pub witness: Option<String>,
-    /// the callees the two sides call a different number of times (equiv::calls_differ), named by φ: (name, ours,
+    /// the callees the two sides call a different number of times (refcheck::calls_differ), named by φ: (name, ours,
     /// the original's), and how many of our calls go to a symbol bind could not place
     pub calls: (Vec<(String, usize, usize)>, usize),
     /// the reference check (refcheck.rs, G.grade's): each of our relocations at an aligned instruction against
@@ -76,7 +73,7 @@ impl Reading {
         (!ours.is_empty() || !theirs.is_empty()).then(|| format!("{} | {}", ours.join(", "), theirs.join(", ")))
     }
 
-    /// The calls line (equiv::calls_differ, the call set witness reads): each callee whose count differs, with
+    /// The calls line (refcheck::calls_differ, the call set witness reads): each callee whose count differs, with
     /// both counts, `calls: _ftol ours x2, the original x1`; None when every count agrees.
     pub fn calls_line(&self) -> Option<String> {
         let (diff, unbound) = &self.calls;
@@ -453,14 +450,9 @@ pub fn reading_of(p: &Project, row: Value, names: Option<&crate::names::Names>, 
     let mut witness = None;
     let mut census = vec![];
     let mut calls = (vec![], 0);
-    let proof = crate::timing::phase("r.proof", || -> Result<_, Error> { Ok({
-        let (ours, unbound) = crate::equiv::bind(&obj, &code, &img, a as u32, &sites, &refs_of, phi);
-        if let Some(dir) = std::env::var_os("DCP_EQUIV_DUMP") {
-            // the prover's inputs, for its corpus test (equiv::tests::corpus)
-            let grade = row["grade"].as_str().or(row["outcome"].as_str()).unwrap_or("?");
-            crate::equiv::dump(std::path::Path::new(&dir), &name, grade, a as u32, &ours, &data, unbound);
-        }
-        if let Some(w) = crate::equiv::witness(&ours, &data, a as u32, unbound) {
+    crate::timing::phase("r.bind", || {
+        let (ours, unbound) = crate::refcheck::bind(&obj, &code, &img, a as u32, &sites, &refs_of, phi);
+        if let Some(w) = crate::refcheck::witness(&ours, &data, a as u32, unbound) {
             let name = phi.names_at(w.addr as i64).into_iter().next();
             let (who, other) = if w.ours { ("ours", "the original") } else { ("the original", "ours") };
             witness = Some(format!("{who} +{:#x} {} {:#x}{}; {other} never refers to it", w.at - a as u32, w.what, w.addr,
@@ -473,13 +465,12 @@ pub fn reading_of(p: &Project, row: Value, names: Option<&crate::names::Names>, 
         if census.is_empty() && !byte_equal {
             ref_lines = refs.lines_noted(phi, a as u32, Some(&unit), &inp);
         }
-        let (diff, unbound) = crate::equiv::calls_differ(&ours, &data, a as u32);
+        let (diff, unbound) = crate::refcheck::calls_differ(&ours, &data, a as u32);
         let named = |t: u32| phi.names_at(t as i64).into_iter().next().unwrap_or_else(|| format!("{t:#x}"));
         calls = (diff.into_iter().map(|(t, x, y)| (named(t), x, y)).collect(), unbound);
-        (crate::timing::phase("r.prove", || crate::equiv::prove(&ours, &data, a as u32)), unbound)
-    }) })?;
+    });
     let code = (code.code().0.to_vec(), data.clone());
-    Ok(Ok(Reading { row, fc, named, values, proof, witness, calls, refs, ref_lines, open_lines, outside, layout, code }))
+    Ok(Ok(Reading { row, fc, named, values, witness, calls, refs, ref_lines, open_lines, outside, layout, code }))
 }
 
 // ------------------------------------------------------------------------------------------------ entry points

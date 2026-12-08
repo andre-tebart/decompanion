@@ -25,7 +25,6 @@ use std::collections::{BTreeMap, HashMap};
 pub const CODES: [&str; 4] = ["none", "open", "draft", "byte"];
 
 fn code_rank(code: &str) -> usize {
-    let code = crate::grade::code_of(code);
     CODES.iter().position(|c| *c == code).unwrap_or(0)
 }
 
@@ -312,7 +311,7 @@ pub fn progress_command(p: &Project, units: bool, as_json: bool) -> Result<Vec<S
         *by_cat.entry(crate::registry::category(&f.1)).or_default() += 1;
         *by_sev.entry(f.0.clone()).or_default() += 1;
     }
-    let obligations = crate::decide::obligation_findings(p)?.len() as i64;
+
     let root = p.root.to_string_lossy().into_owned();
     let debt = crate::grades::debts(&crate::fsmemo::read_text(&crate::project::native_path(&format!("{root}/ledger/grades.tsv"))).unwrap_or_default())
         .into_iter().filter(|d| d.target == p.target_name).count() as i64;
@@ -323,7 +322,7 @@ pub fn progress_command(p: &Project, units: bool, as_json: bool) -> Result<Vec<S
                            "image": {"bytes": image, "reproduced": reproduced,
                                      "owners": owners.iter().map(|((o, s), n)| json!({"owner": o, "support": s, "bytes": n})).collect::<Vec<_>>()},
                            "findings": {"category": by_cat.iter().map(|(k, n)| (k.name().to_string(), json!(n))).collect::<Map<_, _>>(),
-                                        "severity": by_sev, "obligations": obligations},
+                                        "severity": by_sev},
                            "debt": debt});
         if units {
             v["units"] = Value::Array(per.iter().map(|(u, c)| {
@@ -355,7 +354,7 @@ pub fn progress_command(p: &Project, units: bool, as_json: bool) -> Result<Vec<S
     out.push(format!("  {}", record(&[("image_bytes", Tok::S(image.to_string())), ("reproduced", Tok::S(format!("{reproduced} ({})", pct(reproduced, image))))])));
     let cats: Vec<String> = by_cat.iter().map(|(k, n)| format!("{k}={n}")).collect();
     let sevs: Vec<String> = by_sev.iter().map(|(k, n)| format!("{k}={n}")).collect();
-    out.push(format!("  findings={}  {}  ({})  obligations={obligations}  debt={debt}", findings.len(), cats.join("  "), sevs.join("  ")));
+    out.push(format!("  findings={}  {}  ({})  debt={debt}", findings.len(), cats.join("  "), sevs.join("  ")));
     out.push(format!("  {}", record(&[("attempted", Tok::I(all.attempted)), ("attempts", Tok::I(all.attempts))])));
     if units {
         for (u, c) in &per {

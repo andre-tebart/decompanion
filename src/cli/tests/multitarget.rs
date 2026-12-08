@@ -40,7 +40,7 @@ fn setup_all_targets_and_memo() {
     assert!(code == 0 && out.contains("target=tiny") && out.contains("target=other"), "{out}");
     let (code, _, err) = dcp3(&t, &["setup", "--all-targets"]);
     assert!(code == 0 && !err.contains("rules:"), "{err}"); // a second setup runs no rule
-    let (_, out) = dcp(&t, &["report", "--target", "other"]);
+    let (_, out) = dcp(&t, &["setup", "--no-analyzer", "--target", "other"]);
     assert!(out.contains("target=other") && !out.contains("target=tiny"), "{out}");
     assert_eq!(dcp(&t, &["setup", "--all-targets", "--target", "other"]), (2, String::new()));
 }
@@ -143,7 +143,7 @@ fn analyzer_per_target() {
 fn queries_name_the_target() {
     let t = tiny2();
     assert_eq!(dcp(&t, &["setup", "--all-targets"]).0, 0);
-    for cmd in [&["claims", "0x10001000..0x10001010"][..], &["findings"], &["answers", "0x10001000..0x10001040"], &["rules"]] {
+    for cmd in [&["findings"][..], &["answers", "0x10001000..0x10001040"]] {
         let mut a = vec!["--target", "other"];
         a.extend(cmd);
         let (code, out) = dcp(&t, &a);

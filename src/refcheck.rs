@@ -12,12 +12,14 @@
 //! must refer to the same bytes. Where φ gives that address one of our data objects, the two declarations
 //! contradict each other (our literal, or the datum the original loads: VC6 pools its literals, and a layout may
 //! have named one as a datum): open, listed, and the literal binds only in read-only data. G.grade, `dcp asmdiff`, `dcp
-//! diffclass` and the prover's binding (equiv::bind) all read this one check; M8 / M9 / M10 are
+//! diffclass` and the binding (bind) all read this one check; M8 / M9 / M10 are
 //! its findings.
 
 use crate::coff::{Obj, FunctionCode, Reloc};
 use crate::phi::{Origin, Phi};
+use crate::dis::{self, Flow};
 use crate::x86::Line;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// One of our relocated fields whose instruction lines up with one of the original's.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,7 +77,7 @@ fn float_text(b: &[u8]) -> String {
 
 fn lit_target(obj: &Obj, s: u32, delta: u32) -> Option<Target> {
     let kind = obj.symbol_at(s)?.constant()?;
-    let bytes = crate::equiv::literal(obj, s)?;
+    let bytes = literal(obj, s)?;
     Some(Target::Lit { bytes, rule: if kind == "float" { "M10" } else { "M9" }, delta })
 }
 
@@ -126,7 +128,7 @@ pub fn phi_addrs(phi: &Phi, name: &str) -> Vec<i64> {
 }
 
 /// What each relocation of a function refers to (Target) and, for a named object, φ's addresses of it: computed
-/// once per run and function, read by G.grade's key, the check and the prover's binding.
+/// once per run and function, read by G.grade's key, the check and the binding (bind).
 pub struct Refs {
     pub targets: Vec<Target>,
     pub expect: Vec<Vec<i64>>,
@@ -658,11 +660,6 @@ impl Check {
         self.refs.iter().filter(|r| matches!(r.state, State::Open | State::Datum(_)))
     }
 
-    /// Whether a literal differs (its bytes) or a number of the original's is our address (M.addrconst): a meaning
-    /// difference whatever the code does (no binding of the field makes the two the same program).
-    pub fn literal_differs(&self) -> bool {
-        self.refs.iter().any(|r| r.differs() && r.rule != "M8")
-    }
 
     /// The concrete differences, the same reference (our object and offset, the original's address) once.
     pub fn firsts(&self) -> Vec<&Ref> {
@@ -793,7 +790,7 @@ fn line(r: &Ref, phi: &Phi, va: u32, unit: Option<&str>) -> String {
 
 // ------------------------------------------------------------------------------------------------ the census
 
-/// One of our named references as the prover binds it (equiv::bind).
+/// One of our named references as bind binds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundRef {
     /// the relocated field's offset in the function
@@ -831,7 +828,7 @@ const IMM: u8 = 1;
 const INDEXED: u8 = 2;
 const PLAIN: u8 = 4;
 
-/// The census input of a function: `bound` our code as equiv::bind binds it, `unbound` its count of unbound fields,
+/// The census input of a function: `bound` our code as bind binds it, `unbound` its count of unbound fields,
 /// `theirs` the original's code at `va`.
 pub fn census_input(obj: &Obj, code: &FunctionCode, refs: &Refs, bound: &[u8], unbound: usize, theirs: &[u8], va: u32,
                     img: &crate::pe::Image) -> CensusInput {
@@ -850,7 +847,7 @@ pub fn census_input(obj: &Obj, code: &FunctionCode, refs: &Refs, bound: &[u8], u
             _ => continue,
         };
         if to >= 0xf000_0000 {
-            continue; // unbound (equiv::bind's placeholder addresses)
+            continue; // unbound (bind's placeholder addresses)
         }
         fields.insert(to);
         if let (Target::Name { name, delta }, false) = (&refs.targets[k], refs.expect[k].is_empty()) {
@@ -994,6 +991,242 @@ pub fn census(inp: &CensusInput, phi: &Phi) -> Vec<CensusDiff> {
     out
 }
 
+// ------------------------------------------------------------------------------------------------ the binding, the call set, the witness
+
+/// The bytes of a literal symbol: a floating constant's (`__real@3f800000`, little-endian) or a string's up to
+/// its zero; None for any other symbol.
+pub(crate) fn literal(obj: &crate::coff::Obj, s: u32) -> Option<Vec<u8>> {
+    let sym = obj.symbol_at(s)?;
+    match sym.constant()? {
+        "float" => {
+            let hex = sym.name.rsplit('@').next()?;
+            let n = hex.len() / 2;
+            (n == 4 || n == 8).then_some(())?;
+            Some(u64::from_str_radix(hex, 16).ok()?.to_le_bytes()[..n].to_vec())
+        }
+        _ => {
+            // an uninitialized section (VC6 puts "" in .bss): zeros, the string is its terminator
+            let Some(d) = obj.sections.get(sym.secnum as usize)?.data.as_ref() else { return Some(vec![0]) };
+            let lit = d.get(sym.value as usize..)?;
+            Some(lit[..lit.iter().position(|&c| c == 0).map(|z| z + 1).unwrap_or(lit.len())].to_vec())
+        }
+    }
+}
+
+/// Our function's code with each relocated field holding the address its object has in the original: φ's where φ
+/// knows our symbol (the reference check compares it with the original's field); a literal, or a
+/// symbol φ says nothing about (open), the address the original's field holds at its aligned sites (`sites`),
+/// the same at every one, a literal only where the original holds its bytes (and, where φ gives a datum of ours
+/// there, in read-only data);
+/// any other symbol an address the original cannot hold. Returns the code and how many relocations stayed unbound.
+pub fn bind(obj: &crate::coff::Obj, code: &crate::coff::FunctionCode, img: &crate::pe::Image, va: u32,
+            sites: &[Site], refs: &Refs, phi: &Phi) -> (Vec<u8>, usize) {
+    let (cd, _) = code.code();
+    let mut bound: HashMap<u32, Option<u32>> = HashMap::new();
+    let mut by_phi: BTreeSet<u32> = BTreeSet::new();
+    // per symbol: what it refers to and φ's addresses (its first relocation's)
+    let mut targets: HashMap<u32, (&Target, &[i64])> = HashMap::new();
+    for (k, (_, r)) in code.relocs.iter().enumerate() {
+        targets.entry(r.symbol_index).or_insert((&refs.targets[k], &refs.expect[k]));
+    }
+    // φ first: the symbol's address there (of several, the one an aligned site of the original refers to)
+    for (&s, &(t, expect)) in &targets {
+        let Target::Name { delta, .. } = t else { continue };
+        let Some(&first) = expect.first() else { continue };
+        let seen = sites.iter().filter(|x| code.relocs[x.k].1.symbol_index == s).find_map(|x| {
+            let a = x.to.wrapping_sub(obj.addend(code.secnum, &code.relocs[x.k].1)).wrapping_add(*delta);
+            expect.contains(&(a as i64)).then_some(a as i64)
+        });
+        bound.insert(s, Some((seen.unwrap_or(first) as u32).wrapping_sub(*delta)));
+        by_phi.insert(s);
+    }
+    // the rest learn from the aligned sites
+    for x in sites {
+        let r = &code.relocs[x.k].1;
+        let s = r.symbol_index;
+        if by_phi.contains(&s) {
+            continue;
+        }
+        let a = x.to.wrapping_sub(obj.addend(code.secnum, r));
+        let ok = match targets.get(&s).map(|t| t.0) {
+            Some(Target::Lit { bytes, delta, .. }) => {
+                let at = a.wrapping_add(*delta);
+                // where φ names a datum the literal binds only in read-only data: there the datum holds these bytes for
+                // good (a variable may change, and the original reads it)
+                img.in_image(at) && *img.bytes(at, bytes.len()) == **bytes
+                    && (datum_at(phi, at as i64).is_none() || img.section_of(at).is_some_and(|x| !x.writable()))
+            }
+            // a label of our own section (a switch table): the tables compare checks it
+            _ => true,
+        };
+        let e = bound.entry(s).or_insert(Some(a));
+        if *e != Some(a) || !ok {
+            *e = None; // two addresses for one symbol, or a literal's other bytes: no binding
+        }
+    }
+    // two learned symbols at one address: an aligned site paired a call or a load with another one (reordered
+    // calls); neither binding is trusted (a symbol's name: one literal or function may be referenced through two
+    // symbol entries). φ's addresses stand: two names of one address are an alias.
+    let name = |s: u32| obj.symbol_at(s).map(|x| x.name.clone());
+    let mut by: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&s, a) in &bound {
+        if let Some(a) = a {
+            by.entry(*a).or_default().push(s);
+        }
+    }
+    for v in by.into_values().filter(|v| v.iter().map(|&s| name(s)).collect::<BTreeSet<_>>().len() > 1) {
+        for s in v.into_iter().filter(|s| !by_phi.contains(s)) {
+            bound.insert(s, None);
+        }
+    }
+    let mut out = cd.to_vec();
+    let mut unbound = 0;
+    for (off, r) in &code.relocs {
+        let o = *off as usize;
+        if o + 4 > out.len() {
+            continue;
+        }
+        let s = match bound.get(&r.symbol_index).copied().flatten() {
+            Some(s) => s,
+            None => {
+                unbound += 1;
+                0xf000_0000u32.wrapping_add(r.symbol_index.wrapping_mul(0x100))
+            }
+        };
+        let addend = obj.addend(code.secnum, r);
+        let v = match r.kind_width().0 {
+            crate::coff::ABSOLUTE => s.wrapping_add(addend),
+            crate::coff::RELATIVE => s.wrapping_add(addend).wrapping_sub(va + *off + 4),
+            _ => continue,
+        };
+        out[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    (out, unbound)
+}
+
+/// What one side does that no allocation, layout or order explains: a call (direct, through an absolute address,
+/// a jump out of the function) or a store to an absolute address the other side never refers to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Witness {
+    /// true: ours does it and the original does not
+    pub ours: bool,
+    /// the instruction's address
+    pub at: u32,
+    /// "calls" or "stores to"
+    pub what: &'static str,
+    /// the callee's or the store's address
+    pub addr: u32,
+}
+
+/// How near an address the other side must refer to for a store to count as explained: an address kept in a
+/// register (`mov eax, offset G` ... `mov [eax + 8], ecx`) refers to the object's start, not the field's.
+const NEAR: u32 = 0x1000;
+
+/// The calls and absolute stores one side reaches (from its entry; a switch's cases are not followed: fewer
+/// witnesses, never false ones), and every address it refers to anywhere (each instruction of the linear
+/// decode: an immediate, a displacement, a branch target).
+fn acts(code: &[u8], va: u32) -> (Vec<(u32, &'static str, u32)>, BTreeSet<u32>) {
+    let ins = dis::decode(code, va);
+    let mut refs = BTreeSet::new();
+    for i in &ins {
+        refs.extend(i.target);
+        for o in &i.ops {
+            match o.typ {
+                dis::OpType::Imm if o.size == 4 => { refs.insert(o.imm as u32); }
+                dis::OpType::Mem => { refs.insert(o.disp as u32); }
+                _ => {}
+            }
+        }
+    }
+    let mut out = reached(&ins, va, va + code.len() as u32);
+    out.sort();
+    (out, refs)
+}
+
+/// Walks the instructions from the entry: each call (direct, through an absolute address), each jump out of the
+/// function (a tail call, `jmp [abs]` an import's) as "calls", each write to an absolute address as "stores to",
+/// as (instruction address, what, address). A switch's cases are not followed.
+fn reached(ins: &[dis::Ins], va: u32, end: u32) -> Vec<(u32, &'static str, u32)> {
+    const WRITES: &[&str] = &["mov", "add", "sub", "adc", "sbb", "and", "or", "xor", "inc", "dec", "neg", "not", "shl", "shr", "sar", "rol",
+                              "ror", "xchg", "fst", "fstp", "fist", "fistp", "pop", "seta", "setae", "setb", "setbe",
+                              "sete", "setne", "setg", "setge", "setl", "setle", "sets", "setns"];
+    let at: HashMap<u32, usize> = ins.iter().enumerate().map(|(k, i)| (i.addr, k)).collect();
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![va];
+    let mut out = vec![];
+    while let Some(a) = todo.pop() {
+        let Some(&k) = at.get(&a) else { continue };
+        if !seen.insert(a) {
+            continue;
+        }
+        let i = &ins[k];
+        let abs = i.ops.first().filter(|o| o.typ == dis::OpType::Mem && o.base == dis::Reg::None && o.index == dis::Reg::None)
+                   .map(|o| o.disp as u32);
+        let next = i.addr + i.size;
+        match i.flow {
+            Flow::Call => {
+                if let Some(t) = i.target.or(abs) {
+                    out.push((i.addr, "calls", t));
+                }
+                todo.push(next);
+            }
+            Flow::Jump => match i.target {
+                Some(t) if va <= t && t < end => todo.push(t),
+                Some(t) => out.push((i.addr, "calls", t)),
+                None => {}
+            },
+            Flow::CondJump => todo.extend(i.target.into_iter().chain([next])),
+            Flow::Next => {
+                // the destination of a writing instruction
+                if let Some(d) = abs.filter(|_| WRITES.contains(&i.mn)) {
+                    out.push((i.addr, "stores to", d));
+                }
+                todo.push(next);
+            }
+            Flow::IndirectJump if abs.is_some() => out.push((i.addr, "calls", abs.unwrap())),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The call set of one side (the one witness reads): each callee it reaches from its entry with how often,
+/// a tail `jmp` to a symbol and a `jmp [abs]` counted as calls.
+pub fn calls(code: &[u8], va: u32) -> BTreeMap<u32, usize> {
+    let mut m = BTreeMap::new();
+    for (_, what, t) in reached(&dis::decode(code, va), va, va + code.len() as u32) {
+        if what == "calls" {
+            *m.entry(t).or_default() += 1;
+        }
+    }
+    m
+}
+
+/// The callees our function (bound: bind) and the original's call a different number of times, as (callee, ours,
+/// the original's), and how many of our calls go to a symbol bind could not place (left out: any of the
+/// original's callees could be theirs).
+pub fn calls_differ(ours: &[u8], theirs: &[u8], va: u32) -> (Vec<(u32, usize, usize)>, usize) {
+    let (ca, cb) = (calls(ours, va), calls(theirs, va));
+    let unbound = ca.range(0xf000_0000..).map(|(_, n)| n).sum();
+    let keys: BTreeSet<u32> = ca.keys().chain(cb.keys()).copied().filter(|&t| t < 0xf000_0000).collect();
+    let diff = keys.into_iter().map(|t| (t, ca.get(&t).copied().unwrap_or(0), cb.get(&t).copied().unwrap_or(0)))
+                   .filter(|&(_, a, b)| a != b).collect();
+    (diff, unbound)
+}
+
+/// A concrete difference between our function (bound: bind) and the original's: a callee or a stored global
+/// address one side has and the other never refers to (for a store: within NEAR). The original's side is
+/// checked only when every one of our relocations is bound (an unbound one could be the address it names).
+pub fn witness(ours: &[u8], theirs: &[u8], va: u32, unbound: usize) -> Option<Witness> {
+    let (aa, ra) = acts(ours, va);
+    let (ab, rb) = acts(theirs, va);
+    let near = |r: &BTreeSet<u32>, what: &str, x: u32| if what == "calls" { r.contains(&x) } else { r.range(x.saturating_sub(NEAR)..=x.saturating_add(NEAR)).next().is_some() };
+    let ours_only = aa.iter().find(|&&(_, what, x)| x < 0xf000_0000 && !near(&rb, what, x));
+    let theirs_only = ab.iter().find(|&&(_, what, x)| unbound == 0 && !near(&ra, what, x));
+    ours_only.map(|&(at, what, addr)| Witness { ours: true, at, what, addr })
+             .or(theirs_only.map(|&(at, what, addr)| Witness { ours: false, at, what, addr }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1119,7 +1352,7 @@ mod tests {
         // the two loads swapped (a match-base report: v1a4 / v1a0, the bytes equal at this layout): two concrete
         // differences naming both targets; draft
         let c = run(&image(B, A, VA + 0x40), &p);
-        assert!(c.differs().all(|r| r.rule == "M8") && !c.literal_differs());
+        assert!(c.differs().all(|r| r.rule == "M8"));
         let lines = c.lines(&p, VA, None);
         assert_eq!(lines[0], format!("M8 at +0x0: ours refers to g_a ({A:#x}), the original's field to {B:#x} (g_b)"));
         assert_eq!(lines.len(), 2);
@@ -1132,7 +1365,7 @@ mod tests {
         let p = phi(&[]);
         // the original's constant is 2.0: a meaning difference
         let c = run(&image(A, B, VA + 0x44), &p);
-        assert!(c.literal_differs() && c.differs().all(|r| r.rule != "M8"));
+        assert!(c.differs().count() > 0 && c.differs().all(|r| r.rule != "M8"));
         assert_eq!(c.lines(&p, VA, None), [format!("M10 at +0xb: our constant 1.0 (__real@3f800000) where the original's field refers to 2.0 at {:#x}",
                                                    VA + 0x44)]);
         assert_eq!(crate::grade::code_grade(true, &c), "draft");
@@ -1185,16 +1418,16 @@ mod tests {
         let aligned = sites_aligned(&code, &img, VA, &la, &lb);
         assert_eq!(aligned, sites_matched(&code, &img, VA));
         assert!(aligned.iter().all(|s| s.exact));
-        // the prover's binding: φ's addresses whatever the original's swapped fields hold; the literal and g_c
+        // the binding: φ's addresses whatever the original's swapped fields hold; the literal and g_c
         // (no φ: open) where the original's field refers
         let refs = Refs::new(&obj, &code, &p);
-        let (bound, unbound) = crate::equiv::bind(&obj, &code, &img, VA, &aligned, &refs, &p);
+        let (bound, unbound) = bind(&obj, &code, &img, VA, &aligned, &refs, &p);
         let at = |o: usize| u32::from_le_bytes(bound[o..o + 4].try_into().unwrap());
         assert_eq!((at(1), at(7), at(13), at(18), unbound), (A, B, VA + 0x40, C, 0));
         // φ names a datum where the constant lies: read-only data holds these bytes for good, the literal binds
         let p = phi(&[(VA + 0x40, "one")]);
         let refs = Refs::new(&obj, &code, &p);
-        let (bound, unbound) = crate::equiv::bind(&obj, &code, &img, VA, &aligned, &refs, &p);
+        let (bound, unbound) = bind(&obj, &code, &img, VA, &aligned, &refs, &p);
         assert_eq!((u32::from_le_bytes(bound[13..17].try_into().unwrap()), unbound), (VA + 0x40, 0));
     }
 
@@ -1204,7 +1437,7 @@ mod tests {
         let img = image(a, b, VA + 0x40);
         let refs = Refs::new(&obj, &code, p);
         let sites = sites_matched(&code, &img, VA);
-        let (bound, unbound) = crate::equiv::bind(&obj, &code, &img, VA, &sites, &refs, p);
+        let (bound, unbound) = bind(&obj, &code, &img, VA, &sites, &refs, p);
         census(&census_input(&obj, &code, &refs, &bound, unbound, &img.read(VA, 0x17), VA, &img), p)
     }
 
@@ -1233,7 +1466,7 @@ mod tests {
         let img = image(a, b, VA + 0x40);
         let refs = Refs::new(&obj, &code, p);
         let sites = sites_matched(&code, &img, VA);
-        let (bound, unbound) = crate::equiv::bind(&obj, &code, &img, VA, &sites, &refs, p);
+        let (bound, unbound) = bind(&obj, &code, &img, VA, &sites, &refs, p);
         let inp = census_input(&obj, &code, &refs, &bound, unbound, &img.read(VA, 0x17), VA, &img);
         assert_eq!(census(&inp, p), []);
         check(&obj, &code, &img, &sites, &refs, p).lines_noted(p, VA, None, &inp)
@@ -1268,7 +1501,7 @@ mod tests {
                                                          support: crate::store::DECLARED, by: "t".into(), reason: None })], &[]);
         let refs = Refs::new(&obj, &code, &p);
         let sites = sites_matched(&code, &img, VA);
-        let (bound, unbound) = crate::equiv::bind(&obj, &code, &img, VA, &sites, &refs, &p);
+        let (bound, unbound) = bind(&obj, &code, &img, VA, &sites, &refs, &p);
         let inp = census_input(&obj, &code, &refs, &bound, unbound, &img.read(VA, 0xc), VA, &img);
         assert_eq!(census(&inp, &p), []);
         let got = check(&obj, &code, &img, &sites, &refs, &p).lines_noted(&p, VA, None, &inp);
@@ -1318,7 +1551,6 @@ mod tests {
         // it does not: the original's 0x10002010 is a number; equal bytes at this layout only
         let c = run(&[]);
         assert_eq!(c.differs().map(|r| r.rule).collect::<Vec<_>>(), ["M.addrconst"]);
-        assert!(c.literal_differs());
         assert_eq!(crate::grade::code_grade(true, &c), "draft");
         assert_eq!(c.lines(&p, VA, None), [format!("M.addrconst at +0x0: ours relocates &g_a + 0x10 ({:#x} at φ's address), the original's field \
                                                     holds the number {:#x} (no base relocation there); the bytes match at this layout only: write the number",
@@ -1328,5 +1560,45 @@ mod tests {
         assert_eq!(holds_number(None, 0x80_0000, 0x40_0000, 0x80_0000), None);
         assert_eq!(holds_number(Some(true), 0xff_0000, 0x40_0000, 0x80_0000), None);
         assert_eq!(holds_number(Some(false), 0x50_0000, 0x40_0000, 0x80_0000), Some(true));
+    }
+
+    #[test]
+    fn call_set_counts_both_sides() {
+        let va = 0x401000;
+        // call 0x500000; call 0x500000; ret
+        let twice = [0xe8, 0xfb, 0xef, 0x0f, 0x00, 0xe8, 0xf6, 0xef, 0x0f, 0x00, 0xc3];
+        // call 0x500000; jmp 0x600000 (a tail call)
+        let tail = [0xe8, 0xfb, 0xef, 0x0f, 0x00, 0xe9, 0xf6, 0xef, 0x1f, 0x00];
+        assert_eq!(calls(&tail, va), BTreeMap::from([(0x500000, 1), (0x600000, 1)]));
+        assert_eq!(calls_differ(&twice, &tail, va), (vec![(0x500000, 2, 1), (0x600000, 0, 1)], 0));
+        assert_eq!(calls_differ(&tail, &tail, va), (vec![], 0));
+        // call 0xf0000100 (a symbol bind could not place): left out, counted
+        let unplaced = [0xe8, 0xfb, 0xf0, 0xbf, 0xef, 0xc3];
+        assert_eq!(calls_differ(&unplaced, &[0xc3], va), (vec![], 1));
+    }
+
+    /// `fld qword ptr [A]; jmp _ftol`: the tail call converts st0, so another constant is another result
+    /// (seen: the mutants of a `fadd [g_Half]; jmp _ftol` proved equal).
+    #[test]
+    fn witnesses() {
+        let va = 0x401000;
+        let call = [0xe8, 0xfb, 0xef, 0x0f, 0x00, 0xc3]; // call 0x500000; ret
+        let ret = [0xc3];
+        let w = |ours: bool, what, addr| Some(Witness { ours, at: va, what, addr });
+        assert_eq!(witness(&call, &ret, va, 0), w(true, "calls", 0x500000));
+        assert_eq!(witness(&ret, &call, va, 0), w(false, "calls", 0x500000));
+        // an unbound relocation of ours could be the callee
+        assert_eq!(witness(&ret, &call, va, 1), None);
+        // mov eax, 0x500000; call eax: the callee kept in a register
+        let reg = [0xb8, 0x00, 0x00, 0x50, 0x00, 0xff, 0xd0, 0xc3];
+        assert_eq!((witness(&call, &reg, va, 0), witness(&reg, &call, va, 0)), (None, None));
+        // mov dword ptr [0x600010], 1 against mov eax, 0x600000; mov dword ptr [eax + 0x10], 1: the object's start
+        let store = [0xc7, 0x05, 0x10, 0x00, 0x60, 0x00, 0x01, 0x00, 0x00, 0x00, 0xc3];
+        let field = [0xb8, 0x00, 0x00, 0x60, 0x00, 0xc7, 0x40, 0x10, 0x01, 0x00, 0x00, 0x00, 0xc3];
+        assert_eq!((witness(&store, &field, va, 0), witness(&field, &store, va, 0)), (None, None));
+        assert_eq!(witness(&store, &ret, va, 0), w(true, "stores to", 0x600010));
+        // a load is no store: cmp dword ptr [0x600010], 1
+        let cmp = [0x83, 0x3d, 0x10, 0x00, 0x60, 0x00, 0x01, 0xc3];
+        assert_eq!(witness(&cmp, &ret, va, 0), None);
     }
 }

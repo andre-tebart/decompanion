@@ -32,9 +32,7 @@ pub const LOCAL_CONFIG_NAME: &str = "decompanion.local.toml";
 const RESERVED_NAMES: [&str; 1] = ["root"];
 /// A target's keys: the rest (compiler, flags, libraries, link options, units, defines) is the client's build's.
 const TARGET_KEYS: [&str; 4] = ["name", "path", "sha256", "output"];
-/// The keys of the build's that an older configuration declared: named in the error that says where they went.
-const BUILD_KEYS: [&str; 15] = ["compiler", "linker", "cflags", "archives", "resources", "import_defs", "library_order", "link_time", "kind", "base",
-                                "exports_def", "units", "defines", "reason", "lib_dirs"];
+
 
 pub(crate) fn cfg_err(msg: String) -> Error {
     Error::config(msg)
@@ -100,20 +98,6 @@ fn canonical(v: &Value) -> String {
     let mut s = String::new();
     canon(&mut s, v);
     s
-}
-
-/// The reason a table gives for one of its keys: `reason.<key>`, or the older form `reason = "..."`; '' when none.
-pub(crate) fn reason_of(table: Option<&toml::Table>, key: &str) -> String {
-    let r = match table.and_then(|t| t.get("reason")) {
-        Some(toml::Value::Table(t)) => t.get(key).cloned(),
-        Some(v) => Some(v.clone()),
-        None => None,
-    };
-    match r {
-        Some(toml::Value::String(s)) => s.trim().to_string(),
-        Some(toml::Value::Boolean(false)) | None => String::new(),
-        Some(v) => toml_json(&v).to_string().trim_matches('"').trim().to_string(),
-    }
 }
 
 #[derive(Clone)]
@@ -230,10 +214,6 @@ impl Project {
         }).collect())
     }
 
-    pub(crate) fn table(&self, name: &str) -> Option<&toml::Table> {
-        self.cfg.get(name).and_then(|v| v.as_table())
-    }
-
     /// The gate's bound on debt items: `[gate] max_debt`; -1 (no bound) when not set.
     pub fn max_debt(&self) -> i64 {
         self.cfg.get("gate").and_then(|g| g.get("max_debt")).and_then(|v| v.as_integer()).unwrap_or(-1)
@@ -324,7 +304,7 @@ impl Project {
                 }
                 sha256_parts(&hs)
             }
-            "objects" | "probe" | "lint" | "drafts" => {
+            "objects" | "lint" | "drafts" => {
                 let path = self.store_path();
                 crate::storedb::st_open(&path).map_err(|e| e.to_string())?;
                 let meta = |k: &str| crate::storedb::st_meta(&path, k).map_err(|e| e.to_string()).map(|v| v.unwrap_or_default());
@@ -441,7 +421,7 @@ name = "s"
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A target names its image and the build's output; the build's own keys are an error naming where they went;
+    /// A target names its image and the build's output; any other key is an error;
     /// a configuration without [build] says what to add.
     #[test]
     fn targets_and_the_build() {
@@ -461,9 +441,9 @@ name = "s"
         assert!(!srv.is_default_target() && srv.store_path().ends_with("srv.sqlite"));
         assert!(Project::open(&d, Some("nope"), "core").err().unwrap().contains("no target 'nope' (targets: a, srv)"));
         assert!(with("[target]\npath = \"a.dll\"\nbogus = 1\n").contains("has unknown keys bogus"));
-        assert!(with("[target]\npath = \"a.dll\"\ncflags = [\"/O2\"]\nunits = []\n").contains("target 'a': cflags, units are the client's build's"));
+        assert!(with("[target]\npath = \"a.dll\"\ncflags = [\"/O2\"]\nunits = []\n").contains("target 'a' has unknown keys cflags, units"));
         assert!(with("[target]\npath = \"a.dll\"\n[toolchain]\nroot = \"C:/vc\"\n").contains("[toolchain] root: the client's build's"));
-        assert!(with("[target]\npath = \"a.dll\"\n[queue]\neasy_max_bytes = 1\n").contains("[queue] table is gone"));
+
         assert!(with("[target]\nname = \"1x\"\npath = \"a.dll\"\n").contains("is not an identifier"));
         assert!(project("[build]\ndir = \"build\"\n[target]\npath = \"a.dll\"\n").err().unwrap().contains("dcp's own directory build/"));
         assert_eq!(target_name_of("C:/x/123.dll"), "t123");
@@ -497,9 +477,7 @@ pub fn parse_seconds(s: &str) -> Option<u32> {
 
 /// The targets of a configuration: its `[[target]]` tables in order, or the one `[target]` table.
 fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> {
-    if cfg.contains_key("queue") {
-        return Err(format!("{CONFIG_NAME}: the [queue] table is gone (dcp has no work queues: dcp functions selects and orders); delete it"));
-    }
+
     if let Some(tc) = cfg.get("toolchain").and_then(|t| t.as_table()) {
         if let Some(k) = tc.keys().find(|k| *k != "include_dirs") {
             return Err(format!("{CONFIG_NAME}: [toolchain] {k}: the client's build's ([build]): dcp reads its toolchain from the build; [toolchain] holds \
@@ -525,10 +503,7 @@ fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> 
         }
         let mut unknown: Vec<&str> = tab.keys().map(|k| k.as_str()).filter(|k| !TARGET_KEYS.contains(k)).collect();
         unknown.sort();
-        if !unknown.is_empty() && unknown.iter().all(|k| BUILD_KEYS.contains(k)) {
-            return Err(format!("{CONFIG_NAME}: target {rn}: {} the client's build's ([build]): dcp reads it from the build; delete it here",
-                               if unknown.len() == 1 { format!("{} is", unknown[0]) } else { format!("{} are", unknown.join(", ")) }));
-        }
+
         if !unknown.is_empty() {
             return Err(format!("{CONFIG_NAME}: target {rn} has unknown keys {} (known: {})", unknown.join(", "), TARGET_KEYS.join(", ")));
         }

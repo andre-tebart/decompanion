@@ -1,5 +1,5 @@
 //! The match-phase commands' output (the CLI builds and refreshes first, then prints these lines): grade,
-//! asmdiff, diffclass, promote, accept, link, toolchain probe, lint. One record per line, key=value tokens,
+//! asmdiff, diffclass, promote, accept, link, lint. One record per line, key=value tokens,
 //! addresses 0x%08x, counts before lists.
 
 use crate::error::{Error, Result};
@@ -184,21 +184,11 @@ fn tables_tokens(t: &crate::diffclass::Tables) -> String {
 
 /// The reference check's differences as asmdiff and diffclass print them: `literal:` for a string or a floating
 /// constant (M9 / M10), `ref:` for a named object (M8), `number:` for our address where the original's field is a
-/// number (M.addrconst); each with what the prover says of it (only named references
-/// differ and a proof shows the effects the same: the references cross).
+/// number (M.addrconst); a crossed line says so itself (as dcp grade prints it), any other is a meaning difference.
 fn ref_lines(r: &crate::asmcmd::Reading) -> Vec<String> {
-    let proved = matches!(r.proof.0, crate::equiv::Outcome::Equal { .. }) && !r.refs.literal_differs();
     r.ref_lines.iter().map(|l| {
         let what = if l.starts_with("M8") { "ref" } else if l.starts_with("M.addrconst") { "number" } else { "literal" };
-        // a crossed line says so itself (as dcp grade prints it)
-        let why = if proved {
-            "the references cross: the proof shows the effects the same"
-        } else if l.ends_with(crate::refcheck::CROSSED) {
-            "no proof shows the effects the same"
-        } else {
-            "a meaning difference"
-        };
-        format!("  {what}: {l} ({why})")
+        if l.ends_with(crate::refcheck::CROSSED) { format!("  {what}: {l}") } else { format!("  {what}: {l} (a meaning difference)") }
     }).collect()
 }
 
@@ -639,10 +629,6 @@ pub fn diffclass_command(p: &crate::project::Project, name: &str, all: bool) -> 
     out.extend(ref_lines(&r));
     out.extend(contain_lines(&r));
     out.extend(r.open_lines.iter().map(|l| format!("  open: {l}")));
-    let (proof, unbound) = &r.proof;
-    let base = int(&row, "addr") as u32;
-    out.push(format!("  proof: {}{}", proof.summary(base),
-                     if *unbound > 0 { format!("; {unbound} of our relocations without a site that lines up") } else { String::new() }));
     if let Some(w) = &r.witness {
         out.push(format!("  differs: {w} (a meaning difference)"));
     }
@@ -891,62 +877,6 @@ pub(crate) fn link_lines(p: &crate::project::Project) -> Result<(Vec<String>, bo
     gate.extend(dropped.iter().take(10).map(|l| format!("    dropped: {l}")));
     gate.extend(r.kept.iter().take(10).map(|l| format!("    kept: {l}")));
     Ok((out, r.ok && layout.is_empty() && removed.is_empty() && dropped.is_empty() && r.kept.is_empty(), reason, class("undrafted").len(), gate))
-}
-
-// ------------------------------------------------------------------------------------------------ probe
-
-/// `dcp toolchain probe`'s report of a probe result (probe.rs; the analysis mrules.rs).
-pub fn probe_report(p: &crate::project::Project, result: &Value) -> Result<Vec<String>> {
-    let res = result.clone();
-    let an = crate::mrules::analyse(&res);
-    let arr = |v: &Value| v.as_array().cloned().unwrap_or_default();
-    let anchors = arr(&res["anchors"]);
-    let users: Vec<&Value> = anchors.iter().filter(|a| a["kind"] == "user").collect();
-    let crts: Vec<&Value> = anchors.iter().filter(|a| a["kind"] == "crt").collect();
-    let combos = arr(&res["combos"]);
-    let refused = combos.iter().filter(|c| c["refused"].as_bool().unwrap_or(false)).count();
-    let crt_units: std::collections::BTreeSet<String> = crts.iter().filter_map(|a| a["unit"].as_str().map(|x| x.to_string())).collect();
-    let crt_ids: std::collections::BTreeSet<String> = crts.iter().map(|a| a["id"].to_string()).collect();
-    let crt_failed: std::collections::BTreeSet<String> = combos.iter().flat_map(|c| arr(&c["failed"]))
-        .filter_map(|u| u.as_str().map(|x| x.to_string())).filter(|u| crt_units.contains(u)).collect();
-    let crt_matched: std::collections::BTreeSet<String> = combos.iter().flat_map(|c| arr(&c["matched"])).map(|a| a.to_string())
-        .filter(|a| crt_ids.contains(a)).collect();
-    let mut out = vec![record(&[("target", s(p.target_name.clone())), ("anchors", Tok::I(users.len() as i64)), ("crt_anchors", Tok::I(crts.len() as i64)),
-                                ("combinations", Tok::I(combos.len() as i64)), ("refused", Tok::I(refused as i64)), ("compiles", vt(res.get("compiles"))),
-                                ("cached", Tok::I(res.get("cached").and_then(|v| v.as_i64()).unwrap_or(0))), ("ms", vt(res.get("ms")))])];
-    if !crts.is_empty() {
-        out.push(format!("  {}  (CRT anchors are reported apart: another compiler build, the library's own flags)",
-                         record(&[("crt_sources", Tok::I(crt_units.len() as i64)), ("crt_sources_failing", Tok::I(crt_failed.len() as i64)),
-                                  ("crt_anchors_matched_somewhere", Tok::I(crt_matched.len() as i64))])));
-    }
-    for a in &users {
-        out.push(format!("  {}", record(&[("anchor", vt(a.get("id"))), ("name", vt(a.get("name"))), ("unit", vt(a.get("unit")))])));
-    }
-    let words = |v: &Value| arr(v).iter().filter_map(|x| x.as_str().map(|x| x.to_string())).collect::<Vec<_>>().join(" ");
-    if an["best"].is_null() {
-        out.push("  no combination the compiler accepts".into());
-        return Ok(out);
-    }
-    out.push(format!("  {}", record(&[("best", s(words(&an["best"]["flags"]))), ("matched", s(format!("{}/{}", an["matched"], users.len()))),
-                                      ("declared", s(words(&res["declared"])))])));
-    for x in arr(&an["ranked"]) {
-        out.push(format!("    {}", record(&[("matched", vt(x.get(0))), ("flags", s(words(&x[1])))])));
-    }
-    for g in arr(&an["groups"]) {
-        let n = |k: &str| arr(&g[k]).len();
-        let verdict = if g["alternatives"].as_i64().unwrap_or(0) == 0 {
-            "fixed in the grid (no alternative)".to_string()
-        } else if n("anchors") > 0 {
-            format!("distinguished by {} anchors from {} units", n("anchors"), n("units"))
-        } else if n("ruled_out") > 0 {
-            format!("indistinguishable from {} ({} anchors rule out the other alternatives)", words(&g["same_as"]), n("ruled_out"))
-        } else {
-            "indistinguishable".to_string()
-        };
-        let crt = if n("crt_anchors") > 0 { format!("  (crt anchors: {})", n("crt_anchors")) } else { String::new() };
-        out.push(format!("  {}  {verdict}{crt}", record(&[("flag", vt(g.get("flag"))), ("group", vt(g.get("group")))])));
-    }
-    Ok(out)
 }
 
 // ------------------------------------------------------------------------------------------------ lint

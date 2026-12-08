@@ -216,7 +216,7 @@ pub fn compile_as_built(p: &Project, a: &Tu, src: &str, obj: &str, extra: &[Stri
     let tb = p.target_named(&a.target)?.build.clone();
     let Some(u) = tb.as_ref().and_then(|tb| tb.unit(&a.file)) else {
         let msg = format!("{}: no compile of the client's build names it (dcp build configures nothing: the build's own definition does)", a.file);
-        return Ok(crate::vc6::CompileResult { ok: false, log: format!("{msg}\n"), refused: vec![],
+        return Ok(crate::vc6::CompileResult { ok: false, log: format!("{msg}\n"),
                                               diags: vec![Diag { file: "".into(), line: 0, severity: "error".into(), code: "build".into(), message: msg }] });
     };
     let full = |r: &str| native_path(&format!("{root}/{r}"));
@@ -229,7 +229,7 @@ pub fn compile_as_built(p: &Project, a: &Tu, src: &str, obj: &str, extra: &[Stri
     let _ = std::fs::remove_file(format!("{}.d", full(obj))); // a launcher's depfile
     let (diags, refused) = crate::vc6::diagnostics(&log);
     let ok = code == 0 && Path::new(&full(obj)).exists() && refused.is_empty();
-    Ok(crate::vc6::CompileResult { ok, log, diags, refused })
+    Ok(crate::vc6::CompileResult { ok, log, diags })
 }
 
 /// f over the items on n threads, results in the items' order.

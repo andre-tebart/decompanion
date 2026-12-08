@@ -600,9 +600,9 @@ mod tests {
         let net = unit_text(&["#include \"net.h\"\n\nstatic int counter = 0;  /* 0x10002000 */\nextern int a, b;  /* 0x10002004, 0x10002008 */\n/* 0x10002010 */\n\
                                static const char *names[] = {\n    \"x\",\n    \"y\",\n};\nint both;  /* tiny:0x1000200c, other:0x1000300c */\n\
                                static int local = 5;  /* 0x10002020 */\n",
-                              "/* 0x10001000, opens the socket @deep the jump table differs */\nint NetOpen(int port)\n{\n    return FUN_10001020(port) + local;\n}\n",
+                              "/* 0x10001000, opens the socket */\nint NetOpen(int port)\n{\n    return FUN_10001020(port) + local;\n}\n",
                               "static __inline int sq(int x)\n{\n    return x * x;\n}\n",
-                              "/* tiny:0x10001020, other:0x10001120, a helper\n   on two lines @rough */\nint __stdcall helper(int x)\n{\n    return sq(x);\n}\n",
+                              "/* tiny:0x10001020, other:0x10001120, a helper\n   on two lines */\nint __stdcall helper(int x)\n{\n    return sq(x);\n}\n",
                               "/* unlinked, dropped by /OPT:REF */\nvoid unused(void)\n{\n}\n",
                               "/* a description, no address */\nvoid g(void)\n{\n}\n",
                               "void h(void)\n{\n}\n"]);
@@ -620,7 +620,6 @@ mod tests {
         let open = fns["NetOpen"];
         assert_eq!((open.0 .4.clone(), open.0 .2.as_str()), (vec![(None, 0x10001000)], "net"));
         assert_eq!((open.1 .0, open.0 .1, open.1 .2), (13, 14, 17));
-        // an old @deep tag is no part of the description
         assert_eq!(open.0 .6.as_str(), "opens the socket");
         let helper = fns["helper"];
         assert_eq!(helper.0 .4, vec![(Some("tiny".to_string()), 0x10001020), (Some("other".to_string()), 0x10001120)]);

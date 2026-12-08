@@ -67,16 +67,14 @@ dcp self install      # later: rebuild this checkout and replace the installed d
 ```
 dcp init mygame "C:/Games/Game/Game.exe"   # a git repository around the binary; [build] dir = "build-cmake"
 cd mygame
-dcp setup                                   # runs every rule, the analyzer's export, prints the open obligations
+dcp setup                                   # runs every rule and the analyzer's export, prints the report
 dcp toolchain                               # the Rich header's compiler and linker builds, the installs found
 dcp progress                                # how far the project is
 ```
 
 The build is the project's own: write it (CMake + Ninja, or a build.ninja by hand) so that it compiles the sources
 with the VC6 the Rich header names and links the image, and so that it builds without dcp. Its compiler, flags,
-libraries, resources, link options and link order are its definition; dcp reads them (see The client's build). The
-one decision dcp asks for is the analyzer, an obligation (a finding of the category `obligation` with its evidence),
-made with a reason: `dcp analyzer declare --why "..."`.
+libraries, resources, link options and link order are its definition; dcp reads them (see The client's build).
 
 Then the work is layout (`dcp layout units`, `dcp unit new`, `dcp draft ADDR`) and matching (`dcp build`,
 `dcp grade`, `dcp asmdiff NAME`, `dcp try`), with `dcp check` as the gate before each commit. `dcp <command> -h`
@@ -113,9 +111,6 @@ dcp progress --units                               # the totals, and one row per
 dcp journal add NAME "the loop is a do/while; the frame still differs" --attempt
 dcp journal list NAME
 ```
-
-A project made with an earlier dcp moves its `@deep` / `@hard` / `@stuck` notes and `ledger/attempts.tsv` into
-the journal with `dcp migrate journal`.
 
 ## Configuration
 
@@ -234,7 +229,7 @@ single `[target]` table becomes the first of the list and stays the default targ
 image (`output`).
 
 - `dcp --target NAME <command>` works on that target; without it a command works on the default one. `dcp toolchain`,
-  `dcp check` and `dcp promote` cover every target; `setup`, `build`, `report`, `link`, `lint` and `progress` take
+  `dcp check` and `dcp promote` cover every target; `setup`, `build`, `link`, `lint` and `progress` take
   `--all-targets`.
 - Each target has its own store (`build/<name>.sqlite`) and its own grades (the ledgers' first column).
 - An address of another target than the default one carries its name, in the sources and in `decl/*.dcl`:

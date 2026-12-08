@@ -306,7 +306,6 @@ impl<'a> Engine<'a> {
             needed: needed.iter().map(|s| s.to_string()).collect(), root: self.project.root.to_string_lossy().into_owned(),
             image: self.project.target.path.clone(),
             fill_forms: crate::toolchain::Vc6.fill_forms().iter().map(|f| f.to_vec()).collect(),
-            record: true,
             shortcuts: std::env::var_os("DCP_NO_SHORTCUTS").is_none_or(|v| v.is_empty()), inputs,
         };
         let (nf, nc, out, ms_run, ms_rec) = run_native(r, &ctx)?;
