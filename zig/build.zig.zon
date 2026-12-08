@@ -1,0 +1,17 @@
+.{
+    .name = .dcp,
+    .version = "0.0.1",
+    .dependencies = .{
+        .zycore = .{
+            .url = "https://github.com/zyantific/zycore-c/archive/0b2432ced0884fd152b471d97ecf0258ff4d859f.tar.gz",
+            .hash = "N-V-__8AAJe4BwDhgLhC22C6rNfZwfc46h_dlfe00b4_w3dQ",
+        },
+        .zydis = .{
+            .url = "https://github.com/zyantific/zydis/archive/refs/tags/v4.1.1.zip",
+            .hash = "N-V-__8AAKgW3QDuuo3bQOsyd1bEB-SJeiAdlsLEi4rEg8QX",
+        },
+    },
+    .minimum_zig_version = "0.18.0-dev.1385+f20d3fbca",
+    .fingerprint = 0xae4af3b64df60160,
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}
