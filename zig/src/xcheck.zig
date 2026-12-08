@@ -7,11 +7,21 @@
 //! - every base-relocation site in that range against the decoded instructions: each one is the start of a
 //!   displacement or immediate field;
 //! - the first few of our compiled functions (`dcp disasm --ours`) decoded from our object: text and relocations.
+//! And the project's mapping inputs (dcp's own files in the system temp, nothing written to the project):
+//! - every function's address comment (address, name, file, line) with `dcp functions --json`, every name the
+//!   sources give an address with the Rust dcp's store (its `src:` name claims, read with Python's sqlite3);
+//! - the /MAP: each symbol of our objects at its section's address in the image, each function of the address
+//!   comments a function symbol of the map at that address with that name;
+//! - a replay of a unit's compile, unchanged and with its text pinned: the build's object.
 
 const std = @import("std");
 const pe = @import("pe.zig");
 const coff = @import("coff.zig");
 const dis = @import("dis.zig");
+const config = @import("config.zig");
+const client = @import("client.zig");
+const map = @import("map.zig");
+const addrs = @import("addrs.zig");
 
 const gpa = std.testing.allocator;
 const io = std.testing.io;
@@ -307,4 +317,129 @@ fn checkOurs(e: Env, target: []const u8, fname: []const u8) !bool {
     }
     try std.testing.expectEqual(code.len, off);
     return true;
+}
+
+test "cross-check the mapping inputs against the Rust dcp" {
+    const e = env() orelse return error.SkipZigTest;
+    defer gpa.free(e.root);
+    defer gpa.free(e.dcp);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var msg: []const u8 = "";
+    const p = try config.load(arena, io, e.root, &msg);
+    const tmp = std.testing.environ.getAlloc(arena, "TEMP") catch "C:/Windows/Temp";
+    const work = try std.fmt.allocPrint(arena, "{s}/dcp-xcheck", .{tmp});
+    var timing: client.Timing = .{};
+    const targets = try client.model(arena, io, p, work, &timing, &msg);
+    const views = try arena.alloc(addrs.TargetView, p.targets.len);
+    for (p.targets, targets, views) |pt, t, *v| {
+        const units = try arena.alloc([]const u8, t.units.len);
+        for (t.units, units) |u, *x| x.* = u.file;
+        v.* = .{ .name = pt.name, .defines = t.defines, .units = units };
+    }
+    const per = try addrs.resolve(arena, try addrs.readSources(arena, io, p.root), views);
+    for (p.targets, targets, per) |pt, t, es| {
+        // the functions (`dcp functions` gives the comment's line)
+        const out = try rust(e, &.{ "--target", pt.name, "functions", "--json" });
+        defer gpa.free(out);
+        var funcs: std.StringHashMapUnmanaged(void) = .empty;
+        var lines = std.mem.tokenizeScalar(u8, out, '\n');
+        while (lines.next()) |line| {
+            const F = struct { addr: u32, name: []const u8, file: []const u8, line: u32 };
+            const f = try std.json.parseFromSliceLeaky(F, arena, line, .{ .ignore_unknown_fields = true });
+            try funcs.put(arena, try std.fmt.allocPrint(arena, "{x} {s} {s}:{d}", .{ f.addr, f.name, f.file, f.line }), {});
+        }
+        var nf: usize = 0;
+        for (es) |x| if (x.kind == .function) {
+            nf += 1;
+            const k = try std.fmt.allocPrint(arena, "{x} {s} {s}:{d}", .{ x.addr, x.name, x.file, x.comment }); // its line: the comment's
+            if (!funcs.contains(k)) std.debug.print("{s}: ours only: {s}\n", .{ pt.name, k });
+            try std.testing.expect(funcs.contains(k));
+        };
+        try std.testing.expectEqual(funcs.count(), nf);
+
+        // the names and the definitions (with the definition's line): the Rust dcp's store (`functions` above
+        // refreshed it)
+        const script =
+            \\import sqlite3, json, sys
+            \\c = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)
+            \\q = "select lo, kind, value from claim where by like 'src:%' and kind in ('name', 'source')"
+            \\out = set()
+            \\for lo, k, v in c.execute(q):
+            \\    v = json.loads(v)
+            \\    out.add('%x %s' % (lo, v['name']) if k == 'name' else '%x %s %s %s:%d' % (lo, v['symbol'], v['what'], v['file'], v['line']))
+            \\print('\n'.join(sorted(out)))
+        ;
+        const store = try std.fmt.allocPrint(arena, "{s}/build/{s}.sqlite", .{ p.root, pt.name });
+        const py = try std.process.run(arena, io, .{ .argv = &.{ "python", "-I", "-c", script, store } });
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        for (es) |x| {
+            if (x.kind == .removed) continue;
+            try names.put(arena, try std.fmt.allocPrint(arena, "{x} {s}", .{ x.addr, x.name }), {});
+            if (x.kind == .function or x.kind == .data) {
+                const what = if (x.kind == .function) "func" else "data";
+                try names.put(arena, try std.fmt.allocPrint(arena, "{x} {s} {s} {s}:{d}", .{ x.addr, x.name, what, x.file, x.line }), {});
+            }
+        }
+        var nr: usize = 0;
+        lines = std.mem.tokenizeScalar(u8, py.stdout, '\n');
+        while (lines.next()) |line| {
+            const l = std.mem.trimEnd(u8, line, "\r");
+            if (!names.contains(l)) std.debug.print("{s}: the Rust dcp's only: {s}\n", .{ pt.name, l });
+            try std.testing.expect(names.contains(l));
+            nr += 1;
+        }
+        try std.testing.expect(nr > 0);
+        try std.testing.expectEqual(nr, names.count());
+
+        // the map against the image and the address comments
+        const img = try pe.Image.parse(try std.Io.Dir.cwd().readFileAlloc(io, t.image, arena, .unlimited));
+        const map_path = try client.mapFile(arena, io, pt.name, t, work, &msg);
+        const m = try map.parse(arena, try std.Io.Dir.cwd().readFileAlloc(io, map_path, arena, .unlimited));
+        try std.testing.expectEqual(img.base, m.base);
+        try std.testing.expectEqual(img.entry, img.section(m.entry.?.section - 1).va + m.entry.?.offset);
+        var ours: usize = 0;
+        for (m.symbols) |sym| if (sym.ours() and sym.section > 0) {
+            try std.testing.expectEqual(img.section(sym.section - 1).va + sym.offset, sym.va);
+            ours += 1;
+        };
+        var mapped: usize = 0;
+        for (es) |x| if (x.kind == .function) {
+            var it = m.at(x.addr);
+            const hit = while (it.next()) |sym| {
+                if (sym.function and std.mem.eql(u8, map.undecorate(sym.name), x.name)) break true;
+            } else false;
+            if (!hit) std.debug.print("{s}: 0x{x} {s}: no such function in the map\n", .{ pt.name, x.addr, x.name });
+            try std.testing.expect(hit);
+            mapped += 1;
+        };
+
+        // the link replayed with /MAP into our directory: the build's image, the build's map's symbols
+        const l = try client.replayLink(arena, io, t, try std.fmt.allocPrint(arena, "{s}/link-x/{s}", .{ work, pt.name }));
+        if (!l.ok) std.debug.print("{s}: the replayed link failed:\n{s}\n", .{ pt.name, l.log });
+        try std.testing.expect(l.ok);
+        const image = try std.Io.Dir.cwd().readFileAlloc(io, l.image, arena, .unlimited);
+        try std.testing.expect(std.mem.eql(u8, image, img.data));
+        const m2 = try map.parse(arena, try std.Io.Dir.cwd().readFileAlloc(io, l.map, arena, .unlimited));
+        try std.testing.expectEqual(m.symbols.len, m2.symbols.len);
+        for (m.symbols, m2.symbols) |a, b| {
+            try std.testing.expectEqualStrings(a.name, b.name);
+            try std.testing.expectEqual(a.va, b.va);
+        }
+
+        // a replay of the first unit: unchanged, then with its own text pinned
+        const u = t.units[0];
+        const built = try std.Io.Dir.cwd().readFileAlloc(io, u.object, arena, .unlimited);
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, u.source, arena, .unlimited);
+        for ([_]?[]const u8{ null, text }) |x| {
+            const r = try client.replayCompile(arena, io, u, x, try std.fmt.allocPrint(arena, "{s}/replay/{s}", .{ work, pt.name }));
+            try std.testing.expect(r.ok);
+            const obj = try std.Io.Dir.cwd().readFileAlloc(io, r.object, arena, .unlimited);
+            try std.testing.expect(client.sameObject(obj, built, x != null));
+        }
+        std.debug.print("xcheck {s}: {d} functions and {d} names and definitions as the Rust dcp's; map: {d} symbols of our objects " ++
+            "at their image addresses, {d} functions at their comments' addresses; replay of {s} unchanged and " ++
+            "pinned: the build's object\n", .{ pt.name, nf, nr, ours, mapped, u.file });
+    }
 }
