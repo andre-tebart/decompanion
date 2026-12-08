@@ -667,24 +667,27 @@ pub fn s_thunk(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
     let packed = size < tc.function_alignment() as i64;
     let syms = facts(ctx, db, "symbol")?;
     let slots: HashMap<i64, String> = syms.iter().filter(|f| f.s("skind") == Some("iat")).map(|f| (f.lo, f.s("name").unwrap_or("").to_string())).collect();
+    // the import's name in φ (Import::known_label: a Winsock ordinal by the name it stands for), as S.imports names the slot
+    let known: HashMap<i64, String> = img.imports().iter().map(|i| (i.slot as i64, i.known_label())).collect();
     let crt: Vec<(i64, i64)> = syms.iter().filter(|f| f.s("skind") == Some("func")).map(|f| (f.lo, f.hi)).collect();
     let first_lib = crt.iter().map(|c| c.0).min();
-    let mut cands: Vec<(i64, String)> = vec![];
+    let mut cands: Vec<(i64, i64, String)> = vec![];
     for s in img.sections.iter().filter(|s| s.holds_code()) {
         for (p, slot) in tc.import_stubs(img.section_data(s)) {
             let va = s.va as i64 + p as i64;
             if let Some(name) = slots.get(&(slot as i64)) {
                 if !crt.iter().any(|&(a, b)| a <= va && va < b) {
-                    cands.push((va, name.clone()));
+                    cands.push((va, slot as i64, name.clone()));
                 }
             }
         }
     }
     let at: HashSet<i64> = cands.iter().map(|c| c.0).collect();
-    for (va, name) in cands {
+    for (va, slot, name) in cands {
         if first_lib.is_some_and(|f| va >= f) || (packed && (at.contains(&(va - size)) || at.contains(&(va + size)))) {
             out.claim(va, va + size, "symbol", json!({"skind": "thunk", "name": name, "extent": "derived"}), DERIVED);
-            out.claim(va, va + 1, "name", json!({"name": format!("thunk:{name}"), "origin": "import"}), DERIVED);
+            let phi = known.get(&slot).cloned().unwrap_or_else(|| name.clone());
+            out.claim(va, va + 1, "name", json!({"name": format!("thunk:{phi}"), "origin": "import"}), DERIVED);
         }
     }
     Ok(())
@@ -856,6 +859,39 @@ mod tests {
         k.record("S.imports", &[], "");
         let (rows, _) = k.run("S.thunk", &["S.imports", "S.crt.code"], r#"{"toolchain": "vc6"}"#);
         assert!(rows.is_empty() && d > 0); // the dll holds no `jmp [slot]` stub
+    }
+
+    /// Import thunks packed back to back are named in φ by the import's name: a Winsock import by ordinal by the
+    /// name its ordinal stands for (server.dll calls ws2_32.lib's thunks directly: `call socket` is `call thunk`).
+    #[test]
+    fn thunks_by_the_import_name() {
+        let slot = BASE + DATA + 0x150;
+        let mut t = vec![0xccu8; 0x60];
+        for (at, s) in [(0x40usize, slot), (0x46, slot + 4)] {
+            t[at..at + 6].copy_from_slice(&[&[0xffu8, 0x25][..], &s.to_le_bytes()].concat());
+        }
+        let mut b = crate::pe::testpe::build_with(None, Some(&t));
+        let k32 = b.windows(13).position(|w| w == b"KERNEL32.dll\0").unwrap();
+        b[k32..k32 + 13].copy_from_slice(b"WS2_32.dll\0\0\0");
+        let k = Kit::new(&b);
+        k.record("S.imports", &[], "");
+        k.put("S.crt.code", &[]);
+        let (rows, _) = k.run("S.thunk", &["S.imports", "S.crt.code"], "");
+        let t0 = (BASE + TEXT) as i64;
+        let syms: Vec<(i64, String)> = of(&rows, "symbol").iter().map(|x| (x.0 - t0, x.2["name"].as_str().unwrap().to_string())).collect();
+        assert_eq!(syms, [(0x40, "WS2_32.dll!GetTickCount".to_string()), (0x46, "WS2_32.dll!#3".to_string())]);
+        let names: Vec<String> = of(&rows, "name").iter().map(|x| x.2["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names, ["thunk:WS2_32.dll!GetTickCount", "thunk:WS2_32.dll!closesocket"]);
+        // φ: the slot (S.imports) and the thunk under one C name
+        let (imports, _) = k.run("S.imports", &[], "");
+        let claims: Vec<std::rc::Rc<crate::store::Claim>> = of(&imports, "name").into_iter().chain(of(&rows, "name")).map(|(lo, hi, v)| {
+            let mut text = String::new();
+            crate::store::canon(&mut text, &v);
+            std::rc::Rc::new(crate::store::Claim { id: lo, rule: std::rc::Rc::from("T"), lo, hi, text, value: v, support: crate::store::DERIVED,
+                                                   by: String::new(), reason: None })
+        }).collect();
+        let phi = crate::phi::Phi::new(&claims, &[]);
+        assert_eq!(phi.of("closesocket").unwrap().keys().copied().collect::<Vec<_>>(), [t0 + 0x46, slot as i64 + 4]);
     }
 
     /// A text section of: 0x00 fopen (calls 0x20), 0x0e a GetTickCount caller, 0x20 openfile, 0x30 atoi (calls 0x40),

@@ -377,6 +377,12 @@ path = "{game}/server/server.dll"
   names all come from that target's view. Without `units` a target's units are the files `src/<unit>.c` holding a
   function or a datum with an address of it, in the order of their least function address: a single-target project,
   and the default target of most, needs no declaration.
+- The declared units are the target's object order for the layout checks too. L3 (the literals of a data section
+  follow the object order) judges a literal by the unit that defines it in the sources: a datum with an address that
+  holds it (`char fmt[] = "...";`), else the first unit in the order whose object holds the pooled literal (`??_C@`,
+  /Gf, implied by /O2: LINK keeps the first object's copy, even when only another unit's function references it),
+  else its first user's unit. A literal whose slot lies apart from its user's code is a unit at that slot that holds
+  it (a function /OPT:REF drops that uses the same string, or a datum), not an exception.
 - `dcp --target NAME link` notes the `units = [...]` line the image proposes (the units whose code or data the image
   holds, by the address comments, in its order, each with its evidence: `code` at its first function, `data` for a
   unit of data only), a declared unit the image shows no trace of, and a unit the image holds that the declaration

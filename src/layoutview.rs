@@ -107,7 +107,7 @@ impl View {
         out
     }
 
-    fn all_issues(&self, units: &[Unit], bounds: &[Boundary]) -> Vec<Issue> {
+    fn all_issues(&self, units: &[Unit], bounds: &[Boundary], lu: &layout::LitUnits) -> Vec<Issue> {
         let mut starts: HashSet<i64> = self.starts.keys().copied().collect();
         for f in &self.funcs {
             starts.insert(f.lo);
@@ -116,7 +116,7 @@ impl View {
         let mut fills: Vec<(i64, i64)> = self.syms.iter().filter(|f| f.s("skind") == Some("fill")).map(|f| (f.lo, f.hi)).collect();
         fills.sort();
         let funcs: Vec<(i64, i64)> = self.funcs.iter().map(|f| (f.lo, f.hi)).collect();
-        let mut out = layout::lit_issues(units, &self.lits);
+        let mut out = layout::lit_issues(units, &self.lits, lu);
         out.extend(layout::boundary_issues(bounds, &starts, &funcs, &fills, self.game.1));
         out.extend(layout::leak_issues(units, &self.leaks));
         out
@@ -186,8 +186,8 @@ impl View {
     }
 
     /// Evaluate a unit lo..hi named `name` against the current units: the units with the proposed boundaries added,
-    /// L3 / L4 / L7 / L8 on them, the issues the current state does not have.
-    pub(crate) fn proposal(&self, lo: i64, hi: Option<i64>, name: &str) -> Proposal {
+    /// L3 / L4 / L7 / L8 on them (L3 by `lu`: lit_units), the issues the current state does not have.
+    pub(crate) fn proposal(&self, lo: i64, hi: Option<i64>, name: &str, lu: &layout::LitUnits) -> Proposal {
         let (glo, ghi, _) = self.game;
         let srcs: Vec<layout::SrcFn> = self.src_facts.iter().filter(|f| f.s("what") == Some("func")).map(|f| {
             (f.lo, f.s("unit").unwrap_or("").to_string(), f.s("symbol").unwrap_or("").to_string(), f.by.clone())
@@ -195,7 +195,7 @@ impl View {
         let fstarts: Vec<i64> = self.funcs.iter().map(|f| f.lo).filter(|&a| glo <= a && a < ghi).collect();
         let (cur_units, cur_l7) = layout::compute_units(self.game, &self.bounds, &srcs, &fstarts);
         let mut cur = cur_l7;
-        cur.extend(self.all_issues(&cur_units, &self.bounds));
+        cur.extend(self.all_issues(&cur_units, &self.bounds, lu));
         let mut new_bounds = self.bounds.clone();
         new_bounds.push((lo, "start".into(), name.into(), "proposal".into(), None));
         let (mut units, mut l7) = layout::compute_units(self.game, &new_bounds, &srcs, &fstarts);
@@ -208,7 +208,7 @@ impl View {
             }
         }
         let mut hyp = l7;
-        hyp.extend(self.all_issues(&units, &new_bounds));
+        hyp.extend(self.all_issues(&units, &new_bounds, lu));
         let seen: HashSet<(&str, &str)> = cur.iter().map(|i| (i.0.as_str(), i.3.as_str())).collect();
         let new: Vec<Issue> = hyp.iter().filter(|i| !seen.contains(&(i.0.as_str(), i.3.as_str()))).cloned().collect();
         let end = units.iter().find(|u| u.tu == name).map(|u| u.hi).unwrap_or(hi.unwrap_or(lo + 1));
@@ -220,6 +220,19 @@ impl View {
         }).collect();
         Proposal { lo, end, lines, table, new }
     }
+}
+
+/// What L3 orders the literals by for a proposal, as L3.lit.order does: the target's declared units and the literals
+/// our sources define (layout::lit_owners; read when a proposal is checked, not when the view is made).
+pub(crate) fn lit_units(p: &crate::project::Project, v: &View) -> Result<layout::LitUnits> {
+    let order: Option<Vec<String>> = p.target.units.as_ref().map(|us| us.iter().map(|u| crate::project::unit_stem(u).to_string()).collect());
+    let db = p.store_path();
+    let root = p.root.to_string_lossy().into_owned();
+    let img = crate::image(&p.target.path)?;
+    let sources: Vec<Rc<Claim>> = v.src_facts.iter().filter(|f| &*f.rule == "L.src" && f.s("what") == Some("data")).cloned().collect();
+    let objects = with_db(&db, |c| Ok(crate::rules::objects(c)))??;
+    let owners = layout::lit_owners(&root, &objects, &img, &v.lits, &sources, &v.units, order.as_deref())?;
+    Ok(layout::LitUnits { order, owners })
 }
 
 /// One row of the unit table.

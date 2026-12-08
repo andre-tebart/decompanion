@@ -45,6 +45,7 @@ pub struct Inputs {
     pub linted: Vec<String>,
     pub units: HashMap<String, String>, // unit -> its text's hash today (M.lint)
     pub max_debt: i64,                  // the gate's bound on declared regressions ([gate] max_debt; M1.baseline)
+    pub unit_order: Option<Vec<String>>, // the target's declared `units` by name, its link order (None: not declared; L3)
 }
 
 #[cfg(test)]

@@ -1365,9 +1365,93 @@ fn issue_of(check: &str, lo: i64, hi: i64, message: String, a: &str, b: &str) ->
     (check.to_string(), lo, hi, message, a.to_string(), b.to_string())
 }
 
-/// L3 (B-LIT contradiction): in one data section the literals, in address order, have first users whose units
-/// never go backwards (a literal reached from a data section is skipped).
-pub fn lit_issues(units: &[Unit], lits: &[Lit]) -> Vec<Issue> {
+/// The unit of our sources that defines a literal (lit_owners): its name, how it holds it, the producer ("" for
+/// an object's literal: the unit's start boundary stands for it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LitOwner {
+    pub unit: String,
+    pub how: String,
+    pub by: String,
+}
+
+/// What L3 orders the literals by: the target's declared `units` (their names, in its link order; None without
+/// the declaration: the game units in address order) and the literals our sources define (by address).
+#[derive(Default)]
+pub struct LitUnits {
+    pub order: Option<Vec<String>>,
+    pub owners: HashMap<i64, LitOwner>,
+}
+
+impl LitUnits {
+    /// A unit's place in the object order: in the declared units, else among the game units by address.
+    fn rank(&self, units: &[Unit], tu: &str) -> Option<usize> {
+        match &self.order {
+            Some(o) => o.iter().position(|u| u == tu),
+            None => units.iter().position(|u| u.tu == tu),
+        }
+    }
+}
+
+/// The literals our sources define, by the unit that defines them (L3 judges a literal by it, not by its first
+/// user): a datum with an address whose extent holds the literal (`char fmt[] = "...";` in the unit at that slot),
+/// else the first unit in the object order whose object holds a string literal COMDAT (`??_C@`, /Gf, which /O1 and
+/// /O2 imply) of the literal's bytes: LINK keeps one copy of a pooled literal, the first object's in the link
+/// order, even when the function that uses it there is dropped (/OPT:REF) and another unit's function references
+/// it. A literal of neither (no object yet, or a literal without /Gf: each object its own copy) is its first
+/// user's.
+pub fn lit_owners(root: &str, objects: &HashMap<String, (String, bool)>, img: &crate::pe::Image, lits: &[Lit], sources: &[std::rc::Rc<Claim>], units: &[Unit],
+                  order: Option<&[String]>) -> Result<HashMap<i64, LitOwner>> {
+    let lu = LitUnits { order: order.map(|o| o.to_vec()), owners: HashMap::new() };
+    let mut out = HashMap::new();
+    let mut data: Vec<(i64, i64, &std::rc::Rc<Claim>)> = sources.iter().filter(|f| f.s("what") == Some("data")).map(|f| {
+        (f.lo, f.lo + f.value.get("size").and_then(|v| v.as_i64()).unwrap_or(0).max(1), f)
+    }).collect();
+    data.sort_by_key(|d| (d.0, d.1));
+    // the objects' string literal COMDATs, the bytes -> the first unit in the order holding them
+    let mut objs: Vec<(usize, String, String)> = objects.iter().filter(|(_, (h, ok))| *ok && !h.is_empty())
+        .filter_map(|(u, (h, _))| lu.rank(units, u).map(|r| (r, u.clone(), h.clone()))).collect();
+    objs.sort();
+    let mut comdat: HashMap<Vec<u8>, String> = HashMap::new();
+    for (_, unit, h) in objs {
+        let Some(o) = crate::object_if(&format!("{root}/build/obj/{h}.obj"))? else { continue };
+        for s in o.0.symbols.iter().filter(|s| s.constant() == Some("string") && s.secnum > 0) {
+            let Some(d) = o.0.sections.get(s.secnum as usize).and_then(|x| x.data.as_ref()) else { continue };
+            if let Some(b) = d.get(s.value as usize..) {
+                comdat.entry(b.to_vec()).or_insert_with(|| unit.clone());
+            }
+        }
+    }
+    for l in lits {
+        let i = data.partition_point(|d| d.0 <= l.lo);
+        if let Some((_, hi, f)) = data[..i].iter().rev().find(|d| l.lo < d.1) {
+            if l.hi <= *hi || f.value.get("size").is_none() {
+                out.insert(l.lo, LitOwner { unit: f.s("unit").unwrap_or("").to_string(), how: format!("its datum {}", f.s("symbol").unwrap_or("")),
+                                            by: f.by.clone() });
+                continue;
+            }
+        }
+        if let Some(u) = comdat.get(&img.read(l.lo as u32, (l.hi - l.lo) as usize)) {
+            out.insert(l.lo, LitOwner { unit: u.clone(), how: "its object's literal, the first in the link order".into(), by: String::new() });
+        }
+    }
+    Ok(out)
+}
+
+/// L3 (B-LIT contradiction): in one data section the literals, in address order, belong to units that never go
+/// backwards in the object order (a literal reached from a data section is skipped). A literal belongs to the unit
+/// our sources define it in (LitUnits.owners), else to its first user's; the order is the declared units', else the
+/// game units' by address.
+pub fn lit_issues(units: &[Unit], lits: &[Lit], lu: &LitUnits) -> Vec<Issue> {
+    // (rank, the unit described, its producer); `later`: the described unit is the later one
+    let place = |l: &Lit, later: bool| -> Option<(usize, String, String)> {
+        let the = if later { "the later unit" } else { "unit" };
+        if let Some(o) = lu.owners.get(&l.lo) {
+            let by = if o.by.is_empty() { units.iter().find(|u| u.tu == o.unit).map(|u| u.start_by.clone()).unwrap_or_default() } else { o.by.clone() };
+            return Some((lu.rank(units, &o.unit)?, format!("defined in {the} {} ({})", o.unit, o.how), by));
+        }
+        let i = unit_at(units, l.first)?;
+        Some((lu.rank(units, &units[i].tu)?, format!("first used by {:#x} in {the} {}", l.first, units[i].tu), units[i].start_by.clone()))
+    };
     let mut out = vec![];
     // section -> the literals no data section reaches, in first-seen order of the sections
     let mut by_sec: Vec<(String, Vec<&Lit>)> = vec![];
@@ -1382,12 +1466,12 @@ pub fn lit_issues(units: &[Unit], lits: &[Lit]) -> Vec<Issue> {
         let mut top: Option<(usize, &Lit)> = None;
         let mut reported: HashSet<(usize, usize)> = HashSet::new();
         for l in ls {
-            let Some(i) = unit_at(units, l.first) else { continue };
+            let Some((i, what, by)) = place(l, false) else { continue };
             if let Some((t, tl)) = top {
                 if i < t && reported.insert((i, t)) {
-                    out.push(issue_of("L3", l.lo, l.hi,
-                                      format!("literal at {:#x} ({sec}) is first used by {:#x} in unit {}, but the earlier literal at {:#x} is first used by {:#x} in the later unit {}",
-                                              l.lo, l.first, units[i].tu, tl.lo, tl.first, units[t].tu), &units[i].start_by, &units[t].start_by));
+                    let (_, twhat, tby) = place(tl, true).unwrap();
+                    out.push(issue_of("L3", l.lo, l.hi, format!("literal at {:#x} ({sec}) is {what}, but the earlier literal at {:#x} is {twhat}", l.lo, tl.lo),
+                                      &by, &tby));
                 }
             }
             if top.is_none_or(|(t, _)| i > t) {
@@ -1438,7 +1522,11 @@ fn emit(out: &mut Out, issues: Vec<Issue>) {
 pub fn l3_lit_order(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
     let units = game_units(&store::claims(db, &ctx.db, "unit", &ctx.needed, |_| true).map_err(err)?);
     let ev = store::claims(db, &ctx.db, "evidence", &ctx.needed, |f| f.s("ekind") == Some("lit")).map_err(err)?;
-    emit(out, lit_issues(&units, &lits_of(&ev)));
+    let lits = lits_of(&ev);
+    let sources = store::claims(db, &ctx.db, "source", &ctx.needed, |f| &*f.rule == "L.src" && f.s("what") == Some("data")).map_err(err)?;
+    let order = ctx.inputs.unit_order.as_deref();
+    let owners = lit_owners(&ctx.root, &crate::rules::objects(db)?, &*image(&ctx.image)?, &lits, &sources, &units, order)?;
+    emit(out, lit_issues(&units, &lits, &LitUnits { order: order.map(|o| o.to_vec()), owners }));
     Ok(())
 }
 
@@ -1735,15 +1823,50 @@ mod tests_pure {
         let units = [u("a", 0x1000, 0x1100, "decl:a", "x"), u("b", 0x1100, 0x1200, "decl:b", "x")];
         let lit = |lo: i64, first: i64, data_refs: i64| Lit { lo, hi: lo + 4, first, section: ".data".into(), data_refs };
         let ok = vec![lit(0x2000, 0x1000, 0), lit(0x2004, 0x1150, 0)];
-        assert!(lit_issues(&units, &ok).is_empty());
+        let none = LitUnits::default();
+        assert!(lit_issues(&units, &ok, &none).is_empty());
         let mut bad = ok.clone();
         bad.push(lit(0x2008, 0x1010, 0));
-        let issues = lit_issues(&units, &bad);
+        let issues = lit_issues(&units, &bad, &none);
         assert_eq!(issues.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["L3"]);
-        assert!(issues[0].3.contains("unit a"), "{}", issues[0].3);
+        assert_eq!(issues[0].3, "literal at 0x2008 (.data) is first used by 0x1010 in unit a, but the earlier literal at 0x2004 is first used by 0x1150 in the later unit b");
         let mut table = ok.clone();
         table.push(lit(0x2008, 0x1010, 2)); // reached from data: no evidence
-        assert!(lit_issues(&units, &table).is_empty());
+        assert!(lit_issues(&units, &table, &none).is_empty());
+        // server.dll: net's literal between mem's and trees' while net's code follows trees. Judged by its first user
+        // it goes back; defined by a unit at that slot (a datum of its, or its object's pooled literal) it does not
+        let units = [u("mem", 0x1000, 0x1100, "decl:mem", "x"), u("trees", 0x1100, 0x1200, "decl:trees", "x"), u("net", 0x1200, 0x1300, "decl:net", "x")];
+        let lits = vec![lit(0x2000, 0x1000, 0), lit(0x2004, 0x1200, 0), lit(0x2008, 0x1100, 0)];
+        assert_eq!(lit_issues(&units, &lits, &none).len(), 1);
+        let owner = |unit: &str| LitOwner { unit: unit.into(), how: "its object's literal, the first in the link order".into(), by: String::new() };
+        let declared = |o: &[&str], owners: Vec<(i64, LitOwner)>| LitUnits { order: Some(o.iter().map(|s| s.to_string()).collect()), owners: owners.into_iter().collect() };
+        let neterr = declared(&["mem", "neterr", "trees", "net"], vec![(0x2004, owner("neterr"))]);
+        assert!(lit_issues(&units, &lits, &neterr).is_empty());
+        // the owner placed after trees in the declared order: the literal goes back
+        let late = declared(&["mem", "trees", "net"], vec![(0x2004, owner("net"))]);
+        let issues = lit_issues(&units, &lits, &late);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].3, "literal at 0x2008 (.data) is first used by 0x1100 in unit trees, but the earlier literal at 0x2004 is defined in the later unit net (its object's literal, the first in the link order)");
+        assert_eq!((issues[0].4.as_str(), issues[0].5.as_str()), ("decl:trees", "decl:net"));
+        // lit_owners: a datum of ours whose extent holds the literal defines it (a literal crossing its end does not);
+        // without objects nothing else does
+        use crate::pe::testpe::{build, BASE, DATA};
+        let img = crate::pe::Image::parse(build(None)).unwrap();
+        let d = (BASE + DATA) as i64;
+        let datum = |lo: i64, size: i64, unit: &str, name: &str| {
+            let v = serde_json::json!({"what": "data", "unit": unit, "symbol": name, "size": size});
+            std::rc::Rc::new(Claim { id: lo, rule: std::rc::Rc::from("L.src"), lo, hi: lo + 1, text: String::new(), value: v, support: DECLARED,
+                                     by: format!("src:src/{unit}.c:1"), reason: None })
+        };
+        let at = |lo: i64, hi: i64| Lit { lo, hi, first: 0x1200, section: ".data".into(), data_refs: 0 };
+        let owners = lit_owners("", &HashMap::new(), &img, &[at(d + 0x10, d + 0x21), at(d + 0x30, d + 0x36)],
+                                &[datum(d + 0x8, 0x20, "neterr", "net_UnknownFmt"), datum(d + 0x30, 4, "x", "x_Short")], &units, None).unwrap();
+        assert_eq!(owners.into_iter().collect::<Vec<_>>(), [(d + 0x10, LitOwner { unit: "neterr".into(), how: "its datum net_UnknownFmt".into(),
+                                                                                    by: "src:src/neterr.c:1".into() })]);
+        // the declared order, not the code's: trees declared before mem
+        let swapped = declared(&["trees", "mem", "net"], vec![]);
+        assert!(lit_issues(&units, &[lit(0x2000, 0x1100, 0), lit(0x2004, 0x1000, 0)], &swapped).is_empty());
+        assert_eq!(lit_issues(&units, &[lit(0x2000, 0x1000, 0), lit(0x2004, 0x1100, 0)], &swapped).len(), 1);
     }
 
     #[test]

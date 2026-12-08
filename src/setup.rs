@@ -69,7 +69,7 @@ pub fn s_imports(ctx: &Ctx, _db: &Connection, out: &mut Out) -> Result<()> {
     for imp in img.imports() {
         let (lo, hi, label) = (imp.slot as i64, imp.slot as i64 + 4, imp.label());
         out.claim(lo, hi, "symbol", json!({"skind": "iat", "name": label, "extent": "observed"}), OBSERVED);
-        out.claim(lo, hi, "name", json!({"name": label, "origin": "import"}), OBSERVED);
+        out.claim(lo, hi, "name", json!({"name": imp.known_label(), "origin": "import"}), OBSERVED);
     }
     Ok(())
 }
@@ -168,6 +168,9 @@ pub fn c_overlap(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
             if (g.lo, g.hi, gk, g.value.get("skind")) == (f.lo, f.hi, fk, f.value.get("skind")) {
                 continue;
             }
+            if initialiser(g, f) || initialiser(f, g) {
+                continue;
+            }
             if g.lo < f.hi && f.lo < g.hi {
                 out.finding2(severity_of(f.support, g.support), "C.overlap", f.lo.max(g.lo), f.hi.min(g.hi),
                               format!("{gk} {} {:#x}..{:#x} overlaps {fk} {} {:#x}..{:#x}", label(g), g.lo, g.hi, label(f), f.lo, f.hi), &g.by, &f.by);
@@ -176,6 +179,13 @@ pub fn c_overlap(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
         active.push(item);
     }
     Ok(())
+}
+
+/// A string inside a datum: the string S.strings finds where a pointer points lies wholly inside a global of ours
+/// (`char path[0x104] = "...";`, a struct whose field is a char array): the datum's initialiser, its own bytes, not a
+/// second object. A string that crosses the datum's end is still two objects claiming one byte.
+fn initialiser(datum: &Claim, s: &Claim) -> bool {
+    s.s("skind") == Some("string") && matches!(datum.s("skind"), Some("global") | Some("crt.data")) && datum.lo <= s.lo && s.hi <= datum.hi
 }
 
 /// C.ref.target: a direct call whose target lies strictly inside a function contradicts it.
@@ -415,6 +425,20 @@ mod tests {
         // the same interval and kind of symbol is no contradiction; open facts are not counted
         assert_eq!(c.iter().map(|x| (x.severity.as_str(), x.lo - t, x.hi - t)).collect::<Vec<_>>(), [("bug", 8, 0x10)]);
         assert_eq!(c[0].message, format!("symbol func {:#x}..{:#x} overlaps symbol func {:#x}..{:#x}", t, t + 0x10, t + 8, t + 0x18));
+        // a string inside an initialised datum of ours is the datum's bytes, whatever the datum's layout: the server's
+        // (gildegold eaa88490) char err_Names[3][32] at 0x10026050 (S.strings reads the first row), char
+        // srv_GamePath[0x104] at 0x10027ad8 (a string shorter than the array), GVAVATAR gv_Avatars[0x20] at 0x10028308
+        // (the dword 0x6d56656e reads "neVm" and runs into the char field "Maven": "neVmMaven", no object of the
+        // source) and a string inside it, not at its start; one crossing a datum's end overlaps it
+        let d = (BASE + DATA) as i64;
+        let glob = |lo: i64, hi: i64| (lo, hi, "symbol", json!({"skind": "global"}), crate::store::REPRODUCED);
+        let string = |lo: i64, hi: i64| (lo, hi, "symbol", json!({"skind": "string"}), crate::store::DERIVED);
+        k.put("D", &[glob(d, d + 0x60), string(d, d + 0xd),                                   // err_Names
+                     glob(d + 0x100, d + 0x204), string(d + 0x100, d + 0x11e),                // srv_GamePath
+                     glob(d + 0x300, d + 0x300 + 0x1e80), string(d + 0x300, d + 0x30a), string(d + 0x3f4, d + 0x3ff), // gv_Avatars
+                     glob(d + 0x2200, d + 0x2210), string(d + 0x2208, d + 0x2218)]);         // crosses the end
+        let (_, c) = k.run("C.overlap", &["D"], "");
+        assert_eq!(c.iter().map(|x| (x.lo - d, x.hi - d)).collect::<Vec<_>>(), [(0x2208, 0x2210)]);
         k.put("S.thunk", &[]);
         let (_, c) = k.run("C.ref.target", &["A", "B"], "");
         assert_eq!(c.iter().map(|x| (x.severity.as_str(), x.lo - t)).collect::<Vec<_>>(), [("error", 0x24)]);

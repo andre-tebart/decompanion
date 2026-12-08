@@ -193,9 +193,9 @@ pub struct RuleDef {
 
 pub static RULES: &[RuleDef] = &[
     RuleDef {
-        id: "C.overlap", version: "2", max_support: REPRODUCED, phase: "C", loader: false,
+        id: "C.overlap", version: "3", max_support: REPRODUCED, phase: "C", loader: false,
         needs: &["kind:symbol", "kind:region"], outputs: &[], inputs: &[],
-        doc: "Two symbol or region facts that overlap contradict each other (every byte has one owner). Severity\nfrom the two levels: proven against proven is a bug in a rule. Overlaps with an open fact are not\nreported (open is replaced, not contradicted), nor two facts that say the same thing (one interval, one\nsymbol kind: a declaration the walk confirms).",
+        doc: "Two symbol or region facts that overlap contradict each other (every byte has one owner). Severity\nfrom the two levels: proven against proven is a bug in a rule. Overlaps with an open fact are not\nreported (open is replaced, not contradicted), nor two facts that say the same thing (one interval, one\nsymbol kind: a declaration the walk confirms), nor a string\nthat lies wholly inside a global (`char path[0x104] = \"...\";`: the datum's initialiser, its own bytes; a\nstring that crosses the datum's end still overlaps it).",
     },
     RuleDef {
         id: "C.ref.target", version: "1", max_support: REPRODUCED, phase: "C", loader: false,
@@ -345,9 +345,9 @@ but no addressed function: no unit, still compiled so its build shows why), L16 
         doc: "L1: the address of a sourced function is the start of a function: the start of a walked or placed\nfunction, or a byte of unknown code (an undrafted start the walk did not find). Strictly inside a function\n(not one of its inner labels), inside fill, an import thunk or a table it is an error: the walk crosses\nthe source's start, one of the two is wrong. Native:\nnative/dcp_core/src/layout.rs.",
     },
     RuleDef {
-        id: "L3.lit.order", version: "1", max_support: DERIVED, phase: "L3", loader: false,
-        needs: &["L.analyze", "L.unit.extent"], outputs: &[], inputs: &[],
-        doc: "L3, B-LIT contradiction: in each data section, the units of the literals'\nfirst users never go backwards in address order.",
+        id: "L3.lit.order", version: "2", max_support: DERIVED, phase: "L3", loader: false,
+        needs: &["L.analyze", "L.unit.extent", "L.src"], outputs: &[], inputs: &["objects", "targets"],
+        doc: "L3, B-LIT contradiction: in each data section, the units the literals belong to never go backwards in\nthe object order, in address order of the literals. A literal belongs to the unit that defines it in our\nsources: a datum with an address whose extent holds it, else the first unit in the object order whose\nobject holds a string literal COMDAT of its bytes (`??_C@`, /Gf, implied by /O1 and /O2: LINK keeps the\nfirst object's copy of a pooled literal, even when only another unit's function references it); else\n(no object yet, or no /Gf) the unit of its first user. The object order is the target's declared\n`units`, else the game units' address order.",
     },
     RuleDef {
         id: "L4.boundary", version: "1", max_support: REPRODUCED, phase: "L4", loader: false,
@@ -445,9 +445,9 @@ but no addressed function: no unit, still compiled so its build shows why), L16 
         doc: "The directories of the image format that are byte ranges of their own inside a section\n(Image.directory_regions; PE32: base relocations, resources, debug, TLS, load config, bound and delay\nimports, the COM descriptor, as pe.<directory>). Import and export tables are walked by S.imports /\nS.exports, which know their exact extents.",
     },
     RuleDef {
-        id: "S.imports", version: "1", max_support: OBSERVED, phase: "S", loader: false,
+        id: "S.imports", version: "2", max_support: OBSERVED, phase: "S", loader: false,
         needs: &[], outputs: &["region", "symbol", "name"], inputs: &[],
-        doc: "The import machinery as regions (Image.import_regions; PE32: descriptors pe.import_desc, lookup tables\npe.ilt, hint/name strings and DLL names pe.names, the terminating zero slot of each address table\npe.iat), and one `iat` symbol per address-table slot (an address wide), named DLL!symbol (or\nDLL!#ordinal).",
+        doc: "The import machinery as regions (Image.import_regions; PE32: descriptors pe.import_desc, lookup tables\npe.ilt, hint/name strings and DLL names pe.names, the terminating zero slot of each address table\npe.iat), and one `iat` symbol per address-table slot (an address wide), named DLL!symbol (or\nDLL!#ordinal). The slot's name in φ is the import's: DLL!symbol, for an import by ordinal of a Winsock\nDLL the name the ordinal stands for (WS2_32.dll!#23 is socket), else DLL!#ordinal.",
     },
     RuleDef {
         id: "S.exports", version: "1", max_support: OBSERVED, phase: "S", loader: false,
@@ -490,9 +490,9 @@ but no addressed function: no unit, still compiled so its build shows why), L16 
         doc: "A data section of a placed library member sits where that member's own absolute relocations into it\npoint (COFF: DIR32): the address a placed code site resolves to (Reloc.resolve) minus the referenced\nsymbol's offset in its section is the section's base. Every site must give the same base (else a\nconflict and nothing is placed); the placed section owns [base, base + size) as a `crt.data` symbol named\nby its first named symbol (external or file-static), and every named symbol is a name.",
     },
     RuleDef {
-        id: "S.thunk", version: "2", max_support: DERIVED, phase: "S", loader: false,
+        id: "S.thunk", version: "3", max_support: DERIVED, phase: "S", loader: false,
         needs: &["S.imports", "S.crt.code"], outputs: &["symbol", "name"], inputs: &[],
-        doc: "An import stub of the toolchain (Vc6::import_stubs; VC6 / LINK: `FF 25 <slot>`, 6 bytes, `jmp dword\nptr [slot]`) whose slot is an import address-table slot, in a code section, outside every placed library\nsection, is a candidate. The same bytes are what the compiler emits for `return f(...)` when f is a\ndllimport function (VC6 does), as the last instruction of a function or as a whole function, so a\ncandidate is an import thunk (named after the slot) only where the linker's layout makes it a library\ncontribution (Toolchain.stub_placement; VC6 / LINK: library contributions follow the objects of the\ncommand line, the stubs of one import library are packed back to back): it lies at or after the start of\nthe first placed library section, or another candidate lies one stub size (Toolchain.import_stub_size)\nbefore or after it while the stub size is below the function alignment (Toolchain.function_alignment;\nVC6: 16 bytes, so two compiled functions never lie a 6-byte stub apart). Every other candidate is\ncompiled code, which the walk reaches.",
+        doc: "An import stub of the toolchain (Vc6::import_stubs; VC6 / LINK: `FF 25 <slot>`, 6 bytes, `jmp dword\nptr [slot]`) whose slot is an import address-table slot, in a code section, outside every placed library\nsection, is a candidate. The same bytes are what the compiler emits for `return f(...)` when f is a\ndllimport function (VC6 does), as the last instruction of a function or as a whole function, so a\ncandidate is an import thunk (named after the slot) only where the linker's layout makes it a library\ncontribution (Toolchain.stub_placement; VC6 / LINK: library contributions follow the objects of the\ncommand line, the stubs of one import library are packed back to back): it lies at or after the start of\nthe first placed library section, or another candidate lies one stub size (Toolchain.import_stub_size)\nbefore or after it while the stub size is below the function alignment (Toolchain.function_alignment;\nVC6: 16 bytes, so two compiled functions never lie a 6-byte stub apart). Every other candidate is\ncompiled code, which the walk reaches. A thunk is in φ under its import's name, as S.imports names\nthe slot (`thunk:DLL!name`, a Winsock ordinal by the name it stands for): our direct `call _socket@12`\nis the original's call of the thunk.",
     },
     RuleDef {
         id: "S.entry.user", version: "1", max_support: DERIVED, phase: "S", loader: false,

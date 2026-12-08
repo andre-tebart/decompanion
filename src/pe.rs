@@ -383,6 +383,15 @@ impl Import {
         WINSOCK_ORDINALS.iter().find(|(o, _)| Some(*o) == self.ordinal).map(|(_, n)| *n)
     }
 
+    /// DLL!name, for an import by ordinal of a Winsock DLL DLL!the name its ordinal stands for (known_name), else
+    /// DLL!#ordinal: the import's name in φ, where our sources' calls of it are found
+    pub fn known_label(&self) -> String {
+        match (&self.name, self.known_name()) {
+            (None, Some(n)) => format!("{}!{n}", self.dll),
+            _ => self.label(),
+        }
+    }
+
     /// DLL!name or DLL!#ordinal
     pub fn label(&self) -> String {
         match &self.name {

@@ -215,6 +215,7 @@ impl<'a> Engine<'a> {
             function_alignment: tc.function_alignment() as i64,
             code_rank: crate::grade::CODE.iter().enumerate().map(|(i, c)| (c.to_string(), i as i64)).collect(),
             max_debt: p.max_debt(),
+            unit_order: p.target.units.as_ref().map(|us| us.iter().map(|u| crate::project::unit_stem(u).to_string()).collect()),
             ..Default::default()
         });
         self.base = Some(b.clone());

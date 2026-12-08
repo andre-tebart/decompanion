@@ -1211,7 +1211,7 @@ pub fn propose_command(p: &crate::project::Project, range: &str, name: &str, why
     if let Some(b) = v.bounds.iter().find(|b| b.2 == name && b.1 == "start") {
         return Ok((vec![], Some(format!("unit {name} already starts at {:#x} ({})", b.0, b.3)), 1, false));
     }
-    let pr = v.proposal(lo, hi, name);
+    let pr = v.proposal(lo, hi, name, &crate::layoutview::lit_units(p, &v)?);
     let by_tok = by.clone().map(Tok::S).unwrap_or(Tok::No);
     let mut out = vec![record(&[("proposal", s(name)), ("range", Tok::R(pr.lo, pr.end)), ("functions", Tok::I(pr.table.len() as i64)),
                                 ("drafted", Tok::I(pr.table.iter().filter(|t| t.drafted).count() as i64)), ("new_issues", Tok::I(pr.new.len() as i64)),
