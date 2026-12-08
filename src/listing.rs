@@ -21,10 +21,8 @@ pub fn unit_listing(p: &Project, tu: &crate::plan::Tu, text: &str) -> Result<std
     for d in ["build/trial", "build/obj/trial"] {
         let _ = std::fs::create_dir_all(full(d));
     }
-    let mut flags = crate::plan::compile_flags(p, &tu.target, &tu.unit).map_err(err)?;
     let (src, obj, asm) = (format!("build/trial/{}-lst.c", tu.unit), format!("build/obj/trial/{}-lst.obj", tu.unit), format!("build/trial/{}-lst.asm", tu.unit));
-    flags.push("/FAc".into());
-    flags.push(format!("/Fa{}", asm.replace('/', "\\")));
+    let extra = ["/FAc".to_string(), format!("/Fa{}", full(&asm))];
     let file = tu.file.replace('/', "\\");
     let mut dirs = vec![];
     if let Some((d, _)) = tu.file.rsplit_once('/') {
@@ -32,7 +30,7 @@ pub fn unit_listing(p: &Project, tu: &crate::plan::Tu, text: &str) -> Result<std
     }
     dirs.push("include".to_string());
     std::fs::write(full(&src), crate::edit::encode(&format!("#line 1 \"{}\"\n{text}", file.replace('\\', "\\\\")))).map_err(err)?;
-    let r = tools.compile(&src, &obj, &flags, &dirs, &root);
+    let r = crate::compile::compile_as_built(p, &tools, tu, &src, &obj, &extra, &dirs);
     let out = std::fs::read(full(&asm)).map(|b| String::from_utf8_lossy(&b).replace("\r\n", "\n"));
     // DCP_KEEP_LISTING keeps the files (build/trial/<unit>-lst.*) for reading
     if std::env::var_os("DCP_KEEP_LISTING").is_none() {

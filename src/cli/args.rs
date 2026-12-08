@@ -103,7 +103,7 @@ pub enum Cmd {
     Decl(DeclArgs),
     /// the layout phase
     Layout(LayoutArgs),
-    /// compile every stale unit, refresh the rules, print the build and grade summary
+    /// compile every stale unit (with [build]: run the client's build and take its objects), refresh the rules, print the build and grade summary
     Build(BuildArgs),
     /// units
     Unit(UnitArgs),

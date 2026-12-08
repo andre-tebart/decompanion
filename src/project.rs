@@ -34,6 +34,8 @@ pub const LOCAL_CONFIG_NAME: &str = "decompanion.local.toml";
 /// The placeholders other code expands (run.rs: {root}): no path name may take them.
 const RESERVED_NAMES: [&str; 1] = ["root"];
 const TOOLCHAIN_KEYS: [&str; 3] = ["compiler", "linker", "cflags"];
+/// A target's keys in a project whose build is the client's (`[build]`): the build's own are read from it.
+const CLIENT_TARGET_KEYS: [&str; 5] = ["name", "path", "sha256", "output", "reason"];
 const TARGET_KEYS: [&str; 17] = ["name", "path", "sha256", "archives", "resources", "import_defs", "library_order", "link_time", "kind", "base",
                                  "exports_def", "units", "defines", "compiler", "linker", "cflags", "reason"];
 /// The target's own declarations that carry a reason (reason.<key>).
@@ -154,6 +156,11 @@ pub struct Target {
     /// the macros the target's compiles define besides DCP_TARGET_<name> (`defines`: "NAME" or "NAME=VALUE")
     pub defines: Vec<String>,
     pub reasons: Vec<(String, String)>,
+    /// the output of the client's build that is this target's image (`output`, as build.ninja names it)
+    pub output: Option<String>,
+    /// what the client's build says of the target (ninja.rs): its units, link line and the facts read from it;
+    /// None without `[build]` or before the build is configured
+    pub build: Option<std::sync::Arc<crate::ninja::TargetBuild>>,
 }
 
 /// The name of a target: the binary's stem, lower case, reduced to [a-z0-9_-].
@@ -177,6 +184,8 @@ pub struct Project {
     pub target: Target,
     pub target_name: String,
     pub(crate) core_hash: String,
+    /// `[build]`: the client's build, which is the build (ninja.rs); None: the declared build of the targets
+    pub client: Option<crate::ninja::ClientBuild>,
     hashes: Mutex<HashMap<String, String>>,
     waits: Mutex<HashMap<String, Vec<String>>>,
 }
@@ -191,12 +200,26 @@ impl Project {
     pub fn open(root: &Path, target: Option<&str>, core_hash: &str) -> Result<Project, String> {
         let text = std::fs::read_to_string(root.join(CONFIG_NAME)).map_err(|e| format!("{}: {e}", root.join(CONFIG_NAME).display()))?;
         let (cfg, _) = load_config(root, &text)?;
-        let targets = parse_targets(&cfg, root)?;
+        let client = client_build(&cfg, root)?;
+        let mut targets = parse_targets(&cfg, root, client.is_some())?;
+        if let Some(b) = &client {
+            let outputs: Vec<String> = targets.iter().filter_map(|t| t.output.clone()).collect();
+            if let Some(m) = crate::ninja::model(&root.to_string_lossy(), b, &outputs)? {
+                for t in &mut targets {
+                    let tb = m.targets.iter().find(|x| Some(&x.output) == t.output.as_ref()).cloned().map(std::sync::Arc::new);
+                    if let Some(tb) = &tb {
+                        t.units = Some(tb.units.iter().map(|u| u.file.clone()).collect());
+                        t.defines = tb.defines.clone();
+                    }
+                    t.build = tb;
+                }
+            }
+        }
         let target = match target {
             None => targets[0].clone(),
             Some(n) => find_target(&targets, n)?.clone(),
         };
-        let p = Project { root: root.to_path_buf(), cfg, targets, target_name: target.name.clone(), target, core_hash: core_hash.into(),
+        let p = Project { root: root.to_path_buf(), cfg, targets, target_name: target.name.clone(), target, core_hash: core_hash.into(), client,
                               hashes: Mutex::new(HashMap::new()), waits: Mutex::new(HashMap::new()) };
         if ["variant", "setup", "run"].iter().any(|k| p.cfg.contains_key(*k)) {
             p.run_cfg()?; // a contradiction in the run tables is an error of every command, as one in the targets is
@@ -264,6 +287,9 @@ impl Project {
     /// The toolchain declaration: root from [toolchain]; compiler, linker and cflags from [target]; `from` where each
     /// came from (toolchain / target / missing), `reasons` their reasons.
     pub fn toolchain_decl(&self) -> Result<Value, String> {
+        if let Some(tb) = &self.target.build {
+            return Ok(self.toolchain_of_build(tb));
+        }
         let tc = self.table("toolchain");
         let t = &self.target;
         let own: HashMap<&str, &Value> = t.toolchain.iter().map(|(k, v)| (k.as_str(), v)).collect();
@@ -291,9 +317,32 @@ impl Project {
         Ok(Value::Object(out))
     }
 
+    /// The toolchain the client's build names, as a declaration: the root its CL.EXE lies under, the builds of the
+    /// root's C2.DLL and LINK.EXE, the flags of its first unit but /D and /I; each from the build.
+    fn toolchain_of_build(&self, tb: &crate::ninja::TargetBuild) -> Value {
+        static MEMO: std::sync::LazyLock<Mutex<HashMap<String, crate::toolchain::Install>>> = std::sync::LazyLock::new(Default::default);
+        let root = self.toolchain_root().unwrap_or_default();
+        let inst = MEMO.lock().unwrap().entry(root.clone()).or_insert_with(|| crate::toolchain::Vc6.install(&root)).clone();
+        let cflags: Vec<String> = tb.units.first().map(|u| u.flags.iter().filter(|f| !f.starts_with("/D") && !f.starts_with("/I")).cloned().collect()).unwrap_or_default();
+        let why = "the client's build ([build])";
+        json!({"root": root.replace('\\', "/"), "compiler": inst.compiler_build.map(|b| format!("cl 12.00.{b}")).unwrap_or_default(),
+               "linker": inst.linker_build.map(|b| format!("link 6.00.{b}")).unwrap_or_default(), "cflags": cflags,
+               "from": {"root": "build", "compiler": "build", "linker": "build", "cflags": "build"},
+               "reasons": {"root": why, "compiler": why, "linker": why, "cflags": why}})
+    }
+
+    /// The libraries of the client's link line that are archives of their own (not import libraries, not made by
+    /// the build): the libraries whose members dcp places in the image.
+    fn build_archives(&self) -> Option<Vec<String>> {
+        self.target.build.as_ref().map(|tb| tb.libraries.iter().filter(|l| l.1).map(|l| l.0.clone()).collect())
+    }
+
     /// The library-archive declaration: the archives as written (None when the target declares none), where they
     /// come from (target | missing), the reason.
     pub fn archives_decl(&self) -> (Option<Vec<String>>, &'static str, String) {
+        if let Some(a) = self.build_archives() {
+            return (Some(a), "build", "the client's build ([build])".into());
+        }
         let t = &self.target;
         match &t.archives {
             Some(a) => (Some(a.clone()), "target", t.reasons.iter().find(|(k, _)| k == "archives").map(|(_, r)| r.clone()).unwrap_or_default()),
@@ -329,18 +378,27 @@ impl Project {
 
     /// The kind declaration (gui, console, dll; None when the target declares none), the reason.
     pub fn kind_decl(&self) -> (Option<String>, String) {
+        if let Some(tb) = &self.target.build {
+            return (tb.kind.clone(), "the client's build ([build])".into());
+        }
         let t = &self.target;
         (t.kind.clone(), t.reasons.iter().find(|(k, _)| k == "kind").map(|(_, r)| r.clone()).unwrap_or_default())
     }
 
     /// The base address declaration (None when the target declares none), the reason.
     pub fn base_decl(&self) -> (Option<u32>, String) {
+        if let Some(tb) = &self.target.build {
+            return (tb.base, "the client's build ([build])".into());
+        }
         let t = &self.target;
         (t.base, t.reasons.iter().find(|(k, _)| k == "base").map(|(_, r)| r.clone()).unwrap_or_default())
     }
 
     /// The export module definition declaration: the path as written (None when the target declares none), the reason.
     pub fn exports_def_decl(&self) -> (Option<String>, String) {
+        if let Some(tb) = &self.target.build {
+            return (tb.def.clone(), "the client's build ([build])".into());
+        }
         let t = &self.target;
         (t.exports_def.clone(), t.reasons.iter().find(|(k, _)| k == "exports_def").map(|(_, r)| r.clone()).unwrap_or_default())
     }
@@ -348,18 +406,27 @@ impl Project {
     /// The units declaration of the selected target (None when it declares none: the units its address comments name),
     /// the reason.
     pub fn units_decl(&self) -> (Option<Vec<String>>, String) {
+        if self.target.build.is_some() {
+            return (self.target.units.clone(), "the client's build ([build])".into());
+        }
         let t = &self.target;
         (t.units.clone(), t.reasons.iter().find(|(k, _)| k == "units").map(|(_, r)| r.clone()).unwrap_or_default())
     }
 
     /// The defines declaration of the selected target (empty when it declares none), the reason.
     pub fn defines_decl(&self) -> (Vec<String>, String) {
+        if self.target.build.is_some() {
+            return (self.target.defines.clone(), "the client's build ([build])".into());
+        }
         let t = &self.target;
         (t.defines.clone(), t.reasons.iter().find(|(k, _)| k == "defines").map(|(_, r)| r.clone()).unwrap_or_default())
     }
 
     /// The target's library archives (expanded; each must exist).
     pub fn lib_archives(&self) -> Result<Vec<String>, String> {
+        if let Some(a) = self.build_archives() {
+            return Ok(a);
+        }
         let mut out = vec![];
         for s in self.archives_decl().0.unwrap_or_default() {
             let p = self.expand(&s);
@@ -375,6 +442,9 @@ impl Project {
     pub fn waiting(&self, name: &str) -> Result<Vec<String>, String> {
         if let Some(w) = self.waits.lock().unwrap().get(name) {
             return Ok(w.clone());
+        }
+        if self.client.is_some() {
+            return Ok(vec![]); // the toolchain and the libraries are the client's build's
         }
         let out = match name {
             "libs" => {
@@ -420,13 +490,16 @@ impl Project {
     /// The toolchain's root, expanded (None when [toolchain] names none).
     pub fn toolchain_root(&self) -> Option<String> {
         let r = self.tc_str("root");
-        (!r.is_empty()).then(|| self.expand(&r))
+        if r.is_empty() {
+            // the client's build: the root its compiles name
+            return self.targets.iter().filter_map(|t| t.build.as_ref()?.toolchain_root()).next().map(|r| native_path(&r));
+        }
+        Some(self.expand(&r))
     }
 
     /// The toolchain's tools are installed (VC6: VC98/Bin/CL.EXE under the root).
     pub fn toolchain_available(&self) -> bool {
-        let root = self.tc_str("root");
-        !root.is_empty() && Path::new(&self.expand(&root)).join("VC98").join("Bin").join("CL.EXE").exists()
+        self.toolchain_root().is_some_and(|r| Path::new(&r).join("VC98").join("Bin").join("CL.EXE").exists())
     }
 
     fn file_hash(p: &str) -> Result<String, String> {
@@ -716,7 +789,7 @@ pub fn parse_seconds(s: &str) -> Option<u32> {
 }
 
 /// The targets of a configuration: its `[[target]]` tables in order, or the one `[target]` table.
-fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> {
+fn parse_targets(cfg: &toml::Table, root: &Path, client: bool) -> Result<Vec<Target>, String> {
     if cfg.contains_key("queue") {
         return Err(format!("{CONFIG_NAME}: the [queue] table is gone (dcp has no work queues: dcp functions selects and orders); delete it"));
     }
@@ -739,10 +812,19 @@ fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> 
         if out.iter().any(|o| o.name == name) {
             return Err(format!("{CONFIG_NAME}: target {rn} declared twice"));
         }
-        let mut unknown: Vec<&str> = tab.keys().map(|k| k.as_str()).filter(|k| !TARGET_KEYS.contains(k)).collect();
+        let known: &[&str] = if client { &CLIENT_TARGET_KEYS } else { &TARGET_KEYS };
+        let mut unknown: Vec<&str> = tab.keys().map(|k| k.as_str()).filter(|k| !known.contains(k)).collect();
         unknown.sort();
+        if client && !unknown.is_empty() && unknown.iter().all(|k| TARGET_KEYS.contains(k)) {
+            return Err(format!("{CONFIG_NAME}: target {rn}: {} the client's build's ([build]): dcp reads it from the build; delete it here",
+                               if unknown.len() == 1 { format!("{} is", unknown[0]) } else { format!("{} are", unknown.join(", ")) }));
+        }
         if !unknown.is_empty() {
-            return Err(format!("{CONFIG_NAME}: target {rn} has unknown keys {} (known: {})", unknown.join(", "), TARGET_KEYS.join(", ")));
+            return Err(format!("{CONFIG_NAME}: target {rn} has unknown keys {} (known: {})", unknown.join(", "), known.join(", ")));
+        }
+        let output = tab.get("output").and_then(|v| v.as_str()).map(|s| s.to_string());
+        if client && output.is_none() {
+            return Err(format!("{CONFIG_NAME}: target {rn} names no output (the client's build's output that is its image, as build.ninja names it)"));
         }
         let archives = match tab.get("archives") {
             None => None,
@@ -832,9 +914,31 @@ fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> 
         let reasons = TARGET_REASONS.iter()
             .filter_map(|k| Some(reason_of(Some(tab), k)).filter(|r| !r.is_empty()).map(|r| (k.to_string(), r))).collect();
         out.push(Target { name, sha256: tab.get("sha256").and_then(|v| v.as_str()).unwrap_or("").to_string(), path, toolchain, archives, resources, import_defs,
-                         library_order, link_time, kind, base, exports_def, units, defines, reasons });
+                         library_order, link_time, kind, base, exports_def, units, defines, reasons, output, build: None });
     }
     Ok(out)
+}
+
+/// `[build]`: dir (the client's build directory, project-relative or absolute), ninja (default "ninja"), command
+/// (default `<ninja> -C <dir> -k 0`: every unit that compiles is compiled, a failed one does not stop the others).
+fn client_build(cfg: &toml::Table, root: &Path) -> Result<Option<crate::ninja::ClientBuild>, String> {
+    let Some(b) = cfg.get("build") else { return Ok(None) };
+    let b = b.as_table().ok_or_else(|| format!("{CONFIG_NAME}: [build] is not a table"))?;
+    if let Some(k) = b.keys().find(|k| !["dir", "ninja", "command", "reason"].contains(&k.as_str())) {
+        return Err(format!("{CONFIG_NAME}: [build] {k}: unknown key (known: dir, ninja, command)"));
+    }
+    let dir = b.get("dir").and_then(|v| v.as_str()).ok_or_else(|| format!("{CONFIG_NAME}: [build] names no dir (the client's build directory)"))?;
+    let dir = if is_absolute(dir) { native_path(dir) } else { native_path(&format!("{}/{dir}", root.to_string_lossy())) };
+    if dir.eq_ignore_ascii_case(&native_path(&root.join("build").to_string_lossy())) {
+        return Err(format!("{CONFIG_NAME}: [build] dir is dcp's own directory build/: the client's build needs another"));
+    }
+    let ninja = b.get("ninja").and_then(|v| v.as_str()).unwrap_or("ninja").to_string();
+    let command = match b.get("command") {
+        None => vec![ninja.clone(), "-C".into(), dir.clone(), "-k".into(), "0".into()],
+        Some(toml::Value::Array(a)) if !a.is_empty() && a.iter().all(|x| x.is_str()) => a.iter().map(|x| x.as_str().unwrap().to_string()).collect(),
+        Some(_) => return Err(format!("{CONFIG_NAME}: [build] command is not a list of words ([\"ninja\", \"-C\", \"build-cmake\"])")),
+    };
+    Ok(Some(crate::ninja::ClientBuild { dir, ninja, command }))
 }
 
 /// A source file a target's `units` may name: project-relative, under src/, a .c file.
@@ -858,7 +962,7 @@ fn is_define(s: &str) -> bool {
 /// The targets (name, path) a configuration's text declares.
 pub fn targets_of(root: &str, text: &str) -> Result<Vec<(String, String)>, String> {
     let (cfg, _) = load_config(Path::new(root), text)?;
-    Ok(parse_targets(&cfg, Path::new(root))?.into_iter().map(|t| (t.name, t.path)).collect())
+    Ok(parse_targets(&cfg, Path::new(root), cfg.contains_key("build"))?.into_iter().map(|t| (t.name, t.path)).collect())
 }
 
 /// `[paths]` of a configuration table: (name, directory) in name order, the names checked.

@@ -264,6 +264,9 @@ pub fn ensure(p: &Project, force: bool, jobs: Option<usize>) -> Result<Report, S
     if force {
         fsmemo::forget_all();
     }
+    if let Some(b) = &p.client {
+        return ingest(p, b, rep, t0);
+    }
     let units = plan::plan(p)?;
     rep.units = units.len();
     let tools = Tools::of(p);
@@ -418,6 +421,115 @@ pub fn ensure(p: &Project, force: bool, jobs: Option<usize>) -> Result<Report, S
     Ok(rep)
 }
 
+/// The objects of the client's build (ninja.rs): its build command runs (Ninja compiles what is stale and links),
+/// then each unit of the target gets the row of its object as the build left it: the object's bytes go into the
+/// object store, a unit Ninja names as failed (`FAILED:`) is failed with its command's output as its log and
+/// diagnostics, a unit without its object as well. A unit counts as compiled when its row changed.
+fn ingest(p: &Project, b: &crate::ninja::ClientBuild, mut rep: Report, t0: std::time::Instant) -> Result<Report, String> {
+    let root = p.root.to_string_lossy().into_owned();
+    let db = p.store_path();
+    let Some(tb) = p.target.build.clone() else {
+        rep.unavailable = true;
+        rep.log.push(format!("build: the client's build is not configured ({} has no build.ninja)", b.dir));
+        return Ok(rep);
+    };
+    let (code, out, ms) = crate::ninja::build(&root, b)?;
+    rep.log.push(format!("build: {}  exit={code}  ms={ms}", b.command.join(" ")));
+    let failed = crate::ninja::failed_outputs(&out);
+    if code != 0 && failed.is_empty() {
+        rep.log.extend(out.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().map(|l| format!("  {l}")));
+    }
+    let units = plan::plan(p)?;
+    rep.units = units.len();
+    let rows = tu_keys(&db).map_err(|e| e.to_string())?;
+    let _ = std::fs::create_dir_all(native_path(&format!("{root}/build/obj")));
+    for a in units.iter() {
+        let Some(u) = tb.unit(&a.file) else { continue };
+        let fail_log = failed.get(&u.output.replace('/', "\\").to_lowercase());
+        let mut obj_hash = String::new();
+        if fail_log.is_none() {
+            if let Ok(mut data) = std::fs::read(&u.object) {
+                if data.len() >= 8 {
+                    data[4..8].fill(0); // CL's time stamp: a recompile of the same text is the same object
+                }
+                obj_hash = fsmemo::hex(&Sha256::digest(&data));
+                let dest = obj_path(&root, &obj_hash);
+                if !Path::new(&dest).exists() {
+                    let tmp = format!("{dest}.{}.tmp", std::process::id());
+                    std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, &dest)).map_err(|e| format!("{dest}: {e}"))?;
+                }
+            }
+        }
+        let ok = !obj_hash.is_empty();
+        let log = match fail_log {
+            Some(l) => l.clone(),
+            None if !ok => format!("{}: no object after the build
+", u.object),
+            None => String::new(),
+        };
+        let (diags, refused) = crate::vc6::diagnostics(&log);
+        let diags = located(&root, a, diags);
+        let flags = canonical(&json!(u.flags));
+        let fh = sha256_parts(&[flags.clone()]);
+        let same = rows.get(&a.unit).is_some_and(|r| r.obj_hash == obj_hash && r.ok == ok && r.src_hash == a.src_hash && r.flags_hash == fh && r.amalg == a.file);
+        if !same {
+            let mut dj: Vec<Value> = diags.iter().map(|d| json!([d.file, d.line, d.severity, d.code, d.message])).collect();
+            dj.extend(refused.iter().map(|f| json!(["", 0, "error", "refused", f])));
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            with_db(&db, |c| c.execute(
+                "INSERT OR REPLACE INTO tu (unit, amalg, src_hash, flags, flags_hash, include_hash, obj_hash, ok, log, diags, at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                params![a.unit, a.file, a.src_hash, flags, fh, "client", obj_hash, ok as i64, log, canonical(&Value::Array(dj)), at]).map(|_| ()))
+                .map_err(|e| e.to_string())?;
+            rep.compiled.push(a.unit.clone());
+        }
+        if !ok {
+            rep.failed.push(a.unit.clone());
+            let errs: Vec<&Diag> = diags.iter().filter(|d| d.severity == "error").collect();
+            rep.log.push(format!("  FAIL {}  errors={}", a.unit, errs.len()));
+            for d in errs.iter().take(10) {
+                rep.log.push(format!("       {}", d.text()));
+            }
+            if errs.is_empty() {
+                rep.log.extend(log.lines().take(10).map(|l| format!("       {l}")));
+            }
+        }
+    }
+    let planned: std::collections::HashSet<&str> = units.iter().map(|a| a.unit.as_str()).collect();
+    let mut gone: Vec<&String> = rows.keys().filter(|u| !planned.contains(u.as_str())).collect();
+    gone.sort();
+    for u in gone {
+        with_db(&db, |c| c.execute("DELETE FROM tu WHERE unit=?", [u]).map(|_| ())).map_err(|e| e.to_string())?;
+        rep.removed.push(u.clone());
+    }
+    p.forget_input("objects");
+    rep.ms = t0.elapsed().as_millis() as i64;
+    Ok(rep)
+}
+
+/// One compile of unit `a` as the build compiles it: the text of `src` (project-relative: the unit's own file, or a
+/// trial copy whose `#line 1` names the unit's file) into `obj` (project-relative), with `extra` after the unit's
+/// flags (absolute paths). With the client's build its command replayed (ninja.rs: the same command but for the
+/// object, the source and the extra flags); else CL with the unit's flags and the include directories `dirs`.
+pub fn compile_as_built(p: &Project, tools: &Tools, a: &Tu, src: &str, obj: &str, extra: &[String], dirs: &[String]) -> Result<crate::vc6::CompileResult, String> {
+    let root = p.root.to_string_lossy().into_owned();
+    if let Some(u) = p.target_named(&a.target)?.build.as_ref().and_then(|tb| tb.unit(&a.file)) {
+        let full = |r: &str| native_path(&format!("{root}/{r}"));
+        let other = (src.replace('\\', "/") != a.file).then(|| full(src));
+        if let Some(d) = Path::new(&full(obj)).parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let cmd = crate::ninja::compile_command(u, other.as_deref(), &full(obj), extra)?;
+        let (code, log) = crate::ninja::run_command(&u.dir, &cmd)?;
+        let _ = std::fs::remove_file(format!("{}.d", full(obj))); // a launcher's depfile
+        let (diags, refused) = crate::vc6::diagnostics(&log);
+        let ok = code == 0 && Path::new(&full(obj)).exists() && refused.is_empty();
+        return Ok(crate::vc6::CompileResult { ok, log, diags, refused });
+    }
+    let mut flags = plan::compile_flags(p, &a.target, &a.unit)?;
+    flags.extend(extra.iter().cloned());
+    tools.compile(src, obj, &flags, dirs, &root)
+}
+
 /// f over the items on n threads, results in the items' order.
 pub(crate) fn run_threads<T: Sync, R: Send>(n: usize, items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -483,16 +595,16 @@ pub fn ensure_variant(p: &Project, v: &crate::run::Variant, force: bool) -> Resu
     let dirs = vec!["include".to_string()];
     let mut search = vec![native_path(&format!("{root}/include"))];
     search.extend(tools.system_include().into_iter().map(|d| if Path::new(&d).is_absolute() { d } else { native_path(&format!("{root}/{d}")) }));
-    let mut work: Vec<(&Tu, Vec<String>, String)> = vec![];
+    let mut work: Vec<(&Tu, Vec<String>, String, Vec<String>)> = vec![];
     for (a, extra) in mine {
         let mut flags = plan::compile_flags(p, &a.target, &a.unit)?;
-        flags.extend(extra);
+        flags.extend(extra.iter().cloned());
         let fh = sha256_parts(&[canonical(&json!(flags))]);
-        work.push((a, flags, fh));
+        work.push((a, flags, fh, extra));
     }
     let mut rows: HashMap<String, VariantRow> = HashMap::new();
     let mut stale = vec![];
-    for (k, (a, _, fh)) in work.iter().enumerate() {
+    for (k, (a, _, fh, _)) in work.iter().enumerate() {
         let key = sha256_parts(&[a.src_hash.clone(), fh.clone(), memo.listing_hash(&search)]);
         let files = include_set(&db, &key).map_err(|e| e.to_string())?;
         let fresh = match (&files, old.get(&a.unit)) {
@@ -510,13 +622,13 @@ pub fn ensure_variant(p: &Project, v: &crate::run::Variant, force: bool) -> Resu
         rep.log.push(format!("build: compiling {} of {} units of variant {} (target {})", stale.len(), work.len(), v.name, p.target_name));
         let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let results = run_threads(n, &stale, |&k| {
-            let (a, flags, _) = &work[k];
+            let (a, flags, _, extra) = &work[k];
             let tmp = format!("build\\obj\\tmp\\{}@{}\\{}.obj", a.target, v.name, a.unit);
             let tmp_abs = native_path(&format!("{root}/{tmp}"));
             let _ = std::fs::create_dir_all(Path::new(&tmp_abs).parent().unwrap());
             let _ = std::fs::remove_file(&tmp_abs);
             let files = tools.includes(&win(&a.file), flags, &dirs, &root).ok().filter(|(_, e)| e.is_empty()).map(|(f, _)| f);
-            let res = tools.compile(&win(&a.file), &tmp, flags, &dirs, &root).map(|mut r| {
+            let res = compile_as_built(p, &tools, a, &a.file, &tmp, extra, &dirs).map(|mut r| {
                 r.diags = located(&root, a, std::mem::take(&mut r.diags));
                 r
             });
@@ -537,7 +649,7 @@ pub fn ensure_variant(p: &Project, v: &crate::run::Variant, force: bool) -> Resu
             (res, files, obj_hash)
         });
         for (k, (res, files, obj_hash)) in stale.iter().zip(results) {
-            let (a, _, fh) = &work[*k];
+            let (a, _, fh, _) = &work[*k];
             let res = res?;
             let key = sha256_parts(&[a.src_hash.clone(), fh.clone(), memo.listing_hash(&search)]);
             if let Some(files) = &files {

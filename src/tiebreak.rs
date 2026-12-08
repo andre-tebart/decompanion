@@ -365,12 +365,6 @@ pub(crate) fn compile(p: &Project, jobs: &[Job]) -> Result<Vec<std::result::Resu
     for d in ["build/trial", "build/obj/trial"] {
         let _ = std::fs::create_dir_all(full(d));
     }
-    let mut flags: HashMap<&str, Vec<String>> = HashMap::new();
-    for j in jobs {
-        if !flags.contains_key(j.unit.unit.as_str()) {
-            flags.insert(&j.unit.unit, crate::plan::compile_flags(p, &j.unit.target, &j.unit.unit).map_err(err)?);
-        }
-    }
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let res = crate::compile::run_threads(n, jobs, |j| -> std::result::Result<Obj, String> {
         let (src, obj) = (format!("build/trial/{}-{}.c", j.unit.unit, j.tag), format!("build/obj/trial/{}-{}.obj", j.unit.unit, j.tag));
@@ -385,7 +379,7 @@ pub(crate) fn compile(p: &Project, jobs: &[Job]) -> Result<Vec<std::result::Resu
         let _ = std::fs::remove_file(full(&obj));
         // the unit's bytes as the file has them (edit::read_src kept a Latin-1 byte as its private-use character)
         std::fs::write(full(&src), crate::edit::encode(&text)).map_err(|e| e.to_string())?;
-        let r = tools.compile(&src, &obj, &flags[j.unit.unit.as_str()], &dirs, &root);
+        let r = crate::compile::compile_as_built(p, &tools, j.unit, &src, &obj, &[], &dirs);
         let data = std::fs::read(full(&obj));
         for f in [&src, &obj] {
             let _ = std::fs::remove_file(full(f));

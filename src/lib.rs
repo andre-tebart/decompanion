@@ -59,6 +59,7 @@ mod lintrun;
 mod matchcmd;
 mod mrules;
 mod names;
+mod ninja;
 mod layout;
 mod layoutview;
 mod pe;

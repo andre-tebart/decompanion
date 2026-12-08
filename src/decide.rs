@@ -38,6 +38,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+const CLIENT_BUILD: &str = "the build is the client's ([build]): its compiler, flags and libraries are its own; dcp reads them from it";
 const GATE: [&str; 3] = ["toolchain.", "libs.", "link."];
 const CANDIDATES_META: &str = "libs.candidates"; // the last `dcp libs candidates` summary (libcand.rs)
 pub const TOOLCHAIN_DECL_KEYS: [&str; 4] = ["compiler", "linker", "root", "cflags"];
@@ -281,6 +282,11 @@ fn setup_obligations(c: &Ctx) -> Result<Vec<Obligation>> {
     let p = c.p;
     let t = Some(p.target_name.as_str());
     let mut out = vec![];
+    if p.client.is_some() {
+        // the toolchain, the libraries and the link are the client's build's: no decision of dcp's
+        out.extend(analyzer_obligation(c)?);
+        return Ok(out);
+    }
     let rich = c.rich()?;
     let state = |key: &str| -> Option<&'static str> {
         if c.decl_str(key).is_empty() {
@@ -622,6 +628,9 @@ pub fn decide_toolchain_declare(p: &crate::project::Project, pairs: Vec<String>,
 
 fn toolchain_declare(p: &Project, pairs: &[String], why: &Option<String>) -> Result<(Vec<String>, Option<String>, i32, Option<String>)> {
     let no = |(l, e, c): Out| (l, e, c, None);
+    if p.client.is_some() {
+        return refused(CLIENT_BUILD).map(no);
+    }
     if no_why(why) {
         return refused(NO_WHY).map(no);
     }
@@ -695,6 +704,9 @@ pub fn decide_toolchain_after(p: &crate::project::Project, root: Option<String>)
 /// `dcp libs declare`: the current target's static library archives (bare names are the toolchain's archives
 /// under the declared root) with the reason.
 pub fn decide_libs_declare(p: &crate::project::Project, archives: Vec<String>, why: Option<String>) -> Result<Out> {
+    if p.client.is_some() {
+        return refused(CLIENT_BUILD);
+    }
     if no_why(&why) {
         return refused(NO_WHY);
     }

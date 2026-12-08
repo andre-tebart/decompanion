@@ -82,6 +82,9 @@ pub fn write(root: &Path, rel: &str, text: &str) {
     let p = root.join(rel);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, text).unwrap();
+    if rel.starts_with("src/") || rel.starts_with("include/") {
+        ninja_file(root); // a client's build names its files
+    }
 }
 
 pub fn rich_header(entries: &[(u32, u32, u32)], key: u32) -> Vec<u8> {
@@ -285,4 +288,63 @@ pub fn make_project(d: &Path, two: bool) -> PathBuf {
     write(d, "decl/text.dcl", "# code\n");
     write(d, "decl/data.dcl", "# data\n");
     d.to_path_buf()
+}
+
+/// Ninja of the e2e tests (`DCP_NINJA`: its path), when it is there.
+pub fn ninja_exe() -> Option<String> {
+    std::env::var("DCP_NINJA").ok().map(|r| r.replace('\\', "/")).filter(|r| Path::new(r).exists())
+}
+
+/// The synthetic project made a client's build: build.ninja in the root (written by `ninja_file`), each target's
+/// build keys gone and its image `out/<name>.dll`, `[build]` naming the root and DCP_NINJA.
+pub fn client_build(d: &Path, vc6: &str, ninja: &str) {
+    let cfg = std::fs::read_to_string(d.join("decompanion.toml")).unwrap();
+    let mut out = String::new();
+    for l in cfg.lines() {
+        let k = l.split(" = ").next().unwrap_or("");
+        if ["compiler", "linker", "cflags", "archives", "kind"].contains(&k) || l == "root = \"C:/nowhere/vc6\"" {
+            continue;
+        }
+        out.push_str(l);
+        out.push('\n');
+        if let Some(n) = l.strip_prefix("name = \"").and_then(|n| n.strip_suffix('"')) {
+            out.push_str(&format!("output = \"out/{n}.dll\"\n"));
+        }
+    }
+    out = out.replace("[toolchain]\nreason = \"test project\"\n", "");
+    out.push_str(&format!("\n[build]\ndir = \".\"\nninja = \"{ninja}\"\n"));
+    write(d, "decompanion.toml", &out);
+    write(d, ".vc6", vc6);
+    ninja_file(d);
+}
+
+/// build.ninja of a client's build of the synthetic project: every src/*.c compiled by CL in the root (`src\x.c`, so
+/// __FILE__ is that) with /O2 and DCP_TARGET_<target>, linked in name order into out/<target>.dll; every include/
+/// file an input of every compile. Nothing when the root has no .vc6 (not a client's build).
+pub fn ninja_file(d: &Path) {
+    let Ok(vc6) = std::fs::read_to_string(d.join(".vc6")) else { return };
+    let vc6 = vc6.replace('/', "\\");
+    let cfg = std::fs::read_to_string(d.join("decompanion.toml")).unwrap();
+    let names: Vec<&str> = cfg.lines().filter_map(|l| l.strip_prefix("name = \"")?.strip_suffix('"')).collect();
+    let list = |dir: &str, ext: &str| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d.join(dir)).map(|r| r.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(ext)).collect()).unwrap_or_default();
+        v.sort();
+        v
+    };
+    let (units, headers) = (list("src", ".c"), list("include", ".h"));
+    let deps: String = headers.iter().map(|h| format!(" include\\{h}")).collect();
+    let env = format!("set \"PATH={vc6}\\VC98\\Bin;{vc6}\\Common\\MSDev98\\Bin;%PATH%\" && set \"INCLUDE={vc6}\\VC98\\Include\" && set \"LIB={vc6}\\VC98\\Lib\"");
+    let mut t = format!("rule cc\n  command = cmd /c {env} && {vc6}\\VC98\\Bin\\CL.EXE /nologo /c /O2 $defs /Iinclude /Fo$out $in\n\n\
+                         rule link\n  command = cmd /c {env} && set LNKCRT_TIME=0x3f000000&&{vc6}\\VC98\\Bin\\LINK.EXE /NOLOGO /OUT:$out /OPT:REF /OPT:ICF /MAP:$map /MACHINE:IX86 /DLL $in\n\n");
+    for n in &names {
+        let objs: Vec<String> = units.iter().map(|u| format!("obj\\{n}\\{}.obj", u.trim_end_matches(".c"))).collect();
+        for (u, o) in units.iter().zip(&objs) {
+            t.push_str(&format!("build {o}: cc src\\{u} |{deps}\n  defs = /DDCP_TARGET_{n}\n"));
+        }
+        t.push_str(&format!("build out\\{n}.dll: link {}\n  map = out\\{n}.map\n\n", objs.join(" ")));
+    }
+    if std::fs::read_to_string(d.join("build.ninja")).ok().as_deref() != Some(t.as_str()) {
+        write(d, "build.ninja", &t);
+    }
 }

@@ -252,11 +252,11 @@ fn headers_conflicts_multi_name_and_position() {
 #[test]
 #[ignore = "e2e: VC6 and libclang"]
 fn headers_conflicts_vc6() {
-    let Some(vc6) = vc6_root().filter(|_| has_clang()) else {
+    let (Some(vc6), Some(ninja)) = (vc6_root().filter(|_| has_clang()), ninja_exe()) else {
         return;
     };
     let t = tiny();
-    set_config(&t, "root = \"C:/nowhere/vc6\"\n", &format!("root = \"{vc6}\"\n"));
+    client_build(&t, &vc6, &ninja);
     write(&t, "include/net.h", "void paint(struct COLOR c);\n");
     unit(&t, "net", &["int counter = 1;  /* 0x10002000 */\n", "/* 0x10001020, reads */\nint get(void)\n{\n    return counter;\n}\n"]);
     let (code, out) = dcp(&t, &["headers", "conflicts", "net", "net"]);

@@ -176,6 +176,9 @@ fn strings(v: Option<&toml::Value>) -> Vec<String> {
 /// (flags, the override table that applied): the target's declared cflags, then the cflags of the first
 /// [[toolchain.unit]] whose glob matches the unit name (and whose `targets`, when given, list the target).
 pub fn flags_for(p: &Project, target: &str, unit: &str) -> Result<(Vec<String>, Option<toml::Table>), String> {
+    if let Some(u) = p.target_named(target)?.build.as_ref().and_then(|tb| tb.unit_named(unit)) {
+        return Ok((u.flags.iter().filter(|f| !f.starts_with("/D")).cloned().collect(), None));
+    }
     let decl = p.toolchain_decl()?;
     let mut flags: Vec<String> = decl["cflags"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
     for o in unit_overrides(p) {
@@ -194,6 +197,9 @@ pub fn flags_for(p: &Project, target: &str, unit: &str) -> Result<(Vec<String>, 
 
 /// The flags a unit compiles with: flags_for's and the target's defines (DCP_TARGET_<name>, its declared `defines`).
 pub fn compile_flags(p: &Project, target: &str, unit: &str) -> Result<Vec<String>, String> {
+    if let Some(u) = p.target_named(target)?.build.as_ref().and_then(|tb| tb.unit_named(unit)) {
+        return Ok(u.flags.clone()); // the client's command's, /D and /I among them
+    }
     let mut f = flags_for(p, target, unit)?.0;
     let t = p.target_named(target)?;
     f.extend(frontend::target_defines(t).iter().map(|d| format!("/D{d}")));

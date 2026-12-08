@@ -8,11 +8,12 @@ use crate::store::REPRODUCED;
 
 
 fn has_vc6() -> bool {
-    vc6_root().is_some()
+    vc6_root().is_some() && ninja_exe().is_some()
 }
 
+/// The project built by its own build.ninja (VC6 from DCP_VC6, ninja from DCP_NINJA).
 fn with_vc6(root: &Path) {
-    set_config(root, "root = \"C:/nowhere/vc6\"\n", &format!("root = \"{}\"\n", vc6_root().unwrap_or_default()));
+    client_build(root, &vc6_root().unwrap_or_default(), &ninja_exe().unwrap_or_default());
 }
 
 fn scan(root: &Path) -> std::rc::Rc<crate::frontend::Scan> {
@@ -264,7 +265,7 @@ fn rename_counts_the_errors_of_the_tree_as_from_before() {
     unit(&t, "net", &[&f("get", "\\x34\\x13")]); // the edit, not built
     let (code, out) = dcp(&t, &["rename", "get", "read_counter", "--why", "reads the counter"]);
     assert!(code == 0 && out.contains("renamed=get") && out.contains("check: 0 new error(s) after the rename, 1 from before"), "{out}");
-    assert!(out.contains("build: 1 of 1 unit(s) that read the renamed files keep their objects"), "{out}");
+    assert_eq!(dcp(&t, &["build"]).0, 0);
     let db = project(&t, None).store_path();
     let h: String = rusqlite::Connection::open(&db).unwrap().query_row("SELECT obj_hash FROM tu WHERE unit='net'", [], |r| r.get(0)).unwrap();
     let obj = std::fs::read(t.join("build/obj").join(format!("{h}.obj"))).unwrap();
@@ -368,26 +369,41 @@ fn promote_raises_only_and_accept() {
     assert!(tsv().contains("\tdraft\tbyte -> draft at ") && tsv().trim_end().ends_with(": promote --accept-falls"));
 }
 
+/// The client's build compiles and links; dcp replays a unit's compile (its command but for the object) and gets
+/// the build's object, and a trial copy pinned to the unit's name (`#line 1 "src\\net.c"`) too: __FILE__ is the
+/// build's spelling. The replayed link is the build's image.
 #[test]
 #[ignore = "e2e: VC6"]
-fn header_edit_recompiles_only_includers() {
+fn replay_gives_the_builds_bytes() {
     if !has_vc6() {
         return;
     }
     let t = tiny();
     with_vc6(&t);
-    write(&t, "include/net.h", "extern int counter;\n");
-    let get = "/* 0x10001020, reads the counter */\nint get(void)\n{\n    return counter;\n}\n";
-    unit(&t, "net", &["#include \"net.h\"\nint counter = 0x1234;  /* 0x10002000 */\n", get]);
-    unit(&t, "log", &["/* 0x10001030, logs */\nvoid log3(void)\n{\n}\n"]);
-    assert!(dcp(&t, &["build"]).1.contains("compiled=2"));
-    write(&t, "include/net.h", "extern int counter;  /* edited */\n");
-    let (_, out) = dcp(&t, &["build"]);
-    assert!(out.contains("compiled=1") && out.contains("ok   net") && !out.contains("ok   log"), "{out}");
-    unit(&t, "net", &["#include \"net.h\"\n/* a comment */\nint counter = 0x1234;  /* 0x10002000 */\n", get]);
-    let (_, out) = dcp(&t, &["build"]);
-    assert!(out.contains("compiled=1") && out.contains("ok   net"), "{out}");
-    assert!(dcp(&t, &["build"]).1.contains("compiled=0"));
+    net_decl(&t);
+    let text = "int counter = 0x1234;  /* 0x10002000 */\n\n/* 0x10001020, reads the counter */\nint get(void)\n{\n    return counter;\n}\n\nconst char *where(void)\n{\n    return __FILE__;\n}\n";
+    unit(&t, "net", &[text]);
+    let (code, out) = dcp(&t, &["build"]);
+    assert!(code == 0 && out.contains("grades: byte=1"), "{out}");
+    let (_, out) = dcp(&t, &["link"]);
+    assert!(out.contains("note replay: the same bytes as the build's out/tiny.dll"), "{out}");
+    let p = project(&t, None);
+    let units = crate::plan::plan(&p).unwrap();
+    let a = units.iter().find(|a| a.unit == "net").unwrap();
+    let tools = crate::vc6::Tools::of(&p);
+    let sections = |rel: &str| -> Vec<(String, Vec<u8>)> {
+        let o = crate::coff::Obj::parse(&std::fs::read(t.join(rel)).unwrap()).unwrap();
+        o.sections.iter().filter(|s| !s.name.is_empty() && s.name != ".debug$S").map(|s| (s.name.clone(), s.data.clone().unwrap_or_default())).collect()
+    };
+    let built = sections("obj/tiny/net.obj");
+    assert!(built.iter().any(|(_, d)| d.windows(9).any(|w| w == b"src\\net.c")), "__FILE__ as the build spells it");
+    let r = crate::compile::compile_as_built(&p, &tools, a, "src/net.c", "build/obj/trial/same.obj", &[], &[]).unwrap();
+    assert!(r.ok, "{}", r.log);
+    assert_eq!(sections("build/obj/trial/same.obj"), built);
+    write(&t, "build/trial/net-x.c", &format!("#line 1 \"src\\\\net.c\"\n{text}"));
+    let r = crate::compile::compile_as_built(&p, &tools, a, "build/trial/net-x.c", "build/obj/trial/x.obj", &[], &[]).unwrap();
+    assert!(r.ok, "{}", r.log);
+    assert_eq!(sections("build/obj/trial/x.obj"), built);
 }
 
 fn has_clang() -> bool {

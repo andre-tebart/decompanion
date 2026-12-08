@@ -532,11 +532,11 @@ fn source_only_start_owns_its_code() {
 #[test]
 #[ignore = "e2e: VC6"]
 fn unlinked_helper_builds_without_a_grade() {
-    let Some(vc6) = vc6_root() else {
+    let (Some(vc6), Some(ninja)) = (vc6_root(), ninja_exe()) else {
         return;
     };
     let t = tiny();
-    set_config(&t, "root = \"C:/nowhere/vc6\"\n", &format!("root = \"{vc6}\"\n"));
+    client_build(&t, &vc6, &ninja);
     write(&t, "decl/text.dcl", "# code\n0x10001020 boundary start by=guess tu=net -- test\n0x10001030 boundary end tu=net -- test\n");
     unit(&t, "net", &["int counter = 0x1234;  /* 0x10002000 */\nint twice(int x);\n", "/* 0x10001020, reads the counter */\nint get(void)\n{\n    return counter;\n}\n",
                       "/* unlinked, inlined everywhere by /Ob1 */\nint twice(int x)\n{\n    return x + x;\n}\n"]);
@@ -567,11 +567,11 @@ fn unlinked_helper_builds_without_a_grade() {
 #[test]
 #[ignore = "e2e: VC6"]
 fn layout_shared_decides_and_lists_the_ambiguous() {
-    let Some(vc6) = vc6_root() else {
+    let (Some(vc6), Some(ninja)) = (vc6_root(), ninja_exe()) else {
         return;
     };
     let t = tiny2();
-    set_config(&t, "root = \"C:/nowhere/vc6\"\n", &format!("root = \"{vc6}\"\n"));
+    client_build(&t, &vc6, &ninja);
     let same = |name: &str, k: &str| format!("int {name}(int x)\n{{\n    return x * {k} + 12345;\n}}\n");
     unit(&t, "net", &[&format!("/* 0x10001000 */\n{}", same("scale", "1000")), &format!("/* 0x10001010 */\n{}", same("scale2", "1000")),
                       "/* 0x10001020 */\nint use(int x)\n{\n    return scale(x) + scale2(x + 1) + 777777;\n}\n",

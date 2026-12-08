@@ -407,6 +407,16 @@ pub fn link_args(job: &LinkJob) -> Vec<String> {
     args
 }
 
+/// LINK's outcome from its exit code and output: the unresolved externals from the LNK2001 / LNK2019 lines, the
+/// other errors.
+pub fn link_result(code: i32, log: String) -> LinkResult {
+    static UNRESOLVED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"unresolved external symbol\s+(\S+)").unwrap());
+    let unresolved: std::collections::BTreeSet<String> = UNRESOLVED.captures_iter(&log).map(|m| m[1].to_string()).collect();
+    let (diags, _) = diagnostics(&log);
+    let errors = diags.iter().filter(|d| d.severity == "error" && !["LNK2001", "LNK2019", "LNK1120"].contains(&d.code.as_str())).map(|d| d.text()).collect();
+    LinkResult { ok: code == 0, log, unresolved: unresolved.into_iter().collect(), errors }
+}
+
 impl Tools {
     /// LINK.EXE @<response file>; the unresolved externals from the LNK2001 / LNK2019 lines.
     pub fn link(&self, job: &LinkJob) -> Result<LinkResult, String> {
@@ -418,12 +428,7 @@ impl Tools {
         std::fs::write(&rsp_abs, args.join("\n") + "\n").map_err(|e| format!("{rsp_abs}: {e}"))?;
         let exe = Path::new(&self.bindir()).join("LINK.EXE").to_string_lossy().into_owned();
         let (code, out, err) = self.run_exe(&exe, &[format!("@{}", rel_to(&job.cwd, &rsp_abs))], &job.cwd, &job.env)?;
-        let log = format!("{out}{err}").replace("\r\n", "\n");
-        static UNRESOLVED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"unresolved external symbol\s+(\S+)").unwrap());
-        let unresolved: std::collections::BTreeSet<String> = UNRESOLVED.captures_iter(&log).map(|m| m[1].to_string()).collect();
-        let (diags, _) = diagnostics(&log);
-        let errors = diags.iter().filter(|d| d.severity == "error" && !["LNK2001", "LNK2019", "LNK1120"].contains(&d.code.as_str())).map(|d| d.text()).collect();
-        Ok(LinkResult { ok: code == 0, log, unresolved: unresolved.into_iter().collect(), errors })
+        Ok(link_result(code, format!("{out}{err}").replace("\r\n", "\n")))
     }
 
     /// LIB.EXE /OUT:lib lib obj...: the archive with the objects added (a member of the same name replaced); the

@@ -165,6 +165,44 @@ dxsdk = "C:/Tools/DXSDK61"
 ghidra = "C:/Tools/ghidra_12.1.4_PUBLIC"
 ```
 
+### The client's build (`[build]`)
+
+A project that builds itself (CMake + Ninja, or a hand-written build.ninja) names its build instead of declaring
+one. dcp reads it and never writes it:
+
+```toml
+[build]
+dir = "build-cmake"                # the directory of build.ninja (project-relative or absolute; not build/)
+ninja = "{ninja}"                  # default: ninja on PATH
+# command = ["ninja", "-C", "build-cmake"]   # default: <ninja> -C <dir> -k 0
+
+[[target]]
+name = "exe"
+path = "{game}/Game.exe"
+sha256 = "..."
+output = "GildeGold.exe"           # the build's output that is this target's image, as build.ninja names it
+```
+
+A target then has only name, path, sha256, output and reason; compiler, cflags, archives, library_order,
+link_time, kind, base, exports_def, units and defines are the build's, and naming one is an error. `[toolchain]`
+keeps include_dirs (the front end's view); its root is the one the build's CL.EXE lies under.
+
+What dcp reads (`ninja -t compdb` and `ninja -t commands <output>`, cached in build/ninja.json until build.ninja or
+a file it includes changes): each target's link line and the objects on it in order (its units, with the
+compiled units no link names after them), each unit's compile command (a launcher before CL included), its /D
+defines and /I directories (the front end's view of the target), the libraries in order (an archive of its own
+or an import library), /DEF, /SUBSYSTEM or /DLL, /BASE, /MAP and the variables set before LINK.EXE (LNKCRT_TIME).
+
+`dcp build` runs the build's command, takes each unit's object as the build left it (a failed unit's errors from
+Ninja's `FAILED:` blocks), grades, and replays each target's link in build/link/<target>/ with /VERBOSE and /MAP
+(they do not change the image): `note replay: the same bytes as the build's <output>` (else an error), then
+`note image: the original's byte for byte` or the first difference. A trial compile (dcp try, grades of a
+variant, listings, data trials) replays the unit's command byte for byte but for the object, the flags added
+before the source and, for a scratch copy, the source (its directory first among /I; the copy's `#line 1` names
+the unit's file, so `__FILE__` is spelled as the build's command line spells it when the build compiles relative
+paths from the project root). What the image implies of the build (the units' order, the library search order)
+dcp states as notes; the build's definition stays the client's.
+
 ### Resources
 
 `resources` names the target's resource scripts (committed). The full link (`dcp link`, `dcp build`, `dcp check`)

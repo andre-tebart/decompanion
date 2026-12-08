@@ -62,8 +62,12 @@ pub fn target_macro(name: &str) -> String {
     format!("DCP_TARGET_{}", name.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect::<String>())
 }
 
-/// The macros every compile of the target defines: DCP_TARGET_<name>, then its declared `defines`.
+/// The macros every compile of the target defines: DCP_TARGET_<name>, then its declared `defines`; with the client's
+/// build, the /D its compiles name (ninja.rs).
 pub fn target_defines(t: &crate::project::Target) -> Vec<String> {
+    if t.build.is_some() {
+        return t.defines.clone();
+    }
     std::iter::once(target_macro(&t.name)).chain(t.defines.iter().cloned()).collect()
 }
 
