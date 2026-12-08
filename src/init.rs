@@ -24,7 +24,9 @@ const CONFIG: &str = r#"# decompanion project: {name}
 # The binary built from this codebase: its path and sha256 (computed from the file), and its toolchain declaration
 # (compiler, linker, cflags, archives) once made; resources = ["res/NAME.rc"]: its resource scripts;
 # import_defs = ["lib/NAME.def"]: module definitions of the import libraries no SDK has; library_order = ["a.lib", ...]:
-# every library of the link in its search order (dcp link proposes one from the binary); link_time = "0x...": the link's time stamp.
+# every library of the link in its search order (dcp link proposes one from the binary); link_time = "0x...": the link's time stamp;
+# kind = "gui" | "console" | "dll": LINK's /SUBSYSTEM or /DLL; base = "0x...": LINK's /BASE; exports_def = "src/NAME.def": a DLL's
+# exports, LINK's /DEF (dcp exports def drafts it). Nothing of the link line comes from the binary.
 {target_block}
 [sources]
 roots = ["src"]

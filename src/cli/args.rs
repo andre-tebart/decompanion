@@ -54,6 +54,8 @@ pub enum Cmd {
     /// the target's resources: `extract` writes the image's opaque assets (icons, cursors, bitmaps, raw data) into
     /// build/res/<target>/ for the declared resource scripts
     Resources(ResourcesArgs),
+    /// the target's exports: `def` drafts the module definition (.def) the link passes to LINK as /DEF
+    Exports(ExportsArgs),
     /// the third-party analyzer
     Analyzer(AnalyzerArgs),
     /// the data tooling: map, fix
@@ -195,6 +197,13 @@ pub enum ResourcesCmd {
     /// check the target's sha256, then write its icons (.ico), cursors (.cur), bitmaps (.bmp) and other binary
     /// resources (.bin) into build/res/<target>/ (a file only when its content changed)
     Extract(ResourcesExtractArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ExportsCmd {
+    /// draft the module definition of the image's export table, for exports_def: written to the declared one (else
+    /// src/<target>.def) when no file is there yet, else printed
+    Def,
 }
 
 #[derive(Subcommand, Debug)]
@@ -479,6 +488,13 @@ pub struct LibsArgs {
 pub struct ResourcesArgs {
     #[command(subcommand)]
     pub sub: ResourcesCmd,
+}
+
+/// `Cmd::Exports`'s arguments (its own type: clap builds and reads them in a function of their own).
+#[derive(Args, Debug)]
+pub struct ExportsArgs {
+    #[command(subcommand)]
+    pub sub: ExportsCmd,
 }
 
 /// `ResourcesCmd::Extract`'s arguments (its own type: clap builds and reads them in a function of their own).

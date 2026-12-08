@@ -3,7 +3,8 @@
 //! the named external inputs.
 //!
 //! decompanion.toml
-//!   [[target]]     name, path, sha256; compiler, linker, cflags, archives, resources, import_defs, library_order, link_time;
+//!   [[target]]     name, path, sha256; compiler, linker, cflags, archives, resources, import_defs, library_order, link_time,
+//!                  kind, base, exports_def;
 //!                  reason.<key> (or reason = "..." for every
 //!                  key of the table). One table per binary built from this source tree; the first is the default
 //!                  one, `--target NAME` selects another. The name (the store's file name, the ledgers' first
@@ -31,9 +32,15 @@ pub const LOCAL_CONFIG_NAME: &str = "decompanion.local.toml";
 /// The placeholders other code expands (run.rs: {root}): no path name may take them.
 const RESERVED_NAMES: [&str; 1] = ["root"];
 const TOOLCHAIN_KEYS: [&str; 3] = ["compiler", "linker", "cflags"];
-const TARGET_KEYS: [&str; 12] = ["name", "path", "sha256", "archives", "resources", "import_defs", "library_order", "link_time", "compiler", "linker",
-                                 "cflags", "reason"];
-const REASON_KEYS: [&str; 9] = ["compiler", "linker", "cflags", "archives", "resources", "import_defs", "library_order", "link_time", "root"];
+const TARGET_KEYS: [&str; 15] = ["name", "path", "sha256", "archives", "resources", "import_defs", "library_order", "link_time", "kind", "base",
+                                 "exports_def", "compiler", "linker", "cflags", "reason"];
+/// The target's own declarations that carry a reason (reason.<key>).
+const TARGET_REASONS: [&str; 11] = ["compiler", "linker", "cflags", "archives", "resources", "import_defs", "library_order", "link_time", "kind", "base",
+                                    "exports_def"];
+const REASON_KEYS: [&str; 12] = ["compiler", "linker", "cflags", "archives", "resources", "import_defs", "library_order", "link_time", "kind", "base",
+                                 "exports_def", "root"];
+/// The kinds of binary a target declares (`kind`), each with LINK's options for it.
+pub const KINDS: [(&str, &str); 3] = [("gui", "/SUBSYSTEM:WINDOWS"), ("console", "/SUBSYSTEM:CONSOLE"), ("dll", "/DLL")];
 
 pub(crate) fn cfg_err(msg: String) -> Error {
     Error::config(msg)
@@ -132,6 +139,12 @@ pub struct Target {
     pub library_order: Vec<String>,
     /// the link's time stamp (`link_time`, seconds since 1970): LINK gets it as LNKCRT_TIME (link.rs)
     pub link_time: Option<u32>,
+    /// the kind of binary (`kind`: gui, console, dll; KINDS): LINK's /SUBSYSTEM or /DLL
+    pub kind: Option<String>,
+    /// the preferred load address (`base`): LINK's /BASE
+    pub base: Option<u32>,
+    /// the module definition of a DLL's exports (`exports_def`, the path as written): LINK's /DEF
+    pub exports_def: Option<String>,
     pub reasons: Vec<(String, String)>,
 }
 
@@ -294,6 +307,24 @@ impl Project {
     pub fn link_time_decl(&self) -> (Option<u32>, String) {
         let t = &self.target;
         (t.link_time, t.reasons.iter().find(|(k, _)| k == "link_time").map(|(_, r)| r.clone()).unwrap_or_default())
+    }
+
+    /// The kind declaration (gui, console, dll; None when the target declares none), the reason.
+    pub fn kind_decl(&self) -> (Option<String>, String) {
+        let t = &self.target;
+        (t.kind.clone(), t.reasons.iter().find(|(k, _)| k == "kind").map(|(_, r)| r.clone()).unwrap_or_default())
+    }
+
+    /// The base address declaration (None when the target declares none), the reason.
+    pub fn base_decl(&self) -> (Option<u32>, String) {
+        let t = &self.target;
+        (t.base, t.reasons.iter().find(|(k, _)| k == "base").map(|(_, r)| r.clone()).unwrap_or_default())
+    }
+
+    /// The export module definition declaration: the path as written (None when the target declares none), the reason.
+    pub fn exports_def_decl(&self) -> (Option<String>, String) {
+        let t = &self.target;
+        (t.exports_def.clone(), t.reasons.iter().find(|(k, _)| k == "exports_def").map(|(_, r)| r.clone()).unwrap_or_default())
     }
 
     /// The target's library archives (expanded; each must exist).
@@ -594,6 +625,21 @@ reason = "probe"
         assert_eq!(target_name_of("C:/x/123.dll"), "t123");
     }
 
+    /// kind, base and exports_def: LINK's /SUBSYSTEM or /DLL, /BASE and /DEF, declared with their reasons.
+    #[test]
+    fn link_declarations() {
+        let p = project("[target]\npath = \"s.dll\"\nkind = \"dll\"\nbase = \"0x10000000\"\nexports_def = \"src/s.def\"\nreason.kind = \"k\"\n\
+                         reason.base = \"b\"\nreason.exports_def = \"e\"\n").unwrap();
+        assert_eq!(p.kind_decl(), (Some("dll".to_string()), "k".to_string()));
+        assert_eq!(p.base_decl(), (Some(0x1000_0000), "b".to_string()));
+        assert_eq!(p.exports_def_decl(), (Some("src/s.def".to_string()), "e".to_string()));
+        let q = project("[target]\npath = \"g.exe\"\nbase = 4194304\n").unwrap();
+        assert_eq!((q.kind_decl().0, q.base_decl(), q.exports_def_decl().0), (None, (Some(0x40_0000), String::new()), None));
+        assert!(project("[target]\npath = \"g.exe\"\nkind = \"windows\"\n").err().unwrap().contains("kind is none of \"gui\", \"console\", \"dll\""));
+        assert!(project("[target]\npath = \"g.exe\"\nbase = \"0x401000\"\n").err().unwrap().contains("base is no load address"));
+        assert!(project("[target]\npath = \"g.dll\"\nexports_def = \"src/g.txt\"\n").err().unwrap().contains("exports_def is no module definition"));
+    }
+
     #[test]
     fn native_paths() {
         if cfg!(windows) {
@@ -678,6 +724,27 @@ fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> 
                 None => return Err(format!("{CONFIG_NAME}: target {rn}: link_time is no time stamp (seconds since 1970: \"0x3f7a867a\" or 1065977466)")),
             },
         };
+        let kind = match tab.get("kind") {
+            None => None,
+            Some(v) => match v.as_str().filter(|k| KINDS.iter().any(|x| x.0 == *k)) {
+                Some(k) => Some(k.to_string()),
+                None => return Err(format!("{CONFIG_NAME}: target {rn}: kind is none of {}", KINDS.map(|k| format!("\"{}\"", k.0)).join(", "))),
+            },
+        };
+        let base = match tab.get("base") {
+            None => None,
+            Some(v) => match v.as_str().and_then(parse_seconds).or_else(|| v.as_integer().and_then(|i| u32::try_from(i).ok())) {
+                Some(b) if b % 0x10000 == 0 && b != 0 => Some(b),
+                _ => return Err(format!("{CONFIG_NAME}: target {rn}: base is no load address (a multiple of 64K: \"0x400000\")")),
+            },
+        };
+        let exports_def = match tab.get("exports_def") {
+            None => None,
+            Some(v) => match v.as_str().filter(|s| s.to_lowercase().ends_with(".def")) {
+                Some(s) => Some(s.to_string()),
+                None => return Err(format!("{CONFIG_NAME}: target {rn}: exports_def is no module definition (\"src/NAME.def\")")),
+            },
+        };
         match tab.get("reason") {
             Some(toml::Value::Table(r)) => {
                 let mut bad: Vec<&str> = r.keys().map(|k| k.as_str()).filter(|k| !REASON_KEYS.contains(k)).collect();
@@ -690,10 +757,10 @@ fn parse_targets(cfg: &toml::Table, root: &Path) -> Result<Vec<Target>, String> 
             Some(_) => return Err(format!("{CONFIG_NAME}: target {rn}: reason is neither a string nor reason.<key> = ...")),
         }
         let toolchain = TOOLCHAIN_KEYS.iter().filter_map(|k| tab.get(*k).map(|v| (k.to_string(), toml_json(v)))).collect();
-        let reasons = ["compiler", "linker", "cflags", "archives", "resources", "import_defs", "library_order", "link_time"].iter()
+        let reasons = TARGET_REASONS.iter()
             .filter_map(|k| Some(reason_of(Some(tab), k)).filter(|r| !r.is_empty()).map(|r| (k.to_string(), r))).collect();
         out.push(Target { name, sha256: tab.get("sha256").and_then(|v| v.as_str()).unwrap_or("").to_string(), path, toolchain, archives, resources, import_defs,
-                         library_order, link_time, reasons });
+                         library_order, link_time, kind, base, exports_def, reasons });
     }
     Ok(out)
 }

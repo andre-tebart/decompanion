@@ -129,6 +129,9 @@ resources = ["res/game.rc"]        # the resource scripts RC compiles for the li
 import_defs = ["lib/mss32.def"]    # module definitions LIB /DEF makes import libraries of, for DLLs no SDK has
 library_order = ["kernel32.lib", "ddraw.lib", "LIBC.LIB"]  # every library of the link in search order (see Library order)
 link_time = "0x3f7a867a"           # the link's time stamp, through the toolchain's LNKCRT_TIME (see Link time stamp)
+kind = "gui"                       # gui, console or dll: LINK's /SUBSYSTEM:WINDOWS, /SUBSYSTEM:CONSOLE or /DLL (see The link line)
+base = "0x400000"                  # the preferred load address: LINK's /BASE
+exports_def = "src/server.def"     # a DLL's export module definition: LINK's /DEF (see Exports)
 reason.compiler = "..."            # every declaration carries its reason
 
 [toolchain]
@@ -226,6 +229,43 @@ After the link, when our Rich entries are the binary's in another order, the rep
 Rich header implies for the libraries with a comp id of their own: `Rich order: ours ...; the image's ...; read
 backwards as LINK's load order, the comp ids only one library carries give the image's search order mss32.lib <
 dxguid.lib < ddraw.lib < strmiids.lib (ours: ...): library_order can declare it`.
+
+### The link line
+
+LINK gets `/OPT:REF /OPT:ICF /MAP /VERBOSE`, the declared `kind` (`gui`: `/SUBSYSTEM:WINDOWS`, `console`:
+`/SUBSYSTEM:CONSOLE`, `dll`: `/DLL`), the declared `base` (`/BASE`), the declared `exports_def` (`/DEF`), the
+objects and the libraries; each declaration with its reason (`reason.kind`, ...). Nothing of the link line comes from
+the binary: without `kind` LINK picks the subsystem from the entry it finds, without `base` it takes its default. No
+other option goes to LINK (`/STACK`, `/HEAP`, `/FIXED`, `/ENTRY`, `/VERSION` stay LINK's defaults). The report's
+header note names the declaration for a field one sets: `header: 3 of 1024 bytes differ: ImageBase (ours 0x400000,
+the image's 0x10000000: base = "0x10000000" declares it), Subsystem (...: kind = "gui" declares it)`.
+
+The CRT start-up calls the user entry by its name (`WinMainCRTStartup` calls `WinMain`, `mainCRTStartup` `main`,
+`_DllMainCRTStartup` `DllMain`): the sources name the function at the binary's user entry so. dcp writes no stub
+that calls it under another name (a stub is code the original does not have); another name is a link error:
+`the CRT start-up calls WinMain; the function at the image's 0x0053ccf0 is named main_Unk53ccf0 in the sources: name
+it WinMain (dcp rename main_Unk53ccf0 WinMain)`. An unresolved name the binary gives a function the sources name
+otherwise is in the link's `renames` class.
+
+`/OPT:REF` drops what nothing references, the functions of the sources included: dcp passes no `/INCLUDE`. A
+function with an address of the binary that our link drops (LINK's `/VERBOSE` log: `Discarded _f from <object>`) is
+listed under `dropped=N`: `f  (0x00401000, unit net: /OPT:REF discarded it, nothing of ours references it; the
+original's link kept it, so something of the original references it that the sources lack)`. The original's link
+kept it, so the reference is missing from the sources (a caller without a source yet, a function pointer in data
+not defined yet, a call written another way). Once no name is `undrafted` a dropped function fails `dcp check`
+(`link:dropped=N`). Its grade is its object's, as before; it has no address in the linked image (the link map,
+`dcp run`'s symbols). A function the original's link dropped too has no address: `/* removed by /OPT:REF: ... */`.
+
+### Exports
+
+A DLL's exports come from a committed module definition, declared as `exports_def` with `reason.exports_def`; the
+link passes it to LINK as `/DEF`. A binary with exports and no `exports_def` is a link error and the open
+obligation `link.exports`. `dcp exports def` drafts it from the binary's export table (LIBRARY, each export by
+ordinal: `NAME @N`, `NAME=SYMBOL @N` when the sources name the function otherwise, `SYMBOL @N NONAME`, `DATA`, a
+forwarder `NAME = DLL.F @N`), written to the declared file (else `src/<target>.def`) when none is there yet, else
+printed. An export whose function has no source yet stays an unresolved name of the `undrafted` class. The report
+compares the linked export table with the binary's: `exports: the image's (3: names, ordinals, functions)`, else
+what differs (`exports: 3 (the image's 3): 1 only the image's: #3; 2 another ordinal: Init @2 (the image's @1), ...`).
 
 ### Aliases
 

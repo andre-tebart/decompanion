@@ -102,6 +102,19 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
                 Err(e) => Ok(io.report("resources extract", &[], Some(&e), 2)),
             }
         }
+        Cmd::Exports(ExportsArgs { sub: ExportsCmd::Def }) => {
+            let p = glue::config(sel, None)?;
+            match crate::link::exports_def_command(&p) {
+                Ok(x) => {
+                    io.report("exports def", &x.lines, None, 0);
+                    for l in &x.draft {
+                        io.say(l);
+                    }
+                    Ok(0)
+                }
+                Err(e) => Ok(io.report("exports def", &[], Some(&e), 2)),
+            }
+        }
         Cmd::Libs(LibsArgs { sub }) => match sub {
             LibsCmd::Candidates(LibsCandidatesArgs { force, verbose }) => {
                 let p = open(sel, None)?;

@@ -615,6 +615,13 @@ impl Image {
         Some((dd.va, [u32_at(&b, 12), u32_at(&b, 16), u32_at(&b, 20), u32_at(&b, 24), u32_at(&b, 28), u32_at(&b, 32), u32_at(&b, 36)]))
     }
 
+    /// The module name the export directory carries (LINK writes the .def's LIBRARY name, else the output's file
+    /// name); None without an export directory.
+    pub fn export_dll_name(&self) -> Option<String> {
+        let (_, [name, ..]) = self.export_header()?;
+        (name != 0).then(|| latin1(self.cstr(self.base.wrapping_add(name))))
+    }
+
     pub fn exports(&self) -> Vec<Export> {
         let Some(dd) = self.directory("export").cloned() else { return vec![] };
         let Some((_, [_, obase, nfunc, nnames, eat, ent, eot])) = self.export_header() else { return vec![] };
@@ -947,6 +954,7 @@ mod tests {
             Export { ordinal: 2, name: None, va: BASE + TEXT + 0x50, forwarder: None },
             Export { ordinal: 3, name: Some("Fwd".into()), va: d + 0x264, forwarder: Some("K32.Sleep".into()) },
         ]);
+        assert_eq!(i.export_dll_name().as_deref(), Some("net.dll"));
         let r = i.export_regions();
         assert_eq!(r[..4], [
             ("pe.export_dir".to_string(), d + 0x200, d + 0x228),

@@ -280,6 +280,33 @@ mod tests {
         crate::pe::Image::parse(d).unwrap()
     }
 
+    /// The link line from the declarations only: kind, base, the export module definition; no /INCLUDE.
+    #[test]
+    fn link_line_from_declarations() {
+        let job = |kind: Option<&str>, base: Option<u32>, def: Option<&str>| LinkJob {
+            env: vec![], cwd: "C:/p".into(), out: "C:/p/build/link/t/g.dll".into(), objects: vec!["C:/p/build/obj/a.obj".into()],
+            libraries: vec!["C:/vc/LIBC.LIB".into()], kind_option: kind.map(String::from), base, map_file: "C:/p/build/link/t/t.map".into(),
+            def_file: def.map(String::from), rsp: "build/link/t/link.rsp".into(),
+        };
+        let lib = rel_to("C:/p", "C:/vc/LIBC.LIB");
+        let a = link_args(&job(Some("/DLL"), Some(0x1000_0000), Some("C:/p/src/g.def")));
+        assert_eq!(a[7..], ["/DLL", "/BASE:0x10000000", "/DEF:src/g.def", "build/obj/a.obj", lib.as_str()]);
+        let a = link_args(&job(None, None, None));
+        assert_eq!(a[7..], ["build/obj/a.obj", lib.as_str()]);
+    }
+
+    #[test]
+    fn module_definition_lines() {
+        let e = |name: Option<&str>, ordinal: u32, internal: Option<&str>, data: bool, forwarder: Option<&str>, comment: &str| DefExport {
+            name: name.map(String::from), ordinal, internal: internal.map(String::from), data, forwarder: forwarder.map(String::from), comment: comment.into(),
+        };
+        let text = module_definition("server", &["drafted".into()], &[e(Some("Init"), 2, None, false, None, "0x10001000"),
+            e(Some("Run"), 1, Some("server_Run"), false, None, ""), e(None, 3, Some("hidden"), false, None, ""), e(None, 4, None, false, None, "no source"),
+            e(Some("Table"), 5, None, true, None, ""), e(Some("Fwd"), 6, None, false, Some("KERNEL32.Sleep"), "")]);
+        assert_eq!(text, "; drafted\nLIBRARY server\nEXPORTS\n    Run=server_Run @1\n    Init @2 ; 0x10001000\n    hidden @3 NONAME\n    ord4 @4 NONAME ; no source\n    \
+                          Table @5 DATA\n    Fwd = KERNEL32.Sleep @6\n");
+    }
+
     #[test]
     fn link_time_hook_of_the_toolchain() {
         use crate::pe::testpe::build;
@@ -332,12 +359,13 @@ pub struct LinkJob {
     pub out: String,
     pub objects: Vec<String>,
     pub libraries: Vec<String>,
-    pub dll: bool,
-    pub base: u32,
+    /// the declared kind's option (project::KINDS: /SUBSYSTEM:WINDOWS, /SUBSYSTEM:CONSOLE, /DLL); none: LINK's default
+    pub kind_option: Option<String>,
+    /// the declared base address (/BASE); none: LINK's default
+    pub base: Option<u32>,
     pub map_file: String,
+    /// the declared export module definition (/DEF)
     pub def_file: Option<String>,
-    pub includes: Vec<String>,
-    pub subsystem: String,
     pub rsp: String,
 }
 
@@ -360,25 +388,21 @@ pub fn rel_to(cwd: &str, p: &str) -> String {
     }
 }
 
-/// LINK.EXE's arguments: /NOLOGO /OUT /OPT:REF /OPT:ICF /MAP /VERBOSE (the log names every member LINK loads and
-/// every ICF group: dcp layout icf), /DLL /BASE /DEF for a dll, the subsystem, the objects in link order, one
-/// /INCLUDE per function symbol, the libraries.
+/// LINK.EXE's arguments: /NOLOGO /OUT /OPT:REF /OPT:ICF /MAP /VERBOSE (the log names every member LINK loads, every
+/// ICF group (dcp layout icf) and every function /OPT:REF discards), the declared kind's option, /BASE and /DEF, the
+/// objects in link order, the libraries. Nothing of it comes from the image.
 pub fn link_args(job: &LinkJob) -> Vec<String> {
     let rel = |p: &str| rel_to(&job.cwd, p);
     let mut args = vec!["/NOLOGO".to_string(), format!("/OUT:{}", rel(&job.out)), "/OPT:REF".into(), "/OPT:ICF".into(),
                         format!("/MAP:{}", rel(&job.map_file)), "/MACHINE:IX86".into(), "/VERBOSE".into()];
-    if job.dll {
-        args.push("/DLL".into());
-        args.push(format!("/BASE:{:#x}", job.base));
-        if let Some(d) = &job.def_file {
-            args.push(format!("/DEF:{}", rel(d)));
-        }
+    args.extend(job.kind_option.clone());
+    if let Some(b) = job.base {
+        args.push(format!("/BASE:{b:#x}"));
     }
-    if !job.subsystem.is_empty() {
-        args.push(format!("/SUBSYSTEM:{}", match job.subsystem.as_str() { "gui" => "WINDOWS", "console" => "CONSOLE", s => s }));
+    if let Some(d) = &job.def_file {
+        args.push(format!("/DEF:{}", rel(d)));
     }
     args.extend(job.objects.iter().map(|o| rel(o)));
-    args.extend(job.includes.iter().map(|s| format!("/INCLUDE:{s}")));
     args.extend(job.libraries.iter().map(|l| rel(l)));
     args
 }
@@ -415,24 +439,6 @@ impl Tools {
             return Ok(Some(format!("LIB.EXE failed: {}", format!("{out}{err}").trim().chars().take(300).collect::<String>())));
         }
         Ok(None)
-    }
-
-    /// The CRT start-up calls DllMain / WinMain / main: when the function at the user entry has another name in the
-    /// sources, a stub calling it is written to out_dir/entry.c and compiled; None when no stub is needed.
-    pub fn entry_object(&self, kind: &str, out_dir: &str, user: Option<&str>) -> Result<Option<String>, String> {
-        let expected = match kind { "dll" => "DllMain", "gui" => "WinMain", "console" => "main", _ => return Ok(None) };
-        let Some(user) = user.filter(|u| *u != expected) else { return Ok(None) };
-        let text = match kind {
-            "dll" => format!("#include <windows.h>\nBOOL WINAPI {user}(HINSTANCE h, DWORD reason, LPVOID reserved);\nBOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved)\n{{\n    return {user}(h, reason, reserved);\n}}\n"),
-            "gui" => format!("#include <windows.h>\nint WINAPI {user}(HINSTANCE h, HINSTANCE prev, LPSTR cmd, int show);\nint WINAPI WinMain(HINSTANCE h, HINSTANCE prev, LPSTR cmd, int show)\n{{\n    return {user}(h, prev, cmd, show);\n}}\n"),
-            _ => format!("int {user}(int argc, char **argv);\nint main(int argc, char **argv)\n{{\n    return {user}(argc, argv);\n}}\n"),
-        };
-        std::fs::write(Path::new(out_dir).join("entry.c"), text).map_err(|e| e.to_string())?;
-        let r = self.compile("entry.c", "entry.obj", &["/O2".into(), "/Gy".into()], &[], out_dir)?;
-        if !r.ok {
-            return Err(format!("the entry stub does not compile:\n{}", r.log));
-        }
-        Ok(Some(native_path(&format!("{out_dir}/entry.obj"))))
     }
 
     /// Whether this toolchain's LINK.EXE honours LNKCRT_TIME (link_time_hook on VC98/Bin's LINK.EXE and
@@ -480,16 +486,41 @@ pub fn link_time_hook(link: &crate::pe::Image, lnkcrt: Option<&crate::pe::Image>
     }
 }
 
-/// LIBRARY <name> / EXPORTS <name> @<ordinal> (NONAME for an export without a name).
-pub fn module_definition(name: &str, exports: &[&crate::pe::Export]) -> String {
-    let mut es: Vec<&&crate::pe::Export> = exports.iter().collect();
+/// One entry of a module definition's EXPORTS: the export's name (None: by ordinal only, NONAME), its ordinal, the
+/// symbol of the sources when another than the name (or the name of a NONAME export), DATA, a forwarder
+/// (`DLL.name`), a comment.
+pub struct DefExport {
+    pub name: Option<String>,
+    pub ordinal: u32,
+    pub internal: Option<String>,
+    pub data: bool,
+    pub forwarder: Option<String>,
+    pub comment: String,
+}
+
+/// A module definition: the comment lines, LIBRARY <name>, EXPORTS with one line per export by ordinal: `name @N`,
+/// `name=symbol @N`, `name = DLL.f @N` (a forwarder), `symbol @N NONAME`, DATA for a datum.
+pub fn module_definition(library: &str, head: &[String], exports: &[DefExport]) -> String {
+    let mut es: Vec<&DefExport> = exports.iter().collect();
     es.sort_by_key(|e| e.ordinal);
-    let mut lines = vec![format!("LIBRARY {name}"), "EXPORTS".to_string()];
+    let mut lines: Vec<String> = head.iter().map(|h| format!("; {h}")).collect();
+    lines.push(format!("LIBRARY {library}"));
+    lines.push("EXPORTS".into());
     for e in es {
-        lines.push(match &e.name {
-            Some(n) => format!("    {n} @{}", e.ordinal),
-            None => format!("    Ord{} @{} NONAME", e.ordinal, e.ordinal),
-        });
+        let mut l = match (&e.name, &e.forwarder, &e.internal) {
+            (Some(n), Some(f), _) => format!("    {n} = {f} @{}", e.ordinal),
+            (Some(n), None, Some(i)) => format!("    {n}={i} @{}", e.ordinal),
+            (Some(n), None, None) => format!("    {n} @{}", e.ordinal),
+            (None, _, Some(i)) => format!("    {i} @{} NONAME", e.ordinal),
+            (None, _, None) => format!("    ord{0} @{0} NONAME", e.ordinal),
+        };
+        if e.data {
+            l += " DATA";
+        }
+        if !e.comment.is_empty() {
+            l += &format!(" ; {}", e.comment);
+        }
+        lines.push(l);
     }
     lines.join("\n") + "\n"
 }

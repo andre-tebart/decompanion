@@ -803,7 +803,7 @@ pub fn link_command(p: &crate::project::Project) -> Result<(Vec<String>, bool, O
 /// A link report's lines (the record, the unresolved externals by class, notes, errors) and whether it linked.
 pub(crate) fn link_report_lines(r: &crate::link::LinkReport) -> (Vec<String>, bool) {
     let n: usize = r.unresolved.iter().map(|(_, v)| v.len()).sum();
-    let mut head = record(&[("link", s(r.target.clone())), ("ok", Tok::B(r.ok)), ("objects", Tok::I(r.objects as i64)), ("includes", Tok::I(r.includes as i64)),
+    let mut head = record(&[("link", s(r.target.clone())), ("ok", Tok::B(r.ok)), ("objects", Tok::I(r.objects as i64)), ("dropped", Tok::I(r.dropped.len() as i64)),
                             ("unresolved", Tok::I(n as i64)), ("errors", Tok::I(r.errors.len() as i64)), ("out", os(Some(r.out.clone()).filter(|o| !o.is_empty()))),
                             ("cached", Tok::B(r.cached)), ("ms", Tok::I(r.ms))]);
     if !r.skipped.is_empty() {
@@ -817,6 +817,10 @@ pub(crate) fn link_report_lines(r: &crate::link::LinkReport) -> (Vec<String>, bo
             out.push(format!("  unresolved {k}={}", lines.len()));
             out.extend(lines.iter().take(20).map(|l| format!("    {l}")));
         }
+    }
+    if !r.dropped.is_empty() {
+        out.push(format!("  dropped={}", r.dropped.len()));
+        out.extend(r.dropped.iter().take(20).map(|l| format!("    {l}")));
     }
     out.extend(r.notes.iter().map(|x| format!("  note {x}")));
     out.extend(r.errors.iter().take(20).map(|x| format!("  error {x}")));
@@ -839,16 +843,22 @@ pub(crate) fn link_lines(p: &crate::project::Project) -> Result<(Vec<String>, bo
     let removed = if r.ok { crate::link::removed_but_linked(p, &r.map).map_err(err)? } else { vec![] };
     out.extend(removed.iter().map(|l| format!("  {l}")));
     let class = |k: &str| r.unresolved.iter().find(|(c, _)| c == k).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
+    // the original's functions /OPT:REF discarded: a fault of the sources once none is undrafted (before, the
+    // reference may lie in a function without a source yet)
+    let dropped: &[String] = if r.ok && class("undrafted").is_empty() { &r.dropped } else { &[] };
     let reason = if !r.ok {
         let classes: Vec<String> = r.unresolved.iter().filter(|(k, v)| !v.is_empty() && k != "undrafted").map(|(k, v)| format!("{k}={}", v.len())).collect();
         Some(format!("link:{}{}", classes.join(","), if r.errors.is_empty() { String::new() } else { format!(",errors={}", r.errors.len()) }))
-    } else if !layout.is_empty() || !removed.is_empty() {
+    } else if !layout.is_empty() || !removed.is_empty() || !dropped.is_empty() {
         let mut v = vec![];
         if !layout.is_empty() {
             v.push(format!("layout={}", layout.len()));
         }
         if !removed.is_empty() {
             v.push(format!("removed={}", removed.len()));
+        }
+        if !dropped.is_empty() {
+            v.push(format!("dropped={}", dropped.len()));
         }
         Some(format!("link:{}", v.join(",")))
     } else {
@@ -863,7 +873,8 @@ pub(crate) fn link_lines(p: &crate::project::Project) -> Result<(Vec<String>, bo
     }
     gate.extend(layout.iter().take(10).map(|l| format!("    {l}")));
     gate.extend(removed.iter().take(10).map(|l| format!("    {l}")));
-    Ok((out, r.ok && layout.is_empty() && removed.is_empty(), reason, class("undrafted").len(), gate))
+    gate.extend(dropped.iter().take(10).map(|l| format!("    dropped: {l}")));
+    Ok((out, r.ok && layout.is_empty() && removed.is_empty() && dropped.is_empty(), reason, class("undrafted").len(), gate))
 }
 
 // ------------------------------------------------------------------------------------------------ probe

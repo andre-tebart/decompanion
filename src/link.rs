@@ -18,7 +18,8 @@ pub struct LinkReport {
     pub ok: bool,
     pub skipped: String,
     pub objects: usize,
-    pub includes: usize,
+    /// the functions of the sources with an address of the image that /OPT:REF discarded (dropped_lines)
+    pub dropped: Vec<String>,
     pub unresolved: Vec<(String, Vec<String>)>, // class -> lines, in CLASSES order
     pub errors: Vec<String>,
     pub notes: Vec<String>,
@@ -225,6 +226,12 @@ impl Ctx<'_> {
             if addrs.is_empty() {
                 if let Some(r) = registered.get(&cn) {
                     addrs = r.clone();
+                }
+                // the image's name of a function the sources name otherwise (the user entry the CRT start-up calls,
+                // an export, a declared name)
+                if let Some(&a) = addrs.iter().find(|a| func_at.get(a).is_some_and(|n| *n != cn)) {
+                    out.get_mut("renames").unwrap().push(format!("{u}  ->  {}  ({a:#010x}, the image's name {cn}: dcp rename {} {cn})", func_at[&a], func_at[&a]));
+                    continue;
                 }
             }
             let open_at: Vec<i64> = addrs.iter().copied().filter(|a| {
@@ -596,7 +603,18 @@ pub fn header_note(ours: &crate::pe::Image, image: &crate::pe::Image) -> String 
             _ => d.get(o..o + w).map(|b| format!("{:?}", String::from_utf8_lossy(b).trim_end_matches('\0'))).unwrap_or_else(|| "none".into()),
         }
     };
-    let field = |name: String, o: usize, w: usize| format!("{name} (ours {}, the image's {})", value(x, o, w), value(y, o, w));
+    // the fields a declaration of the target sets (kind: /SUBSYSTEM, /DLL; base: /BASE): the declaration that gives
+    // the image's value
+    let declares = |name: &str, o: usize| -> String {
+        let dll_bit = |d: &[u8]| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) & 0x2000);
+        match name {
+            "ImageBase" => u32_of(y, o).map(|b| format!(": base = \"{b:#x}\" declares it")).unwrap_or_default(),
+            "Subsystem" => format!(": kind = \"{}\" declares it", image.kind()),
+            "Characteristics" if dll_bit(x) != dll_bit(y) => format!(": kind = \"{}\" declares it", image.kind()),
+            _ => String::new(),
+        }
+    };
+    let field = |name: String, o: usize, w: usize| format!("{name} (ours {}, the image's {}{})", value(x, o, w), value(y, o, w), declares(&name, o));
     let in_rich = |i: usize| rich.is_some_and(|(a, b)| a <= i && i < b) || rich_ours.is_some_and(|(a, b)| a <= i && i < b);
     let mut labels: Vec<String> = vec![];
     for &i in &differ {
@@ -862,6 +880,169 @@ fn data_notes(img: &crate::pe::Image, archives: &[String], map_file: &str) -> Ve
     out
 }
 
+/// The image's exports whose function has no source yet ((address, line)) added to the undrafted class, but for
+/// the ones whose address LINK's unresolved names list already (the export module definition names them).
+fn add_open_exports(unresolved: &mut [(String, Vec<String>)], open: &[(u32, String)]) {
+    let u = &mut unresolved.iter_mut().find(|x| x.0 == "undrafted").unwrap().1;
+    for (va, line) in open {
+        let at = format!("at {va:#010x} yet)");
+        if !u.iter().any(|l| l.ends_with(&at)) {
+            u.push(line.clone());
+        }
+    }
+}
+
+/// The user entries the CRT start-up calls ((address, the name it calls: WinMain, main, DllMain)) that the sources
+/// name otherwise: one error each. No stub calls them under the other name: a stub is code the original does not
+/// have, so the sources name the function as the CRT does.
+pub fn entry_errors(entries: &[(i64, String)], src_names: &HashMap<i64, String>) -> Vec<String> {
+    entries.iter().filter_map(|(a, want)| {
+        let have = src_names.get(a).filter(|h| *h != want)?;
+        Some(format!("the CRT start-up calls {want}; the function at the image's {a:#010x} is named {have} in the sources: name it {want} \
+                      (dcp rename {have} {want})"))
+    }).collect()
+}
+
+/// The functions of the sources with an address of the image that /OPT:REF discarded: LINK's /VERBOSE log lists
+/// `Discarded _f from <object>` for each, an object of the command line by its file name (`unit`: the unit of an
+/// object of ours, None for another; `addr`: a function's address by its C name, None for one the image does not
+/// have). The original's link kept them, so something of the original referenced them that our sources lack: one
+/// line each, by address.
+pub fn dropped_lines(log: &str, unit: &dyn Fn(&str) -> Option<String>, addr: &dyn Fn(&str) -> Option<i64>) -> Vec<String> {
+    let mut out: BTreeMap<i64, String> = BTreeMap::new();
+    for l in log.lines() {
+        let Some((sym, obj)) = l.trim().strip_prefix("Discarded ").and_then(|r| r.split_once(" from ")) else { continue };
+        if obj.contains('(') {
+            continue; // a library member: LIB(member.obj)
+        }
+        let obj = obj.trim();
+        let Some(u) = unit(obj.rsplit(['/', '\\']).next().unwrap_or(obj)) else { continue };
+        let name = undecorated(sym);
+        if let Some(a) = addr(name) {
+            out.entry(a).or_insert_with(|| format!("{name}  ({a:#010x}, unit {u}: /OPT:REF discarded it, nothing of ours references it; the original's \
+                                                    link kept it, so something of the original references it that the sources lack)"));
+        }
+    }
+    out.into_values().collect()
+}
+
+/// Our export table against the image's: `exports: the image's (N: names, ordinals, functions)` when every export
+/// has the image's name and ordinal and names the function the sources have at the image's address (`ours_at`: the
+/// C name at an address of our link, the map's; `src_at`: the source name at an address of the image), else what
+/// differs. Nothing when neither has exports.
+pub fn exports_note(ours: &[crate::pe::Export], image: &[crate::pe::Export], names: (Option<String>, Option<String>),
+                    ours_at: &dyn Fn(u32) -> Option<String>, src_at: &dyn Fn(u32) -> Option<String>) -> Option<String> {
+    if ours.is_empty() && image.is_empty() {
+        return None;
+    }
+    let key = |e: &crate::pe::Export| e.name.clone().unwrap_or_else(|| format!("#{}", e.ordinal));
+    let find = |e: &crate::pe::Export| ours.iter().find(|o| if e.name.is_some() { o.name == e.name } else { o.name.is_none() && o.ordinal == e.ordinal });
+    let (mut only_image, mut ordinal, mut function, mut forwarder) = (vec![], vec![], vec![], vec![]);
+    for e in image {
+        let Some(o) = find(e) else {
+            only_image.push(key(e));
+            continue;
+        };
+        if o.ordinal != e.ordinal {
+            ordinal.push(format!("{} @{} (the image's @{})", key(e), o.ordinal, e.ordinal));
+        }
+        if o.forwarder != e.forwarder {
+            forwarder.push(format!("{} {} (the image's {})", key(e), o.forwarder.as_deref().unwrap_or("no forwarder"), e.forwarder.as_deref().unwrap_or("none")));
+        } else if e.forwarder.is_none() {
+            let want = src_at(e.va);
+            let have = ours_at(o.va);
+            if want.is_some() && have != want {
+                function.push(format!("{} {} (the image's {})", key(e), have.unwrap_or_else(|| format!("{:#010x}", o.va)), want.unwrap_or_default()));
+            }
+        }
+    }
+    let only_ours: Vec<String> = ours.iter().filter(|o| !image.iter().any(|e| find(e).is_some_and(|f| std::ptr::eq(f, *o)))).map(key).collect();
+    let list = |v: &[String]| format!("{}{}", v.iter().take(5).cloned().collect::<Vec<_>>().join(", "), if v.len() > 5 { format!(" (+{})", v.len() - 5) } else { String::new() });
+    let mut parts = vec![];
+    if names.0 != names.1 {
+        parts.push(format!("the module name {} (the image's {}: the definition's LIBRARY)", names.0.unwrap_or_else(|| "none".into()),
+                           names.1.unwrap_or_else(|| "none".into())));
+    }
+    for (what, v) in [("only the image's", &only_image), ("only ours", &only_ours), ("another ordinal", &ordinal), ("another function", &function),
+                      ("another forwarder", &forwarder)] {
+        if !v.is_empty() {
+            parts.push(format!("{} {what}: {}", v.len(), list(v)));
+        }
+    }
+    if parts.is_empty() {
+        return Some(format!("exports: the image's ({}: names, ordinals, functions)", image.len()));
+    }
+    Some(format!("exports: {} (the image's {}): {}", ours.len(), image.len(), parts.join("; ")))
+}
+
+/// The draft of the image's export module definition: LIBRARY (the export directory's module name, `.dll` left
+/// out), EXPORTS each export by ordinal with its name, the source symbol when it is another one (`src_at`: the C
+/// name the sources give an address), NONAME, DATA for an export outside the code, a forwarder, the address as a
+/// comment.
+pub fn draft_exports_def(img: &crate::pe::Image, src_at: &dyn Fn(u32) -> Option<String>, rel: &str) -> String {
+    let module = img.export_dll_name().unwrap_or_default();
+    let library = module.strip_suffix(".dll").unwrap_or(&module);
+    let head = vec![format!("{module}: the module definition dcp exports def drafted from the image's export table; commit it and declare it"),
+                    format!("in decompanion.toml (exports_def = \"{rel}\" with reason.exports_def). The link passes it to LINK as /DEF."),
+                    "An entry NAME exports the function or datum the sources name NAME; NAME=SYMBOL one they name SYMBOL; @N is the".into(),
+                    "ordinal, NONAME an export by ordinal only, DATA a datum.".into()];
+    let exports: Vec<crate::vc6::DefExport> = img.exports().into_iter().map(|e| {
+        let src = if e.forwarder.is_none() { src_at(e.va) } else { None };
+        let data = e.forwarder.is_none() && img.section_of(e.va).is_some_and(|s| !s.holds_code());
+        let comment = match (&e.forwarder, &src) {
+            (Some(_), _) => String::new(),
+            (None, Some(_)) => format!("{:#010x}", e.va),
+            (None, None) => format!("{:#010x}, no source yet", e.va),
+        };
+        let internal = src.filter(|s| e.name.as_deref() != Some(s.as_str()));
+        crate::vc6::DefExport { name: e.name, ordinal: e.ordinal, internal, data, forwarder: e.forwarder, comment }
+    }).collect();
+    crate::vc6::module_definition(library, &head, &exports)
+}
+
+/// What `dcp exports def` did: its lines, and the draft to print when the file is there already.
+pub struct ExportsDraft {
+    pub lines: Vec<String>,
+    pub draft: Vec<String>,
+}
+
+/// `dcp exports def`: the draft of the target's export module definition (draft_exports_def, the source names of
+/// the store's last refresh), written to the declared exports_def, else src/<target>.def, when no file is there
+/// yet; else returned to print.
+pub fn exports_def_command(p: &Project) -> Result<ExportsDraft, String> {
+    use crate::cliread::{record, Tok};
+    let img = crate::image(&p.target.path).map_err(|e| e.to_string())?;
+    let exports = img.exports();
+    if exports.is_empty() {
+        return Err("the image exports nothing: its link takes no module definition".into());
+    }
+    let db = p.store_path();
+    crate::storedb::st_open(&db).map_err(|e| e.to_string())?;
+    let src: HashMap<i64, String> = crate::with_db(&db, |c| store::claims_of(c, &db, "source", None, |_| true)).map_err(|e| e.to_string())?
+        .iter().filter(|f| &*f.rule == "L.src" && matches!(f.s("what"), Some("func" | "data"))).map(|f| (f.lo, f.s("symbol").unwrap_or("").to_string())).collect();
+    let (decl, _) = p.exports_def_decl();
+    let rel = decl.clone().unwrap_or_else(|| format!("src/{}.def", p.target_name));
+    let text = draft_exports_def(&img, &|va| src.get(&(va as i64)).cloned(), &rel);
+    let named = exports.iter().filter(|e| e.name.is_some()).count();
+    let open = exports.iter().filter(|e| e.forwarder.is_none() && !src.contains_key(&(e.va as i64))).count();
+    let mut lines = vec![record(&[("exports", Tok::S(img.export_dll_name().unwrap_or_default())), ("entries", Tok::I(exports.len() as i64)),
+                                  ("by_name", Tok::I(named as i64)), ("by_ordinal", Tok::I((exports.len() - named) as i64)),
+                                  ("forwarders", Tok::I(exports.iter().filter(|e| e.forwarder.is_some()).count() as i64)), ("no_source", Tok::I(open as i64))])];
+    let path = p.expand(&rel);
+    if Path::new(&path).exists() {
+        lines.push(format!("def: {rel} exists: the draft follows (not written)"));
+        return Ok(ExportsDraft { lines, draft: text.lines().map(String::from).collect() });
+    }
+    if let Some(parent) = Path::new(&path).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    std::fs::write(&path, &text).map_err(|e| format!("{path}: {e}"))?;
+    lines.push(format!("def: wrote the draft {rel}{}", if decl.is_some() { String::new() } else {
+        format!(" (declare it: exports_def = \"{rel}\" in [target] of decompanion.toml, with reason.exports_def)")
+    }));
+    Ok(ExportsDraft { lines, draft: vec![] })
+}
+
 /// The full link of the current target.
 pub fn full_link(p: &Project) -> Result<LinkReport, String> {
     full_link_with(p, None)
@@ -927,36 +1108,18 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     rep.objects = objs.len();
     rep.linked = objs.clone();
     rep.map = native_path(&format!("{out_dir}/{}.map", p.target_name));
-    let mut includes: Vec<String> = vec![];
-    for (u, o) in &parsed {
-        if lib_of(u).is_some() {
-            continue;
-        }
-        for k in o.functions() {
-            if o.symbols[k].external() {
-                includes.push(o.symbols[k].name.clone());
-            }
-        }
-    }
-    let kind = img.kind();
     let names = x.facts("name")?;
-    let entry_at: BTreeSet<i64> = names.iter().filter(|f| f.s("origin") == Some("entry")).map(|f| f.lo).collect();
     let src_names: HashMap<i64, String> = x.facts("source")?.iter().filter(|f| f.s("what") == Some("func") && &*f.rule == "L.src")
         .map(|f| (f.lo, f.s("symbol").unwrap_or("").to_string())).collect();
-    // /INCLUDE keeps a function /OPT:REF would drop: only the functions the original has (a source with an address).
-    // A function of ours without one (zlib's API the game never calls, `/* unlinked */`) goes through /OPT:REF as in
-    // the original's link: kept when something references it, dropped otherwise.
-    let in_original: HashSet<&str> = src_names.values().map(|s| s.as_str()).collect();
-    includes.retain(|s| in_original.contains(undecorated(s)));
-    rep.includes = includes.len();
-    let user = entry_at.iter().find_map(|a| src_names.get(a)).cloned();
-    let mut extra: Vec<String> = vec![];
-    if let Some(e) = x.tools.entry_object(kind, &out_dir, user.as_deref())? {
-        extra.push(e);
-    }
+    // the user entry the CRT start-up calls (S.entry.user: WinMain, main, DllMain at the image's address): the sources
+    // name it so, no stub calls it under another name (a stub is code the original does not have)
+    let entries: Vec<(i64, String)> = names.iter().filter(|f| f.s("origin") == Some("entry")).map(|f| (f.lo, f.s("name").unwrap_or("").to_string())).collect();
+    rep.errors.extend(entry_errors(&entries, &src_names));
     // no generated object: a name that is another name of a datum stays unresolved (classify: aliases); the
-    // aliases.obj an earlier dcp wrote goes
-    let _ = std::fs::remove_file(native_path(&format!("{out_dir}/aliases.obj")));
+    // aliases.obj and entry.c / entry.obj an earlier dcp wrote go
+    for f in ["aliases.obj", "entry.c", "entry.obj"] {
+        let _ = std::fs::remove_file(native_path(&format!("{out_dir}/{f}")));
+    }
     let mut declared: Vec<String> = p.lib_archives().unwrap_or_default();
     let mut missing_libs = vec![];
     let imports = img.imports();
@@ -1078,22 +1241,30 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
         }
     }
     rep.errors.extend(missing_libs);
-    let stem = Path::new(&target.path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut def_file = None;
-    let mut open_exports = vec![];
-    if img.is_dll {
-        let path = native_path(&format!("{out_dir}/{}.def", p.target_name));
-        let exports = img.exports();
-        let exports: Vec<&crate::pe::Export> = exports.iter().filter(|e| e.forwarder.is_none()).collect();
-        open_exports = exports.iter().filter(|e| !src_names.contains_key(&(e.va as i64)))
-            .map(|e| format!("{}  (export, no source at {:#010x} yet)", e.name.clone().unwrap_or_else(|| format!("#{}", e.ordinal)), e.va)).collect();
-        let mine: Vec<&crate::pe::Export> = exports.iter().copied().filter(|e| src_names.contains_key(&(e.va as i64))).collect();
-        let text = crate::vc6::module_definition(&stem, &mine);
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
-            std::fs::write(&path, &text).map_err(|e| e.to_string())?;
+    // the declared kind, base address and export module definition: LINK's /SUBSYSTEM or /DLL, /BASE, /DEF; the
+    // image's header and export table are facts to compare after the link (header_note, exports_note), never inputs
+    let (kind, kind_reason) = p.kind_decl();
+    let (base, base_reason) = p.base_decl();
+    let (exports_def, def_reason) = p.exports_def_decl();
+    for (key, declared, reason) in [("kind", kind.is_some(), &kind_reason), ("base", base.is_some(), &base_reason), ("exports_def", exports_def.is_some(), &def_reason)] {
+        if declared && reason.is_empty() {
+            rep.errors.push(format!("{key} is declared without a reason (reason.{key})"));
         }
-        def_file = Some(path);
     }
+    let kind_option = kind.as_deref().and_then(|k| crate::project::KINDS.iter().find(|x| x.0 == k)).map(|x| x.1.to_string());
+    let image_exports = img.exports();
+    let def_file = exports_def.as_deref().map(|r| p.expand(r));
+    if let (Some(rel), Some(path)) = (&exports_def, &def_file) {
+        if !Path::new(path).exists() {
+            rep.errors.push(format!("exports_def {rel}: no such file (dcp exports def drafts it)"));
+        }
+    } else if !image_exports.is_empty() {
+        rep.errors.push(format!("the image exports {} name(s) and the target declares no exports_def (dcp exports def drafts the module definition)",
+                                image_exports.len()));
+    }
+    // the image's exports whose function has no source yet: a fact of the image, listed with the undrafted names
+    let open_exports: Vec<(u32, String)> = image_exports.iter().filter(|e| e.forwarder.is_none() && !src_names.contains_key(&(e.va as i64)))
+        .map(|e| (e.va, format!("{}  (export, no source at {:#010x} yet)", e.name.clone().unwrap_or_else(|| format!("#{}", e.ordinal)), e.va))).collect();
     // the declared resource scripts through RC (resources.rs): the .res files go last, LINK runs CVTRES on them
     let mut res_files: Vec<String> = vec![];
     let mut res_keys: Vec<String> = vec![];
@@ -1110,18 +1281,18 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
         }
     }
     let out = native_path(&format!("{out_dir}/{}", name_of(&target.path)));
-    let objects: Vec<String> = extra.iter().cloned().chain(objs.iter().map(|o| o.1.clone())).chain(res_files).collect();
+    let objects: Vec<String> = objs.iter().map(|o| o.1.clone()).chain(res_files).collect();
     let job = LinkJob {
-        env: link_env.clone(), cwd: root.clone(), out: out.clone(), objects: objects.clone(), libraries: libs.clone(), dll: img.is_dll, base: img.base,
-        map_file: native_path(&format!("{out_dir}/{}.map", p.target_name)), def_file: def_file.clone(), includes: includes.clone(),
-        subsystem: if kind == "gui" || kind == "console" { kind.to_string() } else { String::new() },
-        rsp: native_path(&format!("{out_dir}/link.rsp")),
+        env: link_env.clone(), cwd: root.clone(), out: out.clone(), objects: objects.clone(), libraries: libs.clone(), kind_option: kind_option.clone(), base,
+        map_file: native_path(&format!("{out_dir}/{}.map", p.target_name)), def_file: def_file.clone(), rsp: native_path(&format!("{out_dir}/link.rsp")),
     };
     rep.out = crate::vc6::rel_to(&root, &out);
-    let mut parts = vec![serde_json::to_string(&objects.iter().chain(&libs).chain(&includes).collect::<Vec<_>>()).unwrap_or_default()];
+    let mut parts = vec![serde_json::to_string(&objects.iter().chain(&libs).collect::<Vec<_>>()).unwrap_or_default()];
     parts.extend(objects.iter().chain(&libs).map(|f| file_digest(f)));
-    parts.push(def_file.as_deref().map(file_digest).unwrap_or_default());
-    parts.push(img.base.to_string());
+    parts.push(def_file.as_deref().map(|d| format!("{d}:{}", file_digest(d))).unwrap_or_default());
+    parts.push(format!("kind:{kind_option:?} base:{base:?}"));
+    parts.push("exports-notes:1".into());
+    parts.push("dropped:1".into());
     parts.push("iat-notes:verbose".into());
     parts.push("hint-notes:1".into());
     parts.push(format!("implib:{}", defs.iter().map(|d| d.key.as_str()).collect::<Vec<_>>().join(",")));
@@ -1145,14 +1316,15 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
         let raw = lines(&h["raw"]);
         rep.unresolved = x.classify(&raw)?;
         rep.cached = true;
-        rep.unresolved.iter_mut().find(|x| x.0 == "undrafted").unwrap().1.extend(open_exports);
+        add_open_exports(&mut rep.unresolved, &open_exports);
         let now = unresolved_json(&rep.unresolved);
         if h.get("unresolved") != Some(&now) {
             h["unresolved"] = now;
             std::fs::write(&cache, serde_json::to_string(&h).unwrap_or_default()).map_err(|e| e.to_string())?;
         }
         rep.notes.extend(lines(&h["iat"]).into_iter().chain(lines(&h["hints"])).chain(lines(&h["rsrc"])).chain(lines(&h["data"]))
-            .chain(lines(&h["header"])).chain(lines(&h["rich"])));
+            .chain(lines(&h["header"])).chain(lines(&h["exports"])).chain(lines(&h["rich"])));
+        rep.dropped = lines(&h["dropped"]);
         rep.errors.extend(lines(&h["errors"]));
         settle(&mut rep, h["link_ok"].as_bool() == Some(true), !raw.is_empty());
         rep.ms = t0.elapsed().as_millis() as i64;
@@ -1161,7 +1333,7 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     let _ = std::fs::remove_file(&out);
     let mut res = x.tools.link(&job)?;
     std::fs::write(native_path(&format!("{out_dir}/link.log")), &res.log).map_err(|e| e.to_string())?;
-    let (mut iat, mut hints, mut rsrc, mut data, mut header) = (vec![], vec![], vec![], vec![], vec![]);
+    let (mut iat, mut hints, mut rsrc, mut data, mut header, mut exports) = (vec![], vec![], vec![], vec![], vec![], vec![]);
     if res.ok {
         match std::fs::read(&out).map_err(|e| format!("{out}: {e}")).and_then(crate::pe::Image::parse) {
             Ok(ours) => {
@@ -1173,22 +1345,32 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
                 rsrc = resource_notes(ours.resources(), img.resources());
                 data = data_notes(&img, &data_archives, &job.map_file);
                 header.push(header_note(&ours, &img));
+                let map_text = std::fs::read_to_string(&job.map_file).unwrap_or_default();
+                let mut at: HashMap<u32, String> = HashMap::new();
+                for (va, _, name, _) in crate::debugger::map_rows(&map_text).0 {
+                    at.entry(va).or_insert_with(|| crate::debugger::c_name(&name));
+                }
+                exports.extend(exports_note(&ours.exports(), &image_exports, (ours.export_dll_name(), img.export_dll_name()), &|va| at.get(&va).cloned(), &|va| src_names.get(&(va as i64)).cloned()));
                 rich.extend(rich_order_note(&img.rich(), &ours.rich(), &lib_ids, &own));
             }
             Err(e) => res.errors.push(format!("the linked image: {e}")),
         }
-        rep.notes.extend(iat.iter().chain(&hints).chain(&rsrc).chain(&data).chain(&header).chain(&rich).cloned());
+        rep.notes.extend(iat.iter().chain(&hints).chain(&rsrc).chain(&data).chain(&header).chain(&exports).chain(&rich).cloned());
     }
+    // the functions of the original that /OPT:REF discarded from our objects (LINK's /VERBOSE log)
+    let unit_of: HashMap<String, String> = objs.iter().map(|(u, o)| (name_of(o).to_lowercase(), u.clone())).collect();
+    let addr_of: HashMap<&str, i64> = src_names.iter().map(|(a, n)| (n.as_str(), *a)).collect();
+    rep.dropped = dropped_lines(&res.log, &|o| unit_of.get(&o.to_lowercase()).cloned(), &|n| addr_of.get(n).copied());
     res.errors.extend(unresolved_imports(&res.unresolved, &imports, &lib_of_dll));
     rep.unresolved = x.classify(&res.unresolved)?;
-    rep.unresolved.iter_mut().find(|x| x.0 == "undrafted").unwrap().1.extend(open_exports);
+    add_open_exports(&mut rep.unresolved, &open_exports);
     rep.errors.extend(res.errors.iter().cloned());
     settle(&mut rep, res.ok, !res.unresolved.is_empty());
     for (k, ls) in &rep.unresolved {
         std::fs::write(native_path(&format!("{out_dir}/unresolved-{k}.txt")), ls.iter().map(|l| format!("{l}\n")).collect::<String>()).map_err(|e| e.to_string())?;
     }
     let j = json!({"key": key, "ok": rep.ok, "link_ok": res.ok, "raw": res.unresolved, "unresolved": unresolved_json(&rep.unresolved), "errors": res.errors, "iat": iat, "hints": hints, "rsrc": rsrc, "data": data,
-                   "header": header, "rich": rich});
+                   "header": header, "exports": exports, "rich": rich, "dropped": rep.dropped});
     std::fs::write(&cache, serde_json::to_string(&j).unwrap_or_default()).map_err(|e| e.to_string())?;
     rep.ms = t0.elapsed().as_millis() as i64;
     Ok(rep)
@@ -1383,5 +1565,78 @@ mod tests {
         ours[pe + 8..pe + 12].copy_from_slice(&0x6000_0000u32.to_le_bytes());
         assert_eq!(header_note(&parse(ours), &image),
                    "header: 10 of 1024 bytes differ: Rich entry order, TimeDateStamp (ours 0x60000000, the image's 0x3f7a0000)");
+    }
+
+    /// The fields a declaration sets name it: ImageBase (base), Subsystem and the DLL characteristic (kind).
+    #[test]
+    fn header_names_the_declaration() {
+        use crate::pe::testpe::build;
+        let parse = |d: Vec<u8>| crate::pe::Image::parse(d).unwrap();
+        let image = parse(build(None));
+        let mut ours = build(None);
+        let pe = u32::from_le_bytes(ours[0x3c..0x40].try_into().unwrap()) as usize;
+        ours[pe + 23] &= !0x20; // Characteristics: the DLL bit (0x2000) cleared
+        ours[pe + 24 + 28..pe + 24 + 32].copy_from_slice(&0x0040_0000u32.to_le_bytes());
+        let note = header_note(&parse(ours), &image);
+        assert!(note.contains(&format!("ImageBase (ours 0x400000, the image's {:#x}: base = \"{:#x}\" declares it)", image.base, image.base)), "{note}");
+        assert!(note.contains("Characteristics (ours ") && note.contains(": kind = \"dll\" declares it)"), "{note}");
+    }
+
+    #[test]
+    fn entry_named_as_the_crt_calls_it() {
+        let src: HashMap<i64, String> = [(0x53ccf0, "main_Unk53ccf0".to_string()), (0x401000, "WinMain".to_string())].into();
+        assert_eq!(entry_errors(&[(0x53ccf0, "WinMain".into())], &src),
+                   ["the CRT start-up calls WinMain; the function at the image's 0x0053ccf0 is named main_Unk53ccf0 in the sources: name it \
+                     WinMain (dcp rename main_Unk53ccf0 WinMain)"]);
+        assert!(entry_errors(&[(0x401000, "WinMain".into())], &src).is_empty());
+        // no source at the entry yet: LINK's unresolved name says it
+        assert!(entry_errors(&[(0x402000, "DllMain".into())], &src).is_empty());
+    }
+
+    #[test]
+    fn dropped_by_opt_ref() {
+        let log = "Start Pass1\n    Discarded _helper from aa.obj\n    Discarded _spare@4 from aa.obj\n    Discarded __fileno from \
+                   LIBC.LIB(fileno.obj)\n    Discarded ??_C@_03ABC@x?$AA@ from aa.obj\n    Discarded _helper from aa.obj\n\
+                   \x20   Discarded _GetACP@0 from kernel32.lib(KERNEL32.dll)\n";
+        let unit = |o: &str| (o == "aa.obj").then(|| "net".to_string());
+        let addr = |n: &str| match n { "helper" => Some(0x401000), "spare" => Some(0x400f00), _ => None };
+        assert_eq!(dropped_lines(log, &unit, &addr),
+                   ["spare  (0x00400f00, unit net: /OPT:REF discarded it, nothing of ours references it; the original's link kept it, so something \
+                     of the original references it that the sources lack)",
+                    "helper  (0x00401000, unit net: /OPT:REF discarded it, nothing of ours references it; the original's link kept it, so something \
+                     of the original references it that the sources lack)"]);
+    }
+
+    #[test]
+    fn exports_against_the_image() {
+        use crate::pe::Export;
+        let e = |o: u32, n: Option<&str>, va: u32| Export { ordinal: o, name: n.map(String::from), va, forwarder: None };
+        let image = [e(1, Some("Init"), 0x1000_1000), e(2, Some("Run"), 0x1000_1020), e(3, None, 0x1000_1040)];
+        let src = |va: u32| match va { 0x1000_1000 => Some("Init".to_string()), 0x1000_1020 => Some("server_Run".into()), 0x1000_1040 => Some("hidden".into()), _ => None };
+        let ours_at = |va: u32| match va { 0x1000_2000 => Some("Init".to_string()), 0x1000_2020 => Some("server_Run".into()), 0x1000_2040 => Some("hidden".into()), _ => None };
+        let n = || (Some("server.dll".to_string()), Some("server.dll".to_string()));
+        let ours = [e(1, Some("Init"), 0x1000_2000), e(2, Some("Run"), 0x1000_2020), e(3, None, 0x1000_2040)];
+        assert_eq!(exports_note(&ours, &image, n(), &ours_at, &src).unwrap(), "exports: the image's (3: names, ordinals, functions)");
+        let other = [e(2, Some("Init"), 0x1000_2000), e(1, Some("Run"), 0x1000_2040), e(4, Some("Extra"), 0x1000_2020)];
+        assert_eq!(exports_note(&other, &image, (Some("SERVER.dll".into()), Some("server.dll".into())), &ours_at, &src).unwrap(),
+                   "exports: 3 (the image's 3): the module name SERVER.dll (the image's server.dll: the definition's LIBRARY); 1 only the image's: #3; \
+                    1 only ours: Extra; 2 another ordinal: Init @2 (the image's @1), Run @1 (the image's @2); 1 another function: Run hidden (the \
+                    image's server_Run)");
+        assert!(exports_note(&[], &[], (None, None), &ours_at, &src).is_none());
+        let mut u = vec![("undrafted".to_string(), vec!["_Run  (no source at 0x10001020 yet)".to_string()])];
+        add_open_exports(&mut u, &[(0x1000_1020, "Run  (export, no source at 0x10001020 yet)".into()), (0x1000_1040, "#3  (export, no source at 0x10001040 yet)".into())]);
+        assert_eq!(u[0].1, ["_Run  (no source at 0x10001020 yet)", "#3  (export, no source at 0x10001040 yet)"]);
+    }
+
+    #[test]
+    fn exports_draft_of_the_image() {
+        let img = crate::pe::Image::parse(crate::pe::testpe::build(None)).unwrap();
+        let ex = img.exports();
+        let start = ex[0].va;
+        let text = draft_exports_def(&img, &|va| (va == start).then(|| "net_Start".to_string()), "src/net.def");
+        let body: Vec<&str> = text.lines().filter(|l| !l.starts_with(';')).collect();
+        assert_eq!(body, ["LIBRARY net", "EXPORTS", &format!("    Start=net_Start @1 ; {start:#010x}"),
+                          &format!("    ord2 @2 NONAME ; {:#010x}, no source yet", ex[1].va), "    Fwd = K32.Sleep @3"]);
+        assert!(text.starts_with("; net.dll: the module definition dcp exports def drafted") && text.contains("exports_def = \"src/net.def\""), "{text}");
     }
 }

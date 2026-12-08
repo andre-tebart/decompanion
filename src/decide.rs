@@ -17,8 +17,10 @@
 //!   libs.imports         the import libraries of the DLLs without one   dcp libs declare, [toolchain] lib_dirs, or
 //!                        (implib.rs; nothing is made from the image's   dcp libs def DLL + import_defs   (listed once
 //!                        import directory)                                                                the root is declared)
+//!   link.exports         the module definition of the image's exports   dcp exports def + exports_def   (a target whose
+//!                        (nothing is made from the image's export table)                                image exports)
 //!   analyzer             the third-party analyzer for the drafts        dcp analyzer declare ghidra|none
-//! An obligation is open while its value is missing or declared without a reason. The toolchain and libs obligations
+//! An obligation is open while its value is missing or declared without a reason. The toolchain, libs and link obligations
 //! are the gate of `dcp check` (findings of severity error); the analyzer is due before the first draft is wanted (a
 //! warning).
 //!
@@ -36,7 +38,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-const GATE: [&str; 2] = ["toolchain.", "libs."];
+const GATE: [&str; 3] = ["toolchain.", "libs.", "link."];
 const CANDIDATES_META: &str = "libs.candidates"; // the last `dcp libs candidates` summary (libcand.rs)
 pub const TOOLCHAIN_DECL_KEYS: [&str; 4] = ["compiler", "linker", "root", "cflags"];
 const TARGET_COVERED: [&str; 4] = ["compiler", "linker", "cflags", "archives"];
@@ -367,6 +369,16 @@ fn setup_obligations(c: &Ctx) -> Result<Vec<Obligation>> {
                                      format!("{} in the library directories, the archives or import_defs", ev.join(", ")),
                                      "dcp libs hints DIR...; dcp libs declare ... ARCHIVE --why \"...\", or dcp libs def DLL and import_defs = [...] with reason.import_defs", ""));
         }
+    }
+    // the export module definition: due when the image exports
+    let exports = c.img.exports();
+    let (def, why) = p.exports_def_decl();
+    if !exports.is_empty() && (def.is_none() || why.is_empty()) {
+        let named = exports.iter().filter(|e| e.name.is_some()).count();
+        out.push(Obligation::new("link.exports", t, format!("the module definition of the {} export(s) the image has", exports.len()),
+                                 format!("{named} by name, {} by ordinal only{}", exports.len() - named,
+                                         def.map(|d| format!("; exports_def = \"{d}\" without reason.exports_def")).unwrap_or_default()),
+                                 "dcp exports def; exports_def = \"src/NAME.def\" with reason.exports_def", ""));
     }
     if let Some(a) = analyzer_obligation(c)? {
         out.push(a);
