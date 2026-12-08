@@ -8,7 +8,7 @@
 //!   body     Ghidra's pseudocode of the function (`dcp setup` runs the export), its signature on one line, every name
 //!            rewritten by the rules below; a function without a Ghidra draft is refused
 //! The name: the one the ledger registers for the address from a declaration, an export or the user entry, else the
-//! placeholder `<unit>_<addr>` (8 hex digits; L5 checks that it spells a start, Q1 that it gets replaced).
+//! placeholder `<unit>_<addr>` (8 hex digits; L5 checks that it spells a start).
 //!
 //! Ghidra's pseudocode comes in (ghidra.rs), VC6's language goes out (Vc6 keywords / sized_conventions /
 //! import_header, the declaring header of a C library function).
@@ -293,7 +293,7 @@ fn draft(x: &Ctx, a: i64, unit: Option<&str>) -> Result<Result<Draft, String>> {
     d.uses = uses.len();
     let block = if target != default { format!("#if defined({})\n{block}#endif\n", crate::frontend::target_macro(&target)) } else { block };
     let next = scan.functions().filter(|f| f.0 .0 == rel)
-        .filter_map(|f| f.0 .4.iter().find(|(t, _)| t.as_deref().unwrap_or(&default) == target).map(|(_, x)| (*x as i64, f.1 .1)))
+        .filter_map(|f| f.0 .4.iter().find(|(t, _)| t.as_deref().unwrap_or(&default) == target).map(|(_, x)| (*x as i64, f.1 .0)))
         .filter(|(x, _)| *x > a).min().map(|m| m.1);
     E::insert_function(&head, &block, next).map_err(err)?;
     let end = E::head_end(root, &rel).map_err(err)?;

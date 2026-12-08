@@ -34,7 +34,7 @@ use crate::error::{Error, Result};
 use crate::cliread::{record, Tok};
 use crate::clang::{Decl, FileModel};
 use crate::project::{native_path, Project};
-use crate::readability::Source;
+use crate::srctext::Source;
 use crate::srcscan::{is_space, trim_space};
 use crate::store::{self, Claim};
 use regex::Regex;

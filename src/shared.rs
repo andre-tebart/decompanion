@@ -162,7 +162,7 @@ pub fn shared_command(p: &Project, from: Option<&str>, write: bool, verbose: boo
                 small += 1;
                 continue;
             }
-            found.push(Found { unit: unit.to_string(), name: name.clone(), file: part.rel.clone(), comment: f.1 .1, size: fc.data.len(), places: places(&fc, &code, relocs) });
+            found.push(Found { unit: unit.to_string(), name: name.clone(), file: part.rel.clone(), comment: f.1 .0, size: fc.data.len(), places: places(&fc, &code, relocs) });
         }
     }
     // a place is a function's when it is its only one and no other function has it

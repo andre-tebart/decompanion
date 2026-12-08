@@ -62,10 +62,10 @@ pub enum Cmd {
     Data(DataArgs),
     /// the include checks of a unit's head region
     Headers(HeadersArgs),
-    /// the grades: matrix and units, or one unit / function with the failing rules
+    /// the grades: counts and units, or one unit / function with the failing rules
     Grade(GradeArgs),
-    /// the functions of the target, one row each (grade, readability, failing rules, distance, risk, source,
-    /// journal), filtered and sorted
+    /// the functions of the target, one row each (grade, failing rules, distance, risk, source, journal), filtered
+    /// and sorted
     Functions(FunctionsArgs),
     /// how far the project is: grades, layout, image coverage, findings, debt, journal (per unit with --units)
     Progress(ProgressArgs),
@@ -606,13 +606,7 @@ pub struct FunctionsArgs {
     /// only the functions below this grade (byte > draft > open > none)
     #[arg(long, value_parser = ["byte", "draft"])]
     pub below: Option<String>,
-    /// only the readable functions
-    #[arg(long, conflicts_with = "unreadable")]
-    pub readable: bool,
-    /// only the functions not readable
-    #[arg(long)]
-    pub unreadable: bool,
-    /// only the functions failing a rule starting with this (e.g. B, Q6, M8)
+    /// only the functions failing a rule starting with this (e.g. B, B3, M8)
     #[arg(long, value_name = "RULE")]
     pub failing: Option<String>,
     /// only the functions without a source (none) or with one (written)
@@ -892,9 +886,6 @@ pub struct DebtAddArgs {
     /// the experiment's outcome the entry falls to
     #[arg(long, value_parser = ["draft"])]
     pub to: Option<String>,
-    /// the readability falls to draft too
-    #[arg(long, value_parser = ["draft"])]
-    pub readability: Option<String>,
     /// the reason (kept in the accepted column)
     #[arg(long, required = true)]
     pub why: String,

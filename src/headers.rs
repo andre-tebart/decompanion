@@ -50,7 +50,7 @@ use crate::clang::{CDiag, FileModel};
 use crate::cliread::{fmt_addr, record, Tok};
 use crate::frontend::{self, Front, Scan};
 use crate::project::{native_path, Project};
-use crate::readability::Source;
+use crate::srctext::Source;
 use crate::srcscan::{trim_space, Src};
 use crate::store;
 use regex::Regex;
@@ -285,7 +285,7 @@ impl Ctx<'_> {
     fn spans(&self) -> Spans {
         let default = self.p.targets[0].name.clone();
         let mut by: HashMap<String, Vec<(i64, i64, i64)>> = HashMap::new();
-        for ((file, _, _, _, addrs, _, _), (_, comment_line, _, end_line, ..)) in self.scan.functions() {
+        for ((file, _, _, _, addrs, _, _), (comment_line, _, end_line, ..)) in self.scan.functions() {
             if let Some((_, a)) = addrs.iter().find(|(t, _)| t.as_deref().unwrap_or(&default) == self.p.target_name) {
                 by.entry(file.clone()).or_default().push((*comment_line, *end_line, *a as i64));
             }
@@ -897,7 +897,7 @@ fn analyse(x: &Ctx, unit: &str, headers: &[String], at: Option<i64>) -> Result<R
         });
     }
     // duplicates: names of the head region the headers declare too, without a diagnostic
-    let end = x.scan.functions().filter(|f| f.0 .0 == head).map(|f| f.1 .1).min().unwrap_or(1 << 30);
+    let end = x.scan.functions().filter(|f| f.0 .0 == head).map(|f| f.1 .0).min().unwrap_or(1 << 30);
     let mut mine = x.declared_names(&head, &old_lines.join("\n"));
     mine.sort_by_key(|m| m.1);
     for (n, ln) in mine {

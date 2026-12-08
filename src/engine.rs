@@ -233,7 +233,8 @@ impl<'a> Engine<'a> {
             decl: base.decl.clone(), target: base.target.clone(), targets: base.targets.clone(), images: base.images.clone(),
             function_alignment: base.function_alignment, code_rank: base.code_rank.clone(), ..Default::default()
         };
-        if r.id != "M.lint" {
+        // G.grade reads the last lint only (the consistency convention's calls)
+        if r.id != "M.lint" && r.id != "G.grade" {
             let root = self.project.root.to_string_lossy().into_owned();
             let src = self.input_hash_of("src")?;
             let s = crate::frontend::scan(&root, Some(&src)).map_err(rule_err)?;
@@ -241,9 +242,6 @@ impl<'a> Engine<'a> {
                 pieces: s.piece_ids(),
                 errors: s.own_errors.iter().map(|(f, l, c, m)| (c.clone(), f.clone(), *l, m.clone())).collect(),
             };
-            if r.id == "G.grade" {
-                (x.raw, x.described) = crate::frontend::context(&s);
-            }
             self.scans.push(s);
         }
         if r.id == "M.lint" || r.id == "G.grade" {

@@ -10,7 +10,6 @@
 //!   code                              byte, draft, open (not run: its unit has no object), none (no source);
 //!                                     a tie-break sensitive function's source-proven grade (tiebreak.rs), `built`
 //!                                     the grade its build reached
-//!   readable                          readability readable
 //!   failing                           the failing rules with their evidence (grade.rs)
 //!   dist ins / bytes / size / orig    the instruction and byte distance, our size, the original's size
 //!   risk                              the difference class (grades::risk): concrete, draft, byte
@@ -42,7 +41,6 @@ pub struct Function {
     pub analyzed: bool,
     pub code: String,
     pub built: Option<String>,
-    pub readable: bool,
     pub failing: Vec<String>,
     pub ins: Option<i64>,
     pub bytes: Option<i64>,
@@ -71,7 +69,7 @@ impl Function {
     fn json(&self) -> String {
         let v = json!({"addr": self.addr, "name": self.name, "unit": self.unit, "file": self.file, "line": self.line,
                        "source": if self.source { "written" } else { "none" }, "analyzed": self.analyzed, "code": self.code, "built": self.built,
-                       "readable": self.readable, "failing": self.failing, "rules": self.rules(),
+                       "failing": self.failing, "rules": self.rules(),
                        "dist": {"ins": self.ins, "bytes": self.bytes, "size": self.size, "orig": self.orig},
                        "risk": self.risk, "attempts": self.attempts, "entries": self.entries, "last": self.last, "note": self.note});
         let mut o = String::new();
@@ -84,7 +82,7 @@ impl Function {
         let rules = self.rules().join(",");
         record(&[("fn", Tok::I(self.addr)), ("name", if self.name.is_empty() { Tok::No } else { Tok::S(self.name.clone()) }),
                  ("unit", if self.unit.is_empty() { Tok::No } else { Tok::S(self.unit.clone()) }), ("code", Tok::S(self.code.clone())),
-                 ("readable", Tok::B(self.readable)), ("risk", self.risk.map(|r| Tok::S(r.into())).unwrap_or(Tok::No)),
+                 ("risk", self.risk.map(|r| Tok::S(r.into())).unwrap_or(Tok::No)),
                  ("ins", o(self.ins)), ("bytes", o(self.bytes)), ("size", o(self.orig.or(self.size))),
                  ("failing", if rules.is_empty() { Tok::No } else { Tok::S(rules) }), ("attempts", Tok::I(self.attempts)),
                  ("file", if self.file.is_empty() { Tok::No } else { Tok::S(format!("{}:{}", self.file, self.line)) })])
@@ -98,7 +96,6 @@ pub struct Select {
     pub range: Option<(i64, i64)>,
     pub code: Vec<String>,
     pub below: Option<String>,
-    pub readable: Option<bool>,
     pub failing: Option<String>,
     pub source: Option<bool>,
     pub risk: Option<String>,
@@ -136,7 +133,6 @@ impl Select {
             && self.range.is_none_or(|(lo, hi)| lo <= f.addr && f.addr < hi)
             && (self.code.is_empty() || self.code.contains(&f.code))
             && self.below.as_ref().is_none_or(|b| code_rank(&f.code) < code_rank(b))
-            && self.readable.is_none_or(|r| r == f.readable)
             && self.failing.as_ref().is_none_or(|r| f.failing.iter().any(|l| l.starts_with(r.as_str())))
             && self.source.is_none_or(|s| s == f.source)
             && self.risk.as_ref().is_none_or(|r| f.risk == Some(r.as_str()))
@@ -215,7 +211,6 @@ pub fn functions(p: &Project) -> Result<Vec<Function>> {
         if let Some(pv) = r.get("proven").and_then(|x| x.as_str()) {
             f.built = Some(std::mem::replace(&mut f.code, pv.to_string()));
         }
-        f.readable = st(r, "readability") == "readable";
         f.failing = r.get("failing").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
         (f.ins, f.bytes, f.orig) = (di("ins"), di("bytes"), di("orig"));
         f.size = di("size").or(f.size);
@@ -246,16 +241,15 @@ pub fn functions_command(p: &Project, sel: &Select) -> Result<(Vec<String>, Opti
 
 // ------------------------------------------------------------------------------------------------ progress
 
-/// The counts of a set of functions: total, per code x readability, the original's bytes.
+/// The counts of a set of functions: total, per code, the original's bytes.
 #[derive(Default)]
 struct Counts {
     functions: i64,
     sourced: i64,
     analyzed: i64,
-    by_code: BTreeMap<usize, (i64, i64)>, // code rank -> (not readable, readable)
+    by_code: BTreeMap<usize, i64>, // code rank -> functions
     bytes: i64,
     bytes_byte: i64,
-    bytes_readable: i64,
     attempted: i64,
     attempts: i64,
 }
@@ -266,31 +260,21 @@ impl Counts {
         self.functions += 1;
         self.sourced += f.source as i64;
         self.analyzed += f.analyzed as i64;
-        let e = self.by_code.entry(code_rank(&f.code)).or_default();
-        if f.readable { e.1 += 1 } else { e.0 += 1 }
+        *self.by_code.entry(code_rank(&f.code)).or_default() += 1;
         self.bytes += b;
         self.bytes_byte += if f.code == "byte" { b } else { 0 };
-        self.bytes_readable += if f.code == "byte" && f.readable { b } else { 0 };
         self.attempted += (f.attempts > 0) as i64;
         self.attempts += f.attempts;
     }
 
-    fn n(&self, code: &str) -> (i64, i64) {
+    fn n(&self, code: &str) -> i64 {
         self.by_code.get(&code_rank(code)).copied().unwrap_or_default()
     }
 
-    fn done(&self) -> i64 {
-        self.n("byte").1
-    }
-
     fn json(&self) -> Value {
-        let codes: Map<String, Value> = CODES.iter().map(|c| {
-            let (d, r) = self.n(c);
-            (c.to_string(), json!({"draft": d, "readable": r}))
-        }).collect();
+        let codes: Map<String, Value> = CODES.iter().map(|c| (c.to_string(), json!(self.n(c)))).collect();
         json!({"functions": self.functions, "sourced": self.sourced, "analyzed": self.analyzed, "code": codes,
-               "byte_readable": self.done(), "bytes": self.bytes, "bytes_byte": self.bytes_byte, "bytes_byte_readable": self.bytes_readable,
-               "attempted": self.attempted, "attempts": self.attempts})
+               "bytes": self.bytes, "bytes_byte": self.bytes_byte, "attempted": self.attempted, "attempts": self.attempts})
     }
 }
 
@@ -357,17 +341,15 @@ pub fn progress_command(p: &Project, units: bool, as_json: bool) -> Result<Vec<S
         return Ok(vec![o]);
     }
     let mut out = vec![record(&[("progress", Tok::S(p.target_name.clone())), ("functions", Tok::I(all.functions)),
-                                ("byte_readable", Tok::S(format!("{} ({})", all.done(), pct(all.done(), all.functions)))),
-                                ("bytes_byte_readable", Tok::S(pct(all.bytes_readable, all.bytes)))])];
-    out.push(format!("  {:<10} {:>9} {:>9} {:>9}", "code", "draft", "readable", "total"));
-    for c in CODES.iter().rev() {
-        let (d, r) = all.n(c);
-        if d + r > 0 {
-            out.push(format!("  {c:<10} {d:>9} {r:>9} {:>9}", d + r));
-        }
+                                ("byte", Tok::S(format!("{} ({})", all.n("byte"), pct(all.n("byte"), all.functions)))),
+                                ("bytes_byte", Tok::S(pct(all.bytes_byte, all.bytes)))])];
+    // the functions per code grade, the best first (a grade no function has left out)
+    let codes: Vec<(&str, Tok)> = CODES.iter().rev().filter(|c| all.n(c) > 0).map(|c| (*c, Tok::I(all.n(c)))).collect();
+    if !codes.is_empty() {
+        out.push(format!("  {}", record(&codes)));
     }
     out.push(format!("  {}", record(&[("sourced", Tok::I(all.sourced)), ("without_source", Tok::I(all.functions - all.sourced)),
-                                         ("analyzed", Tok::I(all.analyzed)), ("bytes_byte", Tok::S(pct(all.bytes_byte, all.bytes)))])));
+                                         ("analyzed", Tok::I(all.analyzed))])));
     out.push(format!("  {}", record(&[("units", Tok::I(rows.len() as i64)), ("separated", Tok::I(separated)), ("open", Tok::I(open_units)),
                                          ("game", Tok::R(glo, ghi)), ("unassigned", Tok::I((ghi - glo) - covered))])));
     out.push(format!("  {}", record(&[("image_bytes", Tok::S(image.to_string())), ("reproduced", Tok::S(format!("{reproduced} ({})", pct(reproduced, image))))])));
@@ -381,9 +363,8 @@ pub fn progress_command(p: &Project, units: bool, as_json: bool) -> Result<Vec<S
             out.push(format!("  {}", record(&[("unit", if u.is_empty() { Tok::No } else { Tok::S(u.clone()) }),
                                                  ("range", r.map(|r| Tok::R(r.lo, r.hi)).unwrap_or(Tok::No)),
                                                  ("status", r.map(|r| Tok::S(r.status.clone())).unwrap_or(Tok::No)),
-                                                 ("functions", Tok::I(c.functions)), ("sourced", Tok::I(c.sourced)), ("byte", Tok::I(c.n("byte").0 + c.n("byte").1)),
-                                                 ("draft", Tok::I(c.n("draft").0 + c.n("draft").1)),
-                                                 ("byte_readable", Tok::I(c.done())), ("attempts", Tok::I(c.attempts))])));
+                                                 ("functions", Tok::I(c.functions)), ("sourced", Tok::I(c.sourced)), ("byte", Tok::I(c.n("byte"))),
+                                                 ("draft", Tok::I(c.n("draft"))), ("attempts", Tok::I(c.attempts))])));
         }
     }
     Ok(out)
@@ -393,15 +374,15 @@ pub fn progress_command(p: &Project, units: bool, as_json: bool) -> Result<Vec<S
 mod tests {
     use super::*;
 
-    fn f(addr: i64, unit: &str, code: &str, readable: bool, ins: Option<i64>, attempts: i64) -> Function {
-        Function { addr, unit: unit.into(), code: code.into(), readable, ins, source: code != "none", attempts, entries: attempts,
-                   failing: if code == "draft" { vec!["B1 at +0x10: mov".into(), "Q6 no description".into()] } else { vec![] },
+    fn f(addr: i64, unit: &str, code: &str, ins: Option<i64>, attempts: i64) -> Function {
+        Function { addr, unit: unit.into(), code: code.into(), ins, source: code != "none", attempts, entries: attempts,
+                   failing: if code == "draft" { vec!["B1 at +0x10: mov".into(), "B3 draft: unexplained code hunks".into()] } else { vec![] },
                    risk: (code != "none").then_some(if code == "byte" { "byte" } else { "draft" }), ..Function::default() }
     }
 
     fn rows() -> Vec<Function> {
-        vec![f(0x1000, "a", "byte", true, Some(0), 0), f(0x1010, "a", "draft", false, Some(30), 2), f(0x1020, "a", "draft", true, Some(4), 1),
-             f(0x2000, "b", "none", false, None, 0), f(0x2010, "b", "draft", true, Some(9), 0)]
+        vec![f(0x1000, "a", "byte", Some(0), 0), f(0x1010, "a", "draft", Some(30), 2), f(0x1020, "a", "draft", Some(4), 1),
+             f(0x2000, "b", "none", None, 0), f(0x2010, "b", "draft", Some(9), 0)]
     }
 
     fn addrs(v: &[Function]) -> Vec<i64> {
@@ -421,8 +402,7 @@ mod tests {
         assert_eq!(sel(&|s| s.code = vec!["draft".into(), "none".into()]), [0x1010, 0x1020, 0x2000, 0x2010]);
         assert_eq!(sel(&|s| s.below = Some("byte".into())), [0x1010, 0x1020, 0x2000, 0x2010]);
         assert_eq!(sel(&|s| s.below = Some("draft".into())), [0x2000]);
-        assert_eq!(sel(&|s| s.readable = Some(false)), [0x1010, 0x2000]);
-        assert_eq!(sel(&|s| s.failing = Some("Q6".into())), [0x1010, 0x1020, 0x2010]);
+        assert_eq!(sel(&|s| s.failing = Some("B3".into())), [0x1010, 0x1020, 0x2010]);
         assert_eq!(sel(&|s| s.source = Some(false)), [0x2000]);
         assert_eq!(sel(&|s| s.risk = Some("byte".into())), [0x1000]);
         assert_eq!(sel(&|s| s.attempts = Some((1, i64::MAX))), [0x1010, 0x1020]);
@@ -456,6 +436,6 @@ mod tests {
         let owners: Vec<i64> = (0..64).map(|i| shard_of(0x401000 + i * 0x10, 4)).collect();
         assert!(owners.iter().all(|&k| (0..4).contains(&k)));
         assert!((0..4).all(|k| owners.contains(&k)));
-        assert_eq!(rows()[1].rules(), ["B1", "Q6"]);
+        assert_eq!(rows()[1].rules(), ["B1", "B3"]);
     }
 }

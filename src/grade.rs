@@ -1,11 +1,9 @@
 //! G.grade: per sourced function the object experiment (its outcome byte / draft from the compare and the
 //! reference check; what failed, B1 and B3, with the instruction diff's classes, diffclass.rs; the calls the consistency
-//! convention finds without a declaration, M7) as an `experiment` claim, and its readability (readability.rs:
-//! Q1..Q6, Q8) as a `readability` row, kept apart; the same per unit.
+//! convention finds without a declaration, M7) as an `experiment` claim; the same per unit.
 
 use crate::error::{Error, Result};
 use crate::diffclass::{self, Env, Verdict};
-use crate::readability::{self, Context, Source};
 use crate::phi::Phi;
 use crate::refcheck::{Refs, Site};
 use crate::rules::{compiled_functions, Ctx};
@@ -47,11 +45,6 @@ struct Row {
     dist: Value,
     /// the references φ says nothing about (refcheck: open, not checked)
     open: Vec<String>,
-}
-
-fn read_text(path: &std::path::Path) -> Option<String> {
-    let b = std::fs::read(path).ok()?;
-    Some(String::from_utf8_lossy(&b).replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 /// What one function's code grade is computed from besides its compare: its bytes and relocation mask, where its
@@ -100,23 +93,6 @@ thread_local! {
     // the latest run's results by what they are computed from (Key), under the image, the
     // fill forms and the alignment they were computed with; each run keeps the ones it used
     static HELD: std::cell::RefCell<(String, HashMap<Key, Rc<Held>>)> = std::cell::RefCell::new((String::new(), HashMap::new()));
-}
-
-/// What one function's readability is computed from besides its file and the context.
-type FnKey = (String, Option<(i64, i64, Option<(i64, i64)>)>, i64, i64, bool, i64, Option<Vec<String>>);
-
-/// A source file's text, its lexing and the readability of its functions (FnKey).
-struct FileHeld {
-    text: Option<String>,
-    src: Option<Source>,
-    verdicts: std::cell::RefCell<HashMap<FnKey, (String, Vec<String>)>>,
-}
-
-type Stamp = (Vec<String>, Vec<i64>, (i64, i64)); // the raw macros, the described addresses, the image range
-
-thread_local! {
-    // the latest run's files, under the context their verdicts were computed in; each run keeps the files it read
-    static FILES: std::cell::RefCell<(Stamp, HashMap<String, Rc<FileHeld>>)> = std::cell::RefCell::new(Default::default());
 }
 
 /// One function to compute: its code, its object, address, next start, the walk's end, whether it byte-matches.
@@ -228,7 +204,6 @@ fn compute_all(env: &Env, todo: &[Task], align: i64) -> Vec<(usize, Computed)> {
 pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
     let img = image(&ctx.image)?;
     let x = &ctx.inputs;
-    let scan_defs = crate::srcscan::defs(&x.scan)?;
     let (funcs, missing) = compiled_functions(ctx, db)?;
     let symbols = store::claims(db, &ctx.db, "symbol", &ctx.needed, |_| true).map_err(err)?;
     let matched: HashSet<i64> = symbols.iter().filter(|f| &*f.rule == "M.match").map(|f| f.lo).collect();
@@ -417,70 +392,29 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
                         dist: json!({"ins": null, "bytes": null, "size": null, "orig": orig}) });
     }
     rows.sort_by_key(|r| r.src.lo); // stable
-    // readability
-    let raw: HashSet<String> = x.raw.iter().cloned().collect();
-    let described: HashSet<i64> = x.described.iter().copied().collect();
-    let cx = Context { raw: &raw, described: &described, range };
     let linted: HashSet<&str> = x.linted.iter().map(|s| s.as_str()).collect();
-    let root = std::path::Path::new(&ctx.root);
-    // the files' lexing and their functions' verdicts, held while the text and the context are the same
-    let stamp = (x.raw.clone(), x.described.clone(), range);
-    let mut files = FILES.with(|h| std::mem::take(&mut *h.borrow_mut()));
-    if files.0 != stamp {
-        files = (stamp, HashMap::new());
-    }
-    let mut used_files: HashMap<String, Rc<FileHeld>> = HashMap::new();
-    let mut per_unit: HashMap<String, Vec<(String, String)>> = HashMap::new(); // unit -> (code, readability)
+    let mut per_unit: HashMap<String, Vec<String>> = HashMap::new(); // unit -> its functions' codes
     // unit -> the tie-break functions a probe raises: (address, name, built, best)
     let mut raised: HashMap<String, Vec<(i64, String, String, String)>> = HashMap::new();
     for r in &rows {
         let s = &r.src;
         let v = &s.value;
-        let file = s.s("file").unwrap_or("").to_string();
+        let file = s.s("file").unwrap_or("");
         let name = s.s("symbol").unwrap_or("");
         let unit = s.s("unit").unwrap_or("").to_string();
-        if !used_files.contains_key(&file) {
-            let text = read_text(&root.join(&file));
-            let held = match files.1.get(&file) {
-                Some(h) if h.text == text => h.clone(),
-                _ => Rc::new(FileHeld { src: text.as_deref().map(Source::new), text, verdicts: Default::default() }),
-            };
-            used_files.insert(file.clone(), held);
-        }
-        let fh = used_files[&file].clone();
-        let def = scan_defs.get(&file).and_then(|d| d.get(name)).map(|&(l, c, el, ec)| (l, c, el.zip(ec)));
         let comment = v.get("comment").and_then(|c| c.as_i64()).unwrap_or(1);
-        let fnv = readability::Fn { name, comment, end: v.get("end").and_then(|c| c.as_i64()).unwrap_or(0),
-                                    rough: v.get("rough").is_some_and(|r| !r.is_null() && r != &json!(false) && r != &json!("") && r != &json!(0)),
-                                    def };
+        let end = v.get("end").and_then(|c| c.as_i64()).unwrap_or(0);
         // own_calls: the last lint's calls inside the function's span (its address comment to its end)
         let lint: Option<Vec<String>> = if linted.contains(unit.as_str()) {
             x.lint_calls.as_ref().map(|c| {
-                c.get(&file).map(|v| v.iter().filter(|(line, _)| fnv.comment <= *line && (fnv.end == 0 || *line <= fnv.end))
+                c.get(file).map(|v| v.iter().filter(|(line, _)| comment <= *line && (end == 0 || *line <= end))
                     .map(|c| c.1.clone()).collect()).unwrap_or_default()
             })
         } else {
             None
         };
-        let key: FnKey = (name.to_string(), fnv.def, comment, fnv.end, fnv.rough, s.lo, None);
-        let known = fh.verdicts.borrow().get(&key).cloned();
-        let (mut q, mut qf) = match known {
-            Some(r) => r,
-            None => {
-                let r = readability::readability(fh.src.as_ref(), &fnv, s.lo, &cx);
-                fh.verdicts.borrow_mut().insert(key, r.clone());
-                r
-            }
-        };
-        if let (Some(size), Some(orig)) = (r.dist["size"].as_i64(), r.dist["orig"].as_i64()) {
-            if size != 0 && orig != 0 && size * 2 < orig {
-                q = "draft".into();
-                qf.push(format!("Q8 complete: our code is {size} bytes, the original's {orig}: the body is a stub or unfinished \
-                                 (at least half the original's size)"));
-            }
-        }
         // the experiment: its outcome, what failed (B1..B3), the distance; the calls the consistency convention
-        // (M7) finds without a declaration belong to it, not to readability
+        // (M7) finds without a declaration belong to it
         let mut e = json!({"of": "function", "name": v["symbol"], "unit": v["unit"], "file": v["file"], "comment": comment,
                            "outcome": r.code, "failing": r.why, "dist": r.dist});
         if r.hunks.as_object().is_some_and(|h| !h.is_empty()) {
@@ -505,19 +439,14 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
         }
         // a passing byte experiment reproduces; anything less rests on the address comment
         out.claim(s.lo, s.lo + 1, "experiment", e, if r.code == "byte" { REPRODUCED } else { DECLARED });
-        // readability: our source against its own standard, no claim about the original
-        out.claim(s.lo, s.lo + 1, "readability", json!({"of": "function", "name": v["symbol"], "unit": v["unit"], "file": v["file"],
-                                                        "grade": q, "failing": qf}), DECLARED);
-        per_unit.entry(unit).or_default().push((r.code.clone(), q));
+        per_unit.entry(unit).or_default().push(r.code.clone());
     }
-    FILES.with(|h| *h.borrow_mut() = (files.0, used_files));
     for u in store::claims(db, &ctx.db, "unit", &ctx.needed, |f| f.value.get("status").is_some()).map_err(err)? {
         let tu = u.s("tu").unwrap_or("");
         let Some(fs) = per_unit.get(tu) else { continue };
         // a unit with a function not run has no outcome: open
-        let code = if fs.iter().any(|f| f.0 == NOT_RUN) { NOT_RUN } else { fs.iter().map(|f| f.0.as_str()).min_by_key(|c| rank(c)).unwrap_or("draft") };
+        let code = if fs.iter().any(|f| f == NOT_RUN) { NOT_RUN } else { fs.iter().map(|f| f.as_str()).min_by_key(|c| rank(c)).unwrap_or("draft") };
         let named = u.value.get("named_by").filter(|n| !n.is_null());
-        let readable = fs.iter().all(|f| f.1 == "readable") && named.is_some_and(|n| n.as_str() != Some("guess"));
         let named_v = match named {
             Some(n) if n.as_str() != Some("") => n.clone(),
             _ => json!("-"),
@@ -532,8 +461,6 @@ pub fn g_grade(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
                 better grade under a swept no-meaning declaration set than as built: {}{more} (the headers' declarations, their order or count; the re-match pass \
                 runs them last; dcp headers probe {tu})", fs.len(), names.join(", ")), &u.by);
         }
-        out.claim(u.lo, u.hi, "readability", json!({"of": "unit", "unit": tu, "grade": if readable { "readable" } else { "draft" }}),
-                  u.support.min(DECLARED));
     }
     Ok(())
 }

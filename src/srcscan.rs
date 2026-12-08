@@ -40,7 +40,6 @@ pub(crate) static UNLINKED: LazyLock<Regex> =
 /// The reason of an unlinked function that the original's /OPT:REF removed (`removed by /OPT:REF: ...`, also after
 /// `unlinked, `): link.rs checks that it stays out of the link.
 pub static REMOVED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\Aremoved\s+by\s+/OPT:REF\b").unwrap());
-static ROUGH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@rough\b").unwrap());
 
 /// Where a tag's reason ends in a comment body (`from`: past the tag): before the first blank line after it, or
 /// before a line that starts with a tag of its own (`@original ...`), else at the body's end. What follows is no part
@@ -60,13 +59,6 @@ pub fn reason_end(body: &str, from: usize) -> usize {
     body.len()
 }
 static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@(?:deep|stuck|hard|rough)\b").unwrap());
-static DESCRIBED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)\A\s*(?:[A-Za-z][A-Za-z0-9_-]*:)?(0x[0-9a-fA-F]+)\b\s*(.*)").unwrap());
-static MORE_ADDRS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\A(?:\s*[,/]\s*(?:[A-Za-z][A-Za-z0-9_-]*:)?0x[0-9a-fA-F]+)*").unwrap());
-static FILE_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\w./\\-]+\.[ch]\b").unwrap());
-/// the words of a note where a declaration comes from, none a description (describes)
-const POINTER_WORDS: [&str; 12] = ["as", "in", "see", "from", "defined", "declared", "elsewhere", "also", "the", "same", "copy", "of"];
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w+").unwrap());
 const TYPEP: &str = r"[^()]*(?:\([^()]*\)[^()]*)*";
@@ -120,21 +112,10 @@ fn literal_value(s: &str) -> Option<u64> {
     }
 }
 
-/// text before the first @deep / @stuck / @hard / @rough (the first three: tags of an older dcp, `dcp migrate journal`
-/// moves them into the journal)
+/// text before the first @deep / @stuck / @hard / @rough (tags of an older dcp: `dcp migrate journal` moves the first
+/// three into the journal; @rough marked an unfinished body for the readability grade that is gone)
 fn before_tags(s: &str) -> &str {
     TAGS.find(s).map(|m| &s[..m.start()]).unwrap_or(s)
-}
-
-/// Whether an address comment describes what its addresses are (Q6): text after the addresses, before the tags, that
-/// is more than file names (`ch.h`, `dd_vesa.c`) and the words pointing at them (`as in dd_vesa.h`, `defined
-/// elsewhere`): a copy's note where the declaration comes from is no description.
-fn describes(body: &str) -> bool {
-    let Some(m) = DESCRIBED.captures(body) else { return false };
-    let rest = before_tags(m.get(2).unwrap().as_str());
-    let rest = &rest[MORE_ADDRS.find(rest).map(|x| x.end()).unwrap_or(0)..];
-    let rest = FILE_NAME.replace_all(rest, " ");
-    WORD.find_iter(&rest).any(|w| !POINTER_WORDS.contains(&w.as_str().to_ascii_lowercase().as_str()))
 }
 
 /// srcscan.assign: a comment's addresses over n declarators.
@@ -315,16 +296,11 @@ impl<'a> Src<'a> {
     }
 }
 
-// (file, line, unit, name, addrs, unlinked, what), (rough, comment line, static, end line, targets)
-/// The function definitions with a body of a file's model: name -> start line, column, end line, column (the last
-/// one with a body; G.grade's readability).
-pub(crate) type Defs = HashMap<String, (i64, i64, Option<i64>, Option<i64>)>;
-
+// (file, line, unit, name, addrs, unlinked, what), (comment line, static, end line, targets)
 /// One file's scan as the native rules read it.
 pub(crate) struct Piece {
     view: ScanView,
     rel: String,
-    defs: Defs,
     lint: Vec<(Option<String>, crate::lint::FileLint)>, // per target's view of the file
     sysinc: Vec<String>,                                // its `#include <..>` names
 }
@@ -364,8 +340,8 @@ impl ScanPiece {
 fn hold(p: Piece) -> ScanPiece {
     use sha2::{Digest, Sha256};
     let v = &p.view;
-    let rows = format!("{}\0{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}", p.rel, v.functions, v.placeholders, v.spelled, v.ptrcasts, v.data, v.items.fns, v.items.datas,
-                       v.items.views, v.items.errors, { let mut d: Vec<_> = p.defs.iter().collect(); d.sort_by(|a, b| a.0.cmp(b.0)); d });
+    let rows = format!("{}\0{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}", p.rel, v.functions, v.placeholders, v.spelled, v.ptrcasts, v.data, v.items.fns, v.items.datas,
+                       v.items.views, v.items.errors);
     let digest = Sha256::digest(rows.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     let piece = Arc::new(p);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -399,12 +375,7 @@ pub(crate) fn view(r: &ScanRef) -> Result<ScanView> {
     Ok(v)
 }
 
-/// file -> its Defs, of the files a ScanRef names.
-pub(crate) fn defs(r: &ScanRef) -> Result<HashMap<String, Defs>> {
-    Ok(pieces(&r.pieces)?.iter().map(|p| (p.rel.clone(), p.defs.clone())).collect())
-}
-
-pub(crate) type FnRow = ((String, i64, String, String, Addrs, bool, String), (bool, i64, bool, i64, Vec<String>));
+pub(crate) type FnRow = ((String, i64, String, String, Addrs, bool, String), (i64, bool, i64, Vec<String>));
 pub(crate) type DataRow = (String, i64, String, String, String, Addrs, bool, bool, i64, bool); // .., static, the type's size (0: unknown), tentative
 pub(crate) type ViewRow = (String, i64, String, String, String, u64, Addrs, bool);
 pub(crate) type ErrRow = (String, i64, String, String);
@@ -414,19 +385,16 @@ fn yields_no_unit(functions: &[FnRow]) -> bool {
     !functions.iter().any(|f| !f.0 .4.is_empty() || f.0 .5)
 }
 
-/// One file's part of the scan: the rows of srcscan's dataclasses (macros, described, functions, data, ptrcasts,
-/// views, rawobj, errors, placeholders) and the file's piece.
+/// One file's part of the scan: the rows of srcscan's dataclasses (functions, data, ptrcasts, views, errors,
+/// placeholders) and the file's piece.
 pub(crate) struct FilePart {
     pub rel: String,
-    pub macros: Vec<(String, String)>,
-    pub described: Vec<u64>,
     pub functions: Vec<FnRow>,
     pub data: Vec<DataRow>,
     #[allow(dead_code)] // the per-file rows; the rules read the tree's (layout.rs Scan)
     pub ptrcasts: Vec<(String, i64, String, u64)>,
     #[allow(dead_code)]
     pub views: Vec<ViewRow>,
-    pub rawobj: Vec<String>,
     pub errors: Vec<ErrRow>,
     /// a unit file with code but no addressed function (ill-formed, L.src): its message. The plan keeps it as a unit
     /// of every target, so its compile shows what is wrong instead of the unit silently going.
@@ -440,14 +408,6 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(O
     let sf = Src::new(text, &model.comments, &model.strings);
     let defines: Vec<(String, bool, i64, usize, usize)> =
         model.defines.iter().map(|(n, fl, l, c, el, ec)| { let s = sf.offset(*l, *c); (n.clone(), *fl, *l, s, sf.offset(*el, *ec)) }).collect();
-    let mut macros: Vec<(String, String)> = vec![];
-    for (name, fl, _, s, e) in &defines {
-        if *fl {
-            let rest = &text[(s + name.len()).min(*e)..*e];
-            let k = rest.find(')').map(|k| k + 1).unwrap_or(0);
-            macros.push((name.clone(), trim_space(&rest[k..]).to_string()));
-        }
-    }
     let unit = std::path::Path::new(rel).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let in_src = rel.starts_with("src/");
     let is_unit = in_src && rel.ends_with(".c") && !rel[4..].contains('/');
@@ -498,16 +458,7 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(O
         let what = trim_space(&SPACES.replace_all(before_tags(what), " ")).to_string();
         let unlinked = um.is_some() && addrs.is_empty();
         functions.push(((rel.to_string(), line, unit.clone(), fname, addrs, unlinked, what),
-                        (ROUGH.is_match(body), sf.line_of(sf.comments[k].0), fstatic, end.map(|e| e.0).unwrap_or(0), ts)));
-    }
-    // the addresses the file's comments describe (Q6): a unit file's only by its definitions' address comments (a
-    // declaration in a unit file is a copy), any other file's by every comment (frontend::context keeps a header's
-    // only for the functions of the unit it is named after, include/<unit>.h)
-    let mut described: Vec<u64> = vec![];
-    for (k, &(_, _, body)) in sf.comments.iter().enumerate() {
-        if (!is_unit || skip.contains(&k)) && describes(body) {
-            described.extend(lead_addrs(body).0.into_iter().map(|x| x.1));
-        }
+                        (sf.line_of(sf.comments[k].0), fstatic, end.map(|e| e.0).unwrap_or(0), ts)));
     }
     // the data declarators, one address comment per statement (Source.model_data)
     let vars = &model.vars;
@@ -572,9 +523,8 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(O
             }
         }
     }
-    // the object-like one-line macros: views, raw dereferencing ones (srcscan.view_macros)
+    // the object-like one-line macros: views, dereferencing ones with an address comment (srcscan.view_macros)
     let mut vrows: Vec<ViewRow> = vec![];
-    let mut rawobj: Vec<String> = vec![];
     for (name, fl, line, s, e) in &defines {
         if *fl {
             continue;
@@ -599,11 +549,8 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(O
             Some((container, Some(offset), alias)) if !addrs.is_empty() => {
                 vrows.push((rel.to_string(), *line, unit.clone(), name.clone(), container, offset, addrs, alias));
             }
-            _ if DEREF_OBJ.is_match(body) => {
-                rawobj.push(name.clone());
-                if !addrs.is_empty() {
-                    err(&mut errors, *line, "L15", format!("{name} has an address comment but is no view: write it (*(T *)((char *)&CONTAINER + OFFSET)) with a byte offset"));
-                }
+            _ if DEREF_OBJ.is_match(body) && !addrs.is_empty() => {
+                err(&mut errors, *line, "L15", format!("{name} has an address comment but is no view: write it (*(T *)((char *)&CONTAINER + OFFSET)) with a byte offset"));
             }
             _ => {}
         }
@@ -645,28 +592,22 @@ pub(crate) fn scan_file_rs(rel: &str, text: &str, model: &FileModel, views: &[(O
         err(&mut errors, 1, "L.src", m.clone());
     }
     let ad = |a: &Addrs| a.iter().map(|(t, x)| (t.clone(), *x as i64)).collect::<Vec<_>>();
-    let mut defs_of: Defs = HashMap::new();
-    for d in &model.decls {
-        if let crate::clang::Decl::F(name, _, (l, c), _, e, Some(_), _) = d {
-            defs_of.insert(name.clone(), (*l, *c, e.map(|e| e.0), e.map(|e| e.1)));
-        }
-    }
     let view = ScanView {
-        functions: functions.iter().filter(|(a, _)| !a.4.is_empty()).map(|(a, b)| (a.0.clone(), b.1, b.3, ad(&a.4))).collect(),
+        functions: functions.iter().filter(|(a, _)| !a.4.is_empty()).map(|(a, b)| (a.0.clone(), b.0, b.2, ad(&a.4))).collect(),
         placeholders: placeholders.iter().map(|x| (x.0.clone(), x.1, x.2.clone(), format!("{:x}", x.3))).collect(),
         spelled,
         ptrcasts: ptrcasts.iter().map(|x| (x.0.clone(), x.1, x.2.clone(), format!("{:x}", x.3))).collect(),
         data: data.iter().map(|d| (d.0.clone(), d.1, d.4.clone(), d.3.clone(), ad(&d.5))).collect(),
         items: crate::layout::ScanItems {
-            fns: functions.iter().map(|(a, b)| (a.0.clone(), a.1, b.1, b.3, a.2.clone(), a.3.clone(), b.2, ad(&a.4), b.0, a.6.clone())).collect(),
+            fns: functions.iter().map(|(a, b)| (a.0.clone(), a.1, b.0, b.2, a.2.clone(), a.3.clone(), b.1, ad(&a.4), a.6.clone())).collect(),
             datas: data.iter().map(|d| (d.0.clone(), d.1, d.2.clone(), d.3.clone(), d.4.clone(), d.7, ad(&d.5), d.8, d.9)).collect(),
             views: vrows.iter().map(|v| (v.0.clone(), v.1, v.2.clone(), v.3.clone(), v.4.clone(), v.5 as i64, v.7, ad(&v.6))).collect(),
             errors: errors.iter().map(|e| (e.2.clone(), e.0.clone(), e.1, e.3.clone())).collect(),
         },
     };
     let lint = views.iter().map(|(t, m)| Ok((t.clone(), crate::lint::file_lint(rel, &sf, m)?))).collect::<Result<Vec<_>>>()?;
-    let piece = hold(Piece { view, rel: rel.to_string(), defs: defs_of, lint, sysinc: crate::lint::system_includes(text) });
-    Ok(FilePart { rel: rel.to_string(), macros, described, functions, data, ptrcasts, views: vrows, rawobj, errors, no_unit, placeholders, piece })
+    let piece = hold(Piece { view, rel: rel.to_string(), lint, sysinc: crate::lint::system_includes(text) });
+    Ok(FilePart { rel: rel.to_string(), functions, data, ptrcasts, views: vrows, errors, no_unit, placeholders, piece })
 }
 
 #[cfg(test)]
@@ -748,7 +689,6 @@ pub(crate) mod tests {
                          ("rec_All", "records", 0, a(0x10002000), false), ("rec_Alias", "records", 0, a(0x10002000), true),
                          ("rec_Bad", "records", 8, a(0x1000200c), false), ("rec_Book", "names", 0x44, a(0x10002054), false),
                          ("rec_Word", "words", 8, a(0x10002068), false)]);
-        assert_eq!(part.rawobj, ["rec_Elem", "LOCAL", "rec_Ptr"]); // an array's name is its address, a pointer's is not
         assert_eq!(part.errors.iter().map(|e| (e.2.as_str(), e.1)).collect::<Vec<_>>(), [("L15", 6)]); // an address comment, no byte offset
     }
 

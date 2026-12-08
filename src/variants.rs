@@ -673,7 +673,7 @@ mod tests {
 
     /// A whole-function variant with `#undef X` / `#define X 1` between its address comment and its definition: the
     /// lines go before the function's address comment, which stays directly above the definition (the scan pairs
-    /// them only so: gildegold deep s39, a function fell draft+readable -> none+none after --apply).
+    /// them only so: gildegold deep s39, a function fell draft -> none after --apply).
     #[test]
     fn directives_go_before_the_address_comment() {
         let own = "/* 0x1, f @deep r1 */\nint f(void) { return X; }";

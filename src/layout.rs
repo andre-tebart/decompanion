@@ -826,46 +826,30 @@ pub fn l_unit_extent(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
 
 // ------------------------------------------------------------------------------------------------ M1
 
-/// M1.baseline: every function of the current target in ledger/grades.tsv keeps its grades.
+/// M1.baseline: every function of the current target in ledger/grades.tsv keeps its code grade.
 pub fn m1_baseline(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
     let img = image(&ctx.image)?;
     let target = ctx.inputs.target.as_str();
     let rank = |c: &str| ctx.inputs.code_rank.get(c).copied();
     let path = std::path::Path::new(&ctx.root).join("ledger").join("grades.tsv");
     let text = std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    // parse_baseline: the last line of an address wins
-    let mut base: std::collections::BTreeMap<i64, Vec<String>> = std::collections::BTreeMap::new();
-    for line in text.lines() {
-        if line.trim().is_empty() || line.starts_with('#') || line.starts_with("target\t") {
-            continue;
-        }
-        let mut f: Vec<String> = line.split('\t').map(|s| s.to_string()).collect();
-        while f.len() < 8 {
-            f.push(String::new());
-        }
-        let Some(a) = int16(&f[1]) else { continue };
-        // a baseline of the gone shape grade: draft (grades::parse_baseline)
-        f[4] = crate::grade::code_of(&f[4]).to_string();
-        if f[0] == target {
-            base.insert(a, f);
-        }
-    }
-    // the experiment's outcome and the readability of every graded function, now
+    // the last line of an address wins (an older file's columns read as grades::parse_baseline reads them)
+    let base: std::collections::BTreeMap<i64, crate::grades::Entry> =
+        crate::grades::parse_baseline(&text).into_iter().filter(|x| x.0 .0 == target).map(|x| (x.0 .1, x.1)).collect();
+    // the experiment's outcome of every graded function, now
     let mut now: HashMap<i64, std::rc::Rc<Claim>> = HashMap::new();
     for f in store::claims(db, &ctx.db, "experiment", &ctx.needed, |f| f.s("of") == Some("function")).map_err(err)? {
         now.insert(f.lo, f);
     }
-    let read: HashMap<i64, std::rc::Rc<Claim>> = store::claims(db, &ctx.db, "readability", &ctx.needed, |f| f.s("of") == Some("function"))
-        .map_err(err)?.into_iter().map(|f| (f.lo, f)).collect();
     // the baseline functions whose experiment did not run (their unit has no object), per unit: (first address, count)
     let mut not_run: std::collections::BTreeMap<String, (i64, usize)> = std::collections::BTreeMap::new();
     // (at, address, name, unit, what fell, the probe record of a code fall)
     let mut fell: Vec<(i64, i64, &str, &str, String, Option<&serde_json::Value>)> = vec![];
     for (a, r) in &base {
-        let (name, code, readability) = (&r[2], &r[4], &r[5]);
+        let (name, code) = (&r.name, &r.code);
         let mut falls: Vec<(String, Option<&serde_json::Value>)> = vec![];
         match now.get(a) {
-            None => falls.push((format!("graded {code} + {readability} in the baseline, no grade now (its source is gone?)"), None)),
+            None => falls.push((format!("graded {code} in the baseline, no grade now (its source is gone?)"), None)),
             // the premise is missing, not the grade: no fall, one line per unit below
             Some(g) if g.s("outcome") == Some(crate::grade::NOT_RUN) => {
                 let e = not_run.entry(g.s("unit").unwrap_or("").to_string()).or_insert((*a, 0));
@@ -878,13 +862,10 @@ pub fn m1_baseline(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
                         falls.push((format!("code {code} -> {nc}"), g.value.get("tiebreak")));
                     }
                 }
-                if readability == "readable" && read.get(a).and_then(|q| q.s("grade")) != Some("readable") {
-                    falls.push(("readability readable -> draft".to_string(), None));
-                }
             }
         }
         let at = if img.base as i64 <= *a && *a < img.end() as i64 { *a } else { img.base as i64 };
-        fell.extend(falls.into_iter().map(|(what, tb)| (at, *a, name.as_str(), r[3].as_str(), what, tb)));
+        fell.extend(falls.into_iter().map(|(what, tb)| (at, *a, name.as_str(), r.unit.as_str(), what, tb)));
     }
     // the cause candidates (cause.rs): what each fallen unit compiles from that changed since the
     // baseline's commit; git is read only when something fell
@@ -899,7 +880,7 @@ pub fn m1_baseline(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()> {
                      |r| Ok(crate::tiebreak::inputs_of(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, &r.get::<_, String>(2)?))).unwrap_or_default()
     };
     for (at, a, name, unit, what, tb) in &fell {
-        let was = base.get(a).map(|r| r[4].as_str()).unwrap_or("");
+        let was = base.get(a).map(|r| r.code.as_str()).unwrap_or("");
         if let (Some(ch), Some(tb), Some(file)) = (changes.as_ref(), tb, unit_file(unit)) {
             if let Some(label) = crate::tiebreak::declaration_move(&ctx.root, ch, tb, &file, was, &inputs_now(unit)) {
                 let e = moved.entry(label).or_insert((*at, vec![]));
@@ -1180,8 +1161,8 @@ type Addrs = Vec<(Option<String>, i64)>;
 /// srcscan's items L.src reads: every function, datum, view, error of the scan.
 #[derive(Default, Clone)]
 pub(crate) struct ScanItems {
-    // file, line, comment line, end line, unit, name, static, addrs, rough, what
-    pub(crate) fns: Vec<(String, i64, i64, i64, String, String, bool, Addrs, bool, String)>,
+    // file, line, comment line, end line, unit, name, static, addrs, what
+    pub(crate) fns: Vec<(String, i64, i64, i64, String, String, bool, Addrs, String)>,
     // file, line, unit, name, kind, static, addrs
     pub(crate) datas: Vec<(String, i64, String, String, String, bool, Addrs, i64, bool)>, // .., the type's size (0: unknown), tentative
     // file, line, unit, name, container, offset, alias, addrs
@@ -1240,7 +1221,7 @@ pub fn l_src(ctx: &Ctx, _db: &Connection, out: &mut Out) -> Result<()> {
         }
     };
     let decl = |out: &mut Out, a: i64, kind: &str, v: serde_json::Value, by: &str, reason: &str| out.declared(a, a + 1, kind, v, by, reason);
-    for (file, line, cline, end, unit, name, stat, addrs, rough, what) in &sc.fns {
+    for (file, line, cline, end, unit, name, stat, addrs, what) in &sc.fns {
         let by = format!("src:{file}:{cline}");
         unknown_prefix(out, addrs, &by);
         let Some(a) = address_for(addrs, cur, &default) else { continue };
@@ -1249,10 +1230,7 @@ pub fn l_src(ctx: &Ctx, _db: &Connection, out: &mut Out) -> Result<()> {
             err(out, "L.src", at, format!("{file}: function {name} at {:#x}, outside every code section", a), &by, "");
             continue;
         }
-        let mut v = serde_json::json!({"file": file, "line": line, "comment": cline, "end": end, "unit": unit, "symbol": name, "what": "func"});
-        if *rough {
-            v["rough"] = serde_json::json!(true);
-        }
+        let v = serde_json::json!({"file": file, "line": line, "comment": cline, "end": end, "unit": unit, "symbol": name, "what": "func"});
         let reason = if what.is_empty() { "address comment" } else { what.as_str() };
         defs_at.entry(a).or_default().push(by.clone());
         name_at((name.clone(), if *stat { Some(unit.clone()) } else { None }), a, &by);

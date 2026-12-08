@@ -72,7 +72,7 @@ mod project;
 mod storedb;
 mod grades;
 mod query;
-mod readability;
+mod srctext;
 mod registry;
 mod rename;
 mod resources;

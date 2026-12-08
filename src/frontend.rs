@@ -208,7 +208,7 @@ fn model_keep(root: &str, key: &str, m: &ModelOut, files: &Files) {
 
 /// One parse's model; `keep`: the unit stays live (for dcp lint's diagnostics, which may reparse it over its
 /// preamble). A model is always taken from a whole parse: in a unit reparsed over its precompiled preamble the
-/// headers the preamble holds tokenize to nothing (libclang), so their comments (the address comments Q6 reads)
+/// headers the preamble holds tokenize to nothing (libclang), so their comments (the address comments the scan reads)
 /// and literals would vanish from the model of whichever header that unit is the first includer of.
 pub fn parse_model(root: &str, path: &str, args: &[String], text: &str, keep: bool) -> Result<ModelOut, String> {
     with_parse_as(path, args, text, keep, true, |u| u.model_out(root, text).map_err(|e| e.to_string()))
@@ -415,7 +415,7 @@ fn address_for(addrs: &[(Option<String>, u64)], target: &str, default: &str) -> 
 /// no address for is not linked into that target (plan.rs).
 fn guards(functions: &[&srcscan::FnRow], targets: &[String]) -> Vec<srcscan::ErrRow> {
     let mut out = vec![];
-    for ((file, line, _, name, addrs, unlinked, _), (_, _, _, _, ts)) in functions.iter().map(|f| (&f.0, &f.1)) {
+    for ((file, line, _, name, addrs, unlinked, _), (_, _, _, ts)) in functions.iter().map(|f| (&f.0, &f.1)) {
         if *unlinked || ts.is_empty() || addrs.iter().any(|(t, _)| t.as_ref().is_some_and(|t| !targets.contains(t))) {
             continue;
         }
@@ -492,64 +492,6 @@ pub fn scan(root: &str, tree_hash: Option<&str>) -> Result<Rc<Scan>, String> {
     Ok(s)
 }
 
-/// (raw macro names (Q4), described addresses (Q6)) of a scan: the macros over every source and header, a
-/// function's description only from its own documentation (its definition's address comment, its owner header's
-/// declaration).
-pub fn context(s: &Scan) -> (Vec<String>, Vec<i64>) {
-    use std::sync::LazyLock;
-    static DEREF_CAST: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\*\s*\(\s*(?:const\s+|volatile\s+|unsigned\s+|signed\s+|struct\s+|union\s+|enum\s+)*[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*\s*\*+\s*(?:const\s*)?\)").unwrap()
-    });
-    let mut defs: Vec<(&str, &str)> = vec![];
-    let mut seen = std::collections::HashSet::new();
-    for p in &s.parts {
-        for (n, b) in &p.macros {
-            if seen.insert(n.as_str()) {
-                defs.push((n, b));
-            }
-        }
-    }
-    let obj: std::collections::BTreeSet<&str> = s.parts.iter().flat_map(|p| p.rawobj.iter().map(|x| x.as_str())).collect();
-    let mut raw: std::collections::BTreeSet<&str> = defs.iter().filter(|(_, b)| DEREF_CAST.is_match(b)).map(|(n, _)| *n).collect();
-    raw.extend(obj.iter().copied());
-    while !raw.is_empty() {
-        let fns: Vec<String> = raw.iter().filter(|n| !obj.contains(*n)).map(|n| regex::escape(n)).collect();
-        let mut alts = vec![];
-        if !fns.is_empty() {
-            alts.push(format!(r"\b({})\s*\(", fns.join("|")));
-        }
-        if !obj.is_empty() {
-            alts.push(format!(r"\b({})\b", obj.iter().map(|n| regex::escape(n)).collect::<Vec<_>>().join("|")));
-        }
-        let pat = regex::Regex::new(&alts.join("|")).unwrap();
-        let more: Vec<&str> = defs.iter().filter(|(n, b)| !raw.contains(n) && pat.is_match(b)).map(|(n, _)| *n).collect();
-        if more.is_empty() {
-            break;
-        }
-        raw.extend(more);
-    }
-    // Q6 reads a function's own documentation only: its definition's address comment (all a unit file's part holds,
-    // srcscan) and its declaration's comment in its owner header, include/<unit>.h; a copy elsewhere is not it. A
-    // function's address is the first its comment lists per target (address_for): a later one of the same target
-    // (`/* 0x4d3ac0, 0x402480 on the attacker's record */`) names another function, it is no definition of it.
-    let mut owner: HashMap<u64, Vec<(&str, String)>> = HashMap::new();
-    for f in s.functions() {
-        let mut seen: Vec<&Option<String>> = vec![];
-        for (t, a) in &f.0 .4 {
-            if !seen.contains(&t) {
-                seen.push(t);
-                owner.entry(*a).or_default().push((f.0 .0.as_str(), format!("include/{}.h", f.0 .2)));
-            }
-        }
-    }
-    let own = |p: &FilePart, a: &u64| owner.get(a).is_some_and(|v| v.iter().any(|(def, hdr)| p.rel == *def || p.rel == *hdr));
-    let mut described: Vec<i64> =
-        s.parts.iter().flat_map(|p| p.described.iter().filter(|a| own(p, a)).map(|&a| a as i64).collect::<Vec<_>>()).collect();
-    described.sort();
-    described.dedup();
-    (raw.into_iter().map(|x| x.to_string()).collect(), described)
-}
-
 /// The unit files' last parses' dependencies (what local_refs reads): path -> files read.
 pub fn front_last_deps(path: &str) -> Vec<String> {
     LAST_DEPS.lock().unwrap().get(path).cloned().unwrap_or_default()
@@ -577,8 +519,8 @@ mod tests {
     }
 
     /// A model is taken from a whole parse only: a live unit reparsed over its preamble (lint's reuse) is parsed
-    /// anew for a model (its preamble's headers lex to nothing: their address comments vanished: a
-    /// function's Q6 after its unit's head gained an include); the unit the whole parse made is reused while its text
+    /// anew for a model (its preamble's headers lex to nothing: their address comments vanished after
+    /// a unit's head gained an include); the unit the whole parse made is reused while its text
     /// stays.
     #[test]
     fn a_model_comes_from_a_whole_parse() {
@@ -626,13 +568,13 @@ mod tests {
         assert_eq!(names, ["NetOpen", "helper", "unused"]); // an __inline helper is no function
         let open = fns["NetOpen"];
         assert_eq!((open.0 .4.clone(), open.0 .2.as_str()), (vec![(None, 0x10001000)], "net"));
-        assert_eq!((open.1 .1, open.0 .1, open.1 .3), (13, 14, 17));
+        assert_eq!((open.1 .0, open.0 .1, open.1 .2), (13, 14, 17));
         // an old @deep tag is no part of the description
         assert_eq!(open.0 .6.as_str(), "opens the socket");
         let helper = fns["helper"];
         assert_eq!(helper.0 .4, vec![(Some("tiny".to_string()), 0x10001020), (Some("other".to_string()), 0x10001120)]);
-        assert!(helper.1 .0 && helper.0 .6 == "a helper on two lines" && helper.1 .1 == 24);
-        assert!(fns["unused"].0 .5 && fns["unused"].0 .4.is_empty() && !fns["unused"].1 .2 && !open.1 .2);
+        assert!(helper.0 .6 == "a helper on two lines" && helper.1 .0 == 24);
+        assert!(fns["unused"].0 .5 && fns["unused"].0 .4.is_empty() && !fns["unused"].1 .1 && !open.1 .1);
         let data: HashMap<(&str, &str), &srcscan::DataRow> = sc.parts.iter().flat_map(|p| p.data.iter()).map(|d| ((d.3.as_str(), d.4.as_str()), d)).collect();
         assert_eq!(data[&("counter", "def")].5, vec![(None, 0x10002000)]);
         assert_eq!((data[&("a", "extern")].5.clone(), data[&("b", "extern")].5.clone()), (vec![(None, 0x10002004)], vec![(None, 0x10002008)]));
@@ -665,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn memo_and_context() {
+    fn memo() {
         let views = "#define rec_Count (*(int *)((char *)&records + 0x4))  /* 0x10002004 */\n\
                      #define rec_Names (*(char (*)[2][8])((char *)table + 8))  /* 0x10002008 */\n\
                      #define rec_All (*(int (*)[4])&records)  /* 0x10002000 */\n\
@@ -677,13 +619,5 @@ mod tests {
         let root = tree("memo", &[("src/u.c", "/* 0x10001000, x */\nvoid f(void)\n{\n}\n"), ("include/views.h", views)]);
         let a = scan(&root, Some("h1")).unwrap();
         assert_eq!(scan(&root, Some("h1")).unwrap().piece_ids(), a.piece_ids()); // the same pieces: the memo
-        // Q4's raw macros: function-like or dereferencing a cast without being a view
-        let (raw, _) = context(&a);
-        for m in ["rec_Elem", "LOCAL"] {
-            assert!(raw.iter().any(|r| r == m), "{m} {raw:?}");
-        }
-        for m in ["rec_Count", "rec_Names", "rec_All", "rec_Alias", "rec_Bad", "SIZE"] {
-            assert!(!raw.iter().any(|r| r == m), "{m} {raw:?}");
-        }
     }
 }

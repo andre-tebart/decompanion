@@ -15,8 +15,8 @@ What it does:
   libraries placed from their archives), imports and data, from the image itself and from your declarations.
 - **Drafts**: writes a first C version of a function from Ghidra's pseudocode, with the names the project
   already knows.
-- **Matching**: compiles each unit with the original toolchain and grades every function (byte or draft) and
-  its readability; `asmdiff`, `diffclass` and `frame` show why a function differs, `try` compiles variants.
+- **Matching**: compiles each unit with the original toolchain and grades every function: byte (its bytes and
+  every reference match the original's) or draft; `asmdiff`, `diffclass` and `frame` show why a function differs, `try` compiles variants.
 - **The gate**: `dcp check` builds, links the whole program and fails on errors and on any grade that fell below
   the baseline (`ledger/grades.tsv`); regressions you want are declared as debt.
 - **Queries**: `dcp functions` lists every function with its grade, distance, failing rules, source state and
@@ -116,7 +116,7 @@ holds the number 0xffffff (no base relocation there); the bytes match at this la
 ```
 dcp functions --source none --unit net             # the functions of unit net without a source yet
 dcp functions --below byte --sort dist -n 10       # the ten closest functions that are not byte yet
-dcp functions --code draft --readable --json       # every draft + readable function, one json object per line
+dcp functions --code draft --json                  # every draft function, one json object per line
 dcp functions --failing M8 --sort size --desc      # the largest functions with a reference difference
 dcp functions --attempts 3.. --sort attempts       # the functions tried at least three times
 dcp functions --below byte --shard 1/4 --count     # how many of the work shard 1 of 4 holds (a stable split)

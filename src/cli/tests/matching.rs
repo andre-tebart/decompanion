@@ -1,7 +1,7 @@
-//! The match phase on the synthetic dll: the translation units of the scan, Q6's documentation, the unit targets; with
-//! VC6 installed: compile and byte match, the literal check, asmdiff --symbols, rename against the tree's errors,
-//! the declaration-set sweep, headers --trial, promote / accept, the include-set cache, lint (libclang), Q4 and the
-//! data order.
+//! The match phase on the synthetic dll: the translation units of the scan, the unit targets; with VC6 installed:
+//! compile and byte match, the literal check, asmdiff --symbols, rename against the tree's errors, the
+//! declaration-set sweep, headers --trial, promote / accept, the include-set cache, lint (libclang), the view forms
+//! and the data order.
 
 use super::*;
 use crate::store::REPRODUCED;
@@ -44,7 +44,7 @@ fn unit_file_order_and_fn() {
     let u = units(&t, &sc, "tiny");
     assert_eq!(u["net"], [(Some(0x10001030), "log3".to_string()), (Some(0x10001020), "get".to_string()), (None, "spare".to_string())]); // the text's order
     let get = sc.functions().find(|f| f.0 .3 == "get").unwrap();
-    assert_eq!((get.1 .1, get.0 .1, get.1 .3), (8, 9, 12));
+    assert_eq!((get.1 .0, get.0 .1, get.1 .2), (8, 9, 12));
     let (code, out) = dcp(&t, &["fn", "0x10001020"]);
     assert!(code == 0 && out.contains("at=src/net.c:8-12") && out.ends_with("/* 0x10001020, reads */\nint get(void)\n{\n    return counter;\n}\n"), "{out}");
     // a definition without its address comment directly above it
@@ -55,21 +55,6 @@ fn unit_file_order_and_fn() {
     write(&t, "src/old/f_10001020.c", "int y;\n");
     let errs = errors(&scan(&t), "L.src");
     assert!(errs.len() == 1 && errs[0].3.contains("unexpected source file src/old/f_10001020.c"), "{errs:?}");
-}
-
-/// Q6's described addresses: a function's definition comment and its declaration in its owner header
-/// include/<unit>.h; never a copy in another unit's header or source, nor a later address in another function's
-/// comment, nor a text that only names a file.
-#[test]
-fn q6_reads_a_functions_own_documentation() {
-    let t = tiny();
-    write(&t, "include/net.h", "int get(void);  /* 0x10001020, reads the counter */\nvoid log3(void);  /* 0x10001030, logs three times */\n");
-    write(&t, "include/log.h", "void log3(void);  /* 0x10001030, net.h */\n");
-    unit(&t, "net", &["#include \"net.h\"\nvoid log4(void);  /* 0x10001040, logs four times */\n", "/* 0x10001020 */\nint get(void)\n{\n    return 1;\n}\n",
-                      "/* 0x10001060, 0x10001030 on the record */\nvoid put(void)\n{\n}\n"]);
-    unit(&t, "log", &["int get(void);  /* 0x10001020, as in net.h */\n", "/* 0x10001030 */\nvoid log3(void)\n{\n}\n",
-                      "/* 0x10001040, defined in log.c */\nvoid log4(void)\n{\n}\n", "/* 0x10001050, logs five times */\nvoid log5(void)\n{\n}\n"]);
-    assert_eq!(crate::frontend::context(&scan(&t)).1, [0x10001020, 0x10001050, 0x10001060]);
 }
 
 #[test]
@@ -123,13 +108,13 @@ fn compile_and_byte_match() {
     unit(&t, "net", &[head, "/* 0x10001020, reads the counter */\nint get(void)\n{\n    return counter;\n}\n"]);
     let (code, out) = dcp(&t, &["build"]);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("compiled=1") && out.contains("grades: byte+readable=1"), "{out}");
+    assert!(out.contains("compiled=1") && out.contains("grades: byte=1"), "{out}");
     let sym: Vec<(i64, i64, crate::store::Support, String)> = facts(&t, "symbol", None).iter().filter(|f| &*f.rule == "M.match")
         .map(|f| (f.lo, f.hi, f.support, f.value["relocs"].as_str().unwrap_or("").to_string())).collect();
     assert_eq!(sym, [(0x10001020, 0x10001026, REPRODUCED, "1/1".to_string())]);
     assert!(dcp(&t, &["build"]).1.contains("compiled=0")); // nothing changed: nothing compiles, no rule runs
     let (_, out) = dcp(&t, &["grade", "get"]);
-    assert!(out.contains("experiment=byte") && out.contains("readability=readable"), "{out}");
+    assert!(out.contains("experiment=byte") && !out.contains("readab"), "{out}");
     // a draft: another constant
     unit(&t, "net", &[head, "/* 0x10001020, reads the counter */\nint get(void)\n{\n    return counter + 1;\n}\n"]);
     let (_, out) = dcp(&t, &["grade", "get"]);
@@ -147,7 +132,7 @@ fn compile_and_byte_match() {
     let (code, out) = dcp(&t, &["build"]);
     assert!(code == 1 && out.contains("src/net.c(6)") && out.contains("C2065"), "{out}");
     // its functions are not run (open), not draft: the build gives no grade a fall
-    assert!(out.contains("failed=1") && out.contains("grades: open+"), "{out}");
+    assert!(out.contains("failed=1") && out.contains("grades: open=1"), "{out}");
     let (_, out) = dcp(&t, &["grade", "get"]);
     assert!(out.contains("experiment=open") && out.contains("not run: no object: the unit net failed to compile"), "{out}");
     let (code, out) = dcp(&t, &["check"]);
@@ -239,28 +224,28 @@ fn a_fall_after_a_dcp_write_is_loud() {
     let head = "int counter = 0x1234;  /* 0x10002000 */\n";
     let f = |body: &str| format!("/* 0x10001020, reads the counter */\nint get(void)\n{{\n    {body}\n}}\n");
     let path = unit(&t, "net", &[head, &f("return counter;")]);
-    assert!(dcp(&t, &["build"]).1.contains("grades: byte+readable=1"));
+    assert!(dcp(&t, &["build"]).1.contains("grades: byte=1"));
     // a dcp writer changes the unit: the build that grades it says the fall
     crate::written::set_command("try get v.txt --apply worse");
     let text = crate::edit::read(&path.to_string_lossy());
     crate::edit::write(&path.to_string_lossy(), &text.replace("return counter;", "return counter + 1;")).unwrap();
     crate::written::set_command("");
     let (code, out, err) = dcp3(&t, &["build"]);
-    assert!(code == 0 && err.contains("WARNING: 0x10001020 get fell byte+readable -> ") && err.contains("src/net.c")
+    assert!(code == 0 && err.contains("WARNING: 0x10001020 get fell byte -> draft ") && err.contains("src/net.c")
             && err.contains("(dcp try get v.txt --apply worse)"), "{err}");
     // the summary names the fall too, before its totals, which stay its last line
-    let fell = out.lines().position(|l| l.starts_with("  fell: 0x10001020 get byte+readable -> ") && l.ends_with("(unit net)"));
+    let fell = out.lines().position(|l| l.starts_with("  fell: 0x10001020 get byte -> draft ") && l.ends_with("(unit net)"));
     assert!(fell.is_some() && out.trim_end().lines().last().unwrap().starts_with("  grades: "), "{out}");
     assert!(!dcp3(&t, &["build"]).2.contains("WARNING"), "said once");
     assert!(!t.join("build/dcp-writes.json").exists());
     // back to byte by hand, then an edit of anyone else before a dcp write: no warning
     unit(&t, "net", &[head, &f("return counter;")]);
-    assert!(dcp(&t, &["build"]).1.contains("grades: byte+readable=1"));
+    assert!(dcp(&t, &["build"]).1.contains("grades: byte=1"));
     unit(&t, "net", &[head, &f("return counter + 2;")]);
     let text = crate::edit::read(&path.to_string_lossy());
     crate::edit::write(&path.to_string_lossy(), &text.replace("/* 0x10001020, reads the counter */", "/* 0x10001020, reads the counter, x */")).unwrap();
     let (_, out, err) = dcp3(&t, &["build"]);
-    assert!(!err.contains("WARNING") && !out.contains("byte+readable=1") && out.contains("  fell: 0x10001020 get byte+readable -> "), "{out} {err}");
+    assert!(!err.contains("WARNING") && !out.contains("byte=1") && out.contains("  fell: 0x10001020 get byte -> draft "), "{out} {err}");
     assert!(!dcp(&t, &["build"]).1.contains("fell:"), "a build with nothing changed names nothing");
 }
 
@@ -357,17 +342,17 @@ fn promote_raises_only_and_accept() {
     let (code, out) = dcp(&t, &["promote"]);
     assert!(code == 0 && out.contains("functions=1") && out.contains("debt=0"), "{out}");
     let tsv = || read(&t, "ledger/grades.tsv");
-    assert_eq!(tsv(), "target\taddress\tname\tunit\tcode\treadability\taccepted\ntiny\t0x10001020\tget\tnet\tbyte\treadable\t\n");
+    assert_eq!(tsv(), "target\taddress\tname\tunit\tcode\taccepted\ntiny\t0x10001020\tget\tnet\tbyte\t\n");
     unit(&t, "net", &[&bad]);
     let before = tsv();
     let (code, out) = dcp(&t, &["promote"]);
     assert!(code == 1 && out.contains("promote=refused  falls=1") && out.contains("fell: 0x10001020 get: code byte -> draft"), "{out}");
     assert_eq!(tsv(), before);
-    assert_eq!(dcp(&t, &["debt", "add", "get", "--readability", "draft", "--why", "x"]).0, 1); // still draft code
+    assert_eq!(dcp(&t, &["debt", "add", "get", "--why", "x"]).0, 1); // no grade to fall to
     let (code, out) = dcp(&t, &["debt", "add", "0x10001020", "--to", "draft", "--why", "a declaration-set tie-break", "--waits-for", "the net header"]);
-    assert!(code == 0 && out.contains("debt=0x10001020  name=get") && out.contains("was=byte+readable  now=draft+readable"), "{out}");
+    assert!(code == 0 && out.contains("debt=0x10001020  name=get") && out.contains("was=byte  now=draft"), "{out}");
     let line = tsv().lines().nth(1).unwrap().to_string();
-    assert!(line.starts_with("tiny\t0x10001020\tget\tnet\tdraft\treadable\tbyte+readable -> draft+readable at ") && line.ends_with(": a declaration-set tie-break [waits for: the net header]"), "{line}");
+    assert!(line.starts_with("tiny\t0x10001020\tget\tnet\tdraft\tbyte -> draft at ") && line.ends_with(": a declaration-set tie-break [waits for: the net header]"), "{line}");
     let out = dcp(&t, &["findings"]).1; // no fall: one debt item
     assert!(!out.contains("  M1  ") && out.contains("warn  debt  M1.debt") && out.contains("waits for the net header"), "{out}");
     let out = dcp(&t, &["debt", "list"]).1;
@@ -380,7 +365,7 @@ fn promote_raises_only_and_accept() {
     unit(&t, "net", &[&bad]);
     let (code, out) = dcp(&t, &["promote", "--accept-falls"]);
     assert!(code == 0 && out.contains("fell (accepted): 0x10001020 get") && out.contains("debt=1"), "{out}");
-    assert!(tsv().contains("\tdraft\treadable\tbyte+readable -> draft+readable at ") && tsv().trim_end().ends_with(": promote --accept-falls"));
+    assert!(tsv().contains("\tdraft\tbyte -> draft at ") && tsv().trim_end().ends_with(": promote --accept-falls"));
 }
 
 #[test]
@@ -507,25 +492,19 @@ fn lint_m5_per_symbol() {
     assert!(dcp(&t, &["lint"]).1.contains("m5=0"));
 }
 
-/// Q4: `(*(T *)datum)` reads through the datum's value (raw), `(*(T *)&datum)` with its address comment is a view.
+/// `(*(T *)(array + N))` with its address comment is a view of the array (no L15, no D7); a view outside its
+/// container is D7.
 #[test]
 #[ignore = "e2e: VC6"]
-fn q4_view_forms() {
+fn view_forms() {
     if !has_vc6() {
         return;
     }
     let t = tiny();
     with_vc6(&t);
-    let head = "char *counter = 0;  /* 0x10002000 */\n#define COUNT_RAW (*(int *)counter)\n#define COUNT (*(int *)&counter)  /* 0x10002000 */\n";
-    unit(&t, "net", &[head, "/* 0x10001020, reads the counter */\nint get(void)\n{\n    return COUNT_RAW;\n}\n"]);
-    let (_, out) = dcp(&t, &["grade", "get"]);
-    assert!(out.contains("Q4 raw access: macro COUNT_RAW (") && out.contains("`#define NAME (*(T *)&datum)  /* 0xADDR */`")
-            && out.contains("`(*(T *)datum)` reads through the datum's value and stays raw"), "{out}");
-    unit(&t, "net", &[head, "/* 0x10001020, reads the counter */\nint get(void)\n{\n    return COUNT;\n}\n"]);
-    assert!(!dcp(&t, &["grade", "get"]).1.contains("Q4"));
     let head = "char counter[8] = {0};  /* 0x10002000 */\n#define COUNT_HI (*(int *)(counter + 4))  /* 0x10002004 */\n";
     unit(&t, "net", &[head, "/* 0x10001020, reads the counter */\nint get(void)\n{\n    return COUNT_HI;\n}\n"]);
-    assert!(!dcp(&t, &["grade", "get"]).1.contains("Q4"));
+    dcp(&t, &["build"]);
     let out = dcp(&t, &["findings"]).1;
     assert!(!out.contains("L15") && !out.contains("D7"), "{out}");
     let head = "int counter = 0;  /* 0x10002000 */\n#define COUNT_HI (*(int *)((char *)&counter + 4))  /* 0x10002004 */\n";

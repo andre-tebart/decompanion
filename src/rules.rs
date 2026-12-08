@@ -27,8 +27,7 @@ pub struct Ctx {
 }
 
 /// What a rule reads of the project besides the store and the image: the configuration's (project.rs) and, for the
-/// rules of the sources, what the front end computes (the source scan's pieces, the tree's raw macros and described
-/// addresses, the last lint).
+/// rules of the sources, what the front end computes (the source scan's pieces, the last lint).
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 pub struct Inputs {
@@ -42,8 +41,6 @@ pub struct Inputs {
     pub function_alignment: i64,
     pub code_rank: HashMap<String, i64>,
     pub scan: crate::layout::ScanRef,
-    pub raw: Vec<String>,
-    pub described: Vec<i64>,
     pub lint_calls: Option<HashMap<String, Vec<(i64, String)>>>,
     pub linted: Vec<String>,
     pub units: HashMap<String, String>, // unit -> its text's hash today (M.lint)
@@ -1256,7 +1253,7 @@ pub(crate) mod testkit {
     /// The declaration a test's toy rule name runs under (every output, any level).
     pub static TEST_RULE: crate::registry::RuleDef = crate::registry::RuleDef {
         id: "T", version: "1", max_support: REPRODUCED, phase: "T", loader: true, needs: &[], outputs: &[
-            "section", "region", "symbol", "start", "name", "source", "unit", "boundary", "toolchain", "ref", "experiment", "readability", "build", "evidence"],
+            "section", "region", "symbol", "start", "name", "source", "unit", "boundary", "toolchain", "ref", "experiment", "build", "evidence"],
         inputs: &[], doc: "",
     };
 

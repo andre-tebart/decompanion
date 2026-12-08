@@ -432,7 +432,7 @@ pub fn remove(root: &str, p: &str) -> Result<(), String> {
 /// definition; the file's end without one), from the scan.
 pub fn head_end(root: &str, rel: &str) -> Result<usize, String> {
     let sc = crate::frontend::scan(root, None)?;
-    let mut lines: Vec<i64> = sc.functions().filter(|f| f.0 .0 == rel).map(|f| f.1 .1).collect();
+    let mut lines: Vec<i64> = sc.functions().filter(|f| f.0 .0 == rel).map(|f| f.1 .0).collect();
     if let Some(m) = sc.models.get(rel) {
         lines.extend(m.defs.iter().map(|d| d.0));
     }

@@ -68,7 +68,7 @@ fn failing(r: &Row) -> Vec<String> {
 
 fn function_lines(out: &mut Vec<String>, r: &Row, verbose: bool) {
     out.push(record(&[("fn", Tok::I(int(r, "addr"))), ("name", vt(r.get("name"))), ("unit", vt(r.get("unit"))), ("experiment", vt(r.get("code"))),
-                      ("readability", vt(r.get("readability"))), ("dist", s(dist_text(r.get("dist")))), ("file", vt(r.get("file")))]));
+                      ("dist", s(dist_text(r.get("dist")))), ("file", vt(r.get("file")))]));
     if verbose {
         out.extend(failing(r).iter().map(|x| format!("  {x}")));
         // the references φ cannot decide: not checked (the reference check, refcheck.rs)
@@ -83,10 +83,9 @@ fn function_lines(out: &mut Vec<String>, r: &Row, verbose: bool) {
     }
 }
 
-/// `dcp grade [WHAT]`: the experiments (byte / draft) and readability apart; without an argument the matrix
-/// and the unit table; a unit: its functions with the failing
-/// rules; a function (name or address): its grades, the failing rules with evidence, the distance. `lint`: where the
-/// consistency calls (M7) come from.
+/// `dcp grade [WHAT]`: the experiments (byte / draft); without an argument the counts and the unit table; a unit:
+/// its functions with the failing rules; a function (name or address): its grade, the failing rules with evidence,
+/// the distance. `lint`: where the consistency calls (M7) come from.
 pub fn grade_command(p: &crate::project::Project, what: Option<String>, lint: &str) -> Result<Out> {
     let db = opened(p)?;
     let rows = grades::function_grades(&db)?;
@@ -95,18 +94,16 @@ pub fn grade_command(p: &crate::project::Project, what: Option<String>, lint: &s
     let Some(what) = what.filter(|w| !w.is_empty()) else {
         out.push(format!("{}  ({lint})", record(&[("target", s(p.target_name.clone())), ("functions", Tok::I(rows.len() as i64)),
                                                  ("units", Tok::I(units.len() as i64))])));
-        out.push(format!("  {:<10} {:>7} {:>9} {:>7}", "experiment", "draft", "readable", "total"));
-        for code in ["byte", "draft", crate::grade::NOT_RUN] {
-            let n = |rd: &str| rows.iter().filter(|r| st(r, "code") == code && st(r, "readability") == rd).count();
-            let (d, rd) = (n("draft"), n("readable"));
-            // open: not run (its unit has no object), listed only when there is one
-            if code != crate::grade::NOT_RUN || d + rd > 0 {
-                out.push(format!("  {code:<10} {d:>7} {rd:>9} {:>7}", d + rd));
-            }
+        // open: not run (its unit has no object), listed only when there is one
+        let n = |code: &str| rows.iter().filter(|r| st(r, "code") == code).count() as i64;
+        let mut counts = vec![("byte", Tok::I(n("byte"))), ("draft", Tok::I(n("draft")))];
+        if n(crate::grade::NOT_RUN) > 0 {
+            counts.push((crate::grade::NOT_RUN, Tok::I(n(crate::grade::NOT_RUN))));
         }
+        out.push(format!("  {}", record(&counts)));
         for u in units.iter() {
             out.push(format!("  {}", record(&[("unit", vt(u.get("unit"))), ("range", Tok::R(int(u, "lo"), int(u, "hi"))), ("experiment", vt(u.get("code"))),
-                                              ("readability", vt(u.get("readability"))), ("functions", vt(u.get("functions"))),
+                                              ("functions", vt(u.get("functions"))),
                                               ("named_by", vt(u.get("named_by")))])));
         }
         return Ok((out, None, 0));
@@ -116,12 +113,9 @@ pub fn grade_command(p: &crate::project::Project, what: Option<String>, lint: &s
         for r in &fs {
             function_lines(&mut out, r, true);
         }
-        let all_readable = fs.iter().all(|r| st(r, "readability") == "readable");
-        let why = if st(u, "readability") != "readable" && matches!(st(u, "named_by"), "guess" | "-") && all_readable { "  (unit name origin guess)" } else { "" };
         let c = |code: &str| Tok::I(fs.iter().filter(|r| st(r, "code") == code).count() as i64);
         out.push(record(&[("unit", vt(u.get("unit"))), ("functions", Tok::I(fs.len() as i64)), ("experiment", vt(u.get("code"))),
-                          ("readability", vt(u.get("readability"))), ("named_by", vt(u.get("named_by"))), ("byte", c("byte")),
-                          ("draft", c("draft")), ("readable", Tok::I(fs.iter().filter(|r| st(r, "readability") == "readable").count() as i64))]) + why);
+                          ("named_by", vt(u.get("named_by"))), ("byte", c("byte")), ("draft", c("draft"))]));
         return Ok((out, None, 0));
     }
     let Some(Value::Object(r)) = crate::asmcmd::find_function(&db, &what)? else {
@@ -733,16 +727,15 @@ pub fn promote_command(root: &str, projects: &[Project], accept_falls: bool) -> 
 /// `dcp debt add FN --to GRADE --why TEXT [--waits-for WHAT]`: declare a regression: lower one
 /// function's baseline entry to the grade it fell to, its accepted column the grade before, the last witness commit,
 /// the reason and what it waits for (M1 then holds it there and lists it as debt).
-pub fn debt_add_command(project: Option<&Project>, name: &str, to: Option<String>, readability: Option<String>, why: Option<String>,
-                        waits_for: Option<String>) -> Result<Out> {
+pub fn debt_add_command(project: Option<&Project>, name: &str, to: Option<String>, why: Option<String>, waits_for: Option<String>) -> Result<Out> {
     let refuse = |m: String| Ok((vec![], Some(m), 1));
     let why = why.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
     if why.is_empty() {
         return refuse("a reason is required (--why TEXT)".into());
     }
-    if to.as_deref().unwrap_or("").is_empty() && readability.as_deref().unwrap_or("").is_empty() {
-        return refuse("--to draft or --readability draft says what the entry falls to".into());
-    }
+    let Some(to_code) = to.filter(|x| !x.is_empty()) else {
+        return refuse("--to draft says what the entry falls to".into());
+    };
     let Some(p) = project else { return Err(err("debt_add_command: no project")) };
     let root = p.root.to_string_lossy().into_owned();
     let old = read_baseline(&root);
@@ -755,28 +748,18 @@ pub fn debt_add_command(project: Option<&Project>, name: &str, to: Option<String
         return refuse(format!("{} is not in the baseline ledger/grades.tsv: it cannot fall", st(&r, "name")));
     };
     let o: Entry = o;
-    let mut to_code = to.filter(|x| !x.is_empty()).unwrap_or_else(|| o.code.clone());
-    let to_rd = readability.filter(|x| !x.is_empty()).unwrap_or_else(|| o.readability.clone());
-    let grade_o = format!("{}+{}", o.code, o.readability);
-    if grades::at_least(&to_code, &to_rd, &grade_o) {
-        return refuse(format!("{to_code}+{to_rd} is no fall from the baseline's {grade_o}"));
+    let grade_o = o.code.clone();
+    if grades::at_least(&to_code, &grade_o) {
+        return refuse(format!("{to_code} is no fall from the baseline's {grade_o}"));
     }
-    let grade_to = format!("{to_code}+{to_rd}");
-    let grade_r = format!("{}+{}", st(&r, "code"), st(&r, "readability"));
-    if !grades::at_least(st(&r, "code"), st(&r, "readability"), &grade_to) {
-        return refuse(format!("{} is {grade_r} now, below {grade_to}: accept the grade it has (or fix it)", st(&r, "name")));
+    if !grades::at_least(st(&r, "code"), &to_code) {
+        return refuse(format!("{} is {} now, below {to_code}: accept the grade it has (or fix it)", st(&r, "name"), st(&r, "code")));
     }
-    let rank = |c: &str| crate::grade::CODE.iter().position(|x| *x == c);
-    if rank(&to_code) > rank(&o.code) {
-        // --readability alone never raises the code
-        to_code = o.code.clone();
-    }
-    let grade_to = format!("{to_code}+{to_rd}");
     let commit = grades::grades_commit_of(&root);
-    let note = grades::debt_note(&grades::note_from(&o.accepted).unwrap_or(grade_o.clone()), &grade_to, &commit, &why, waits_for.as_deref().unwrap_or(""));
-    write_baseline(&root, &grades::grades_accept(&old, &p.target_name, addr, &to_code, &to_rd, &note))?;
+    let note = grades::debt_note(&grades::note_from(&o.accepted).unwrap_or(grade_o.clone()), &to_code, &commit, &why, waits_for.as_deref().unwrap_or(""));
+    write_baseline(&root, &grades::grades_accept(&old, &p.target_name, addr, &to_code, &note))?;
     Ok((vec![record(&[("debt", s(fmt_addr(addr))), ("name", vt(r.get("name"))), ("target", s(p.target_name.clone())), ("was", s(grade_o)),
-                      ("now", s(grade_to)), ("witness", s(commit)), ("waits_for", os(waits_for.filter(|w| !w.trim().is_empty())))])
+                      ("now", s(to_code)), ("witness", s(commit)), ("waits_for", os(waits_for.filter(|w| !w.trim().is_empty())))])
              + "  (commit ledger/grades.tsv with the change; dcp check holds it at the declared grade and lists it as debt)"], None, 0))
 }
 

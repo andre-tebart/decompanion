@@ -306,14 +306,14 @@ pub fn dispatch(io: &mut Io, cli: Cli) -> Result<i32> {
             Ok(io.report("migrate", &lines, None, 0))
         }
         Cmd::Promote(PromoteArgs { accept_falls }) => promote(io, sel, accept_falls),
-        Cmd::Debt(DebtArgs { sub: DebtCmd::Add(DebtAddArgs { name, to, readability, why, waits_for }) }) => {
+        Cmd::Debt(DebtArgs { sub: DebtCmd::Add(DebtAddArgs { name, to, why, waits_for }) }) => {
             let blank = why.split_whitespace().next().is_none();
-            if blank || (to.is_none() && readability.is_none()) {
-                let (l, e, c) = crate::matchcmd::debt_add_command(None, &name, to, readability, Some(why), waits_for)?;
+            if blank || to.is_none() {
+                let (l, e, c) = crate::matchcmd::debt_add_command(None, &name, to, Some(why), waits_for)?;
                 return Ok(io.report("debt", &l, e.as_deref(), c));
             }
             let p = refreshed(io, sel, None)?;
-            let (l, e, c) = crate::matchcmd::debt_add_command(Some(&p), &name, to, readability, Some(why), waits_for)?;
+            let (l, e, c) = crate::matchcmd::debt_add_command(Some(&p), &name, to, Some(why), waits_for)?;
             Ok(io.report("debt", &l, e.as_deref(), c))
         }
         Cmd::Debt(DebtArgs { sub: DebtCmd::List }) => {
@@ -440,7 +440,7 @@ fn select_of(a: FunctionsArgs) -> std::result::Result<crate::query::Select, Stri
     let attempts = a.attempts.map(|x| crate::query::parse_count_range(&x)).transpose()?;
     let shard = a.shard.map(|x| crate::grades::parse_shard(&x)).transpose()?.flatten();
     Ok(crate::query::Select {
-        unit: a.unit, range, code: a.code, below: a.below, readable: if a.readable { Some(true) } else if a.unreadable { Some(false) } else { None },
+        unit: a.unit, range, code: a.code, below: a.below,
         failing: a.failing, source: a.source.map(|x| x == "written"), risk: a.risk, attempts, noted: a.noted, shard, sort: a.sort, desc: a.desc,
         n: a.n, count: a.count, json: a.json,
     })

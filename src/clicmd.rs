@@ -774,7 +774,6 @@ pub fn role_name(kind: &str) -> &'static str {
         crate::store::Role::Claim(q) => q.name(),
         crate::store::Role::Phi => "phi",
         crate::store::Role::Experiment => "experiment",
-        crate::store::Role::Readability => "readability",
         crate::store::Role::Build => "build",
         crate::store::Role::Aux => "aux",
     }
@@ -939,12 +938,11 @@ pub fn build_summary(p: &crate::project::Project, compile: (i64, i64, i64, i64),
     }
     let rows = crate::grades::function_grades(&db)?;
     if !rows.is_empty() {
-        let mut c: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut c: BTreeMap<String, usize> = BTreeMap::new();
         for r in rows.iter() {
-            let g = |k: &str| r.get(k).map(value_str).unwrap_or_default();
-            *c.entry((g("code"), g("readability"))).or_default() += 1;
+            *c.entry(r.get("code").map(value_str).unwrap_or_default()).or_default() += 1;
         }
-        out.push(format!("  grades: {}", c.iter().map(|((a, b), v)| format!("{a}+{b}={v}")).collect::<Vec<_>>().join("  ")));
+        out.push(format!("  grades: {}", c.iter().map(|(a, v)| format!("{a}={v}")).collect::<Vec<_>>().join("  ")));
     }
     Ok((out, !bad.is_empty() || !no_unit.is_empty()))
 }
@@ -1023,7 +1021,7 @@ pub fn fn_command(p: &crate::project::Project, key: &str) -> Result<Out> {
         return Ok((vec![], Some(not_found(p, format!("no function {key} in the sources (target {})", p.target_name))?), 1));
     }
     let mut out = vec![];
-    for ((file, _, unit, name, addrs, ..), (_, comment_line, _, end_line, ..)) in hits {
+    for ((file, _, unit, name, addrs, ..), (comment_line, _, end_line, ..)) in hits {
         let text = crate::fsmemo::read_text(&native_path(&format!("{root}/{file}"))).map_err(err)?;
         let lines: Vec<&str> = text.split('\n').collect();
         let last = if *end_line > 0 { *end_line as usize } else { lines.len() };

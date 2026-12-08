@@ -1,11 +1,11 @@
 //! The unit files dcp itself rewrote (edit::write: dcp try --apply, dcp migrate journal, dcp unit split / move,
 //! dcp rename, dcp headers --write ...), so that a build which sees a function of such a unit fall says so loudly: a
 //! dcp writer must change only what it names, and a fall elsewhere in the unit is a dcp bug (a lossy read once made
-//! a Latin-1 byte of another function's string U+FFFD, and the function fell shape -> draft with nothing but the
-//! grade totals to show it).
+//! a Latin-1 byte of another function's string U+FFFD, and the function fell with nothing but the grade totals to
+//! show it).
 //!
 //! build/dcp-writes.json: {rel: {"pre": sha, "post": sha, "by": [command, ..], "grades": {target: {addr: [name,
-//! code, readability]}}}}. A write is remembered only when the target store's last compile of the unit was of the
+//! code]}}}} (a record of an older dcp has a third element, a grade that is gone: not read). A write is remembered only when the target store's last compile of the unit was of the
 //! file as dcp found it (its src_hash is the sha before the write): the unit's grades then are the grades before
 //! dcp's change, and dcp's change is the only one. A later dcp write of the same file extends the record. The
 //! refresh after the unit's next compile (glue::refresh) compares the grades and forgets the record; a file changed
@@ -74,12 +74,12 @@ fn unit_of(db: &str, rel: &str) -> Option<(String, String)> {
     keys.into_iter().find(|(_, k)| k.amalg == rel).map(|(u, k)| (u, k.src_hash))
 }
 
-/// {addr: [name, code, readability]} of a unit's functions in a store.
+/// {addr: [name, code]} of a unit's functions in a store.
 fn grades(db: &str, unit: &str) -> Map<String, Value> {
     let rows = crate::grades::function_grades(db).map(|r| r.to_vec()).unwrap_or_default();
     let s = |r: &Map<String, Value>, k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     rows.iter().filter(|r| s(r, "unit") == unit)
-        .map(|r| (format!("{:#010x}", r["addr"].as_i64().unwrap_or(0)), json!([s(r, "name"), s(r, "code"), s(r, "readability")]))).collect()
+        .map(|r| (format!("{:#010x}", r["addr"].as_i64().unwrap_or(0)), json!([s(r, "name"), s(r, "code")]))).collect()
 }
 
 /// A dcp write of a file: `pre` its bytes before (None: it did not exist), `post` the bytes written.
@@ -150,15 +150,12 @@ pub fn falls(root: &Path, target: &str, db: &str) -> Vec<String> {
         let after = grades(db, &unit);
         let by = r["by"].as_array().map(|b| b.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", then ")).unwrap_or_default();
         for (addr, b) in before {
-            let (name, code, rd) = (b[0].as_str().unwrap_or(""), b[1].as_str().unwrap_or(""), b[2].as_str().unwrap_or(""));
-            let (ncode, nrd) = match after.get(addr) {
-                Some(a) => (a[1].as_str().unwrap_or("").to_string(), a[2].as_str().unwrap_or("").to_string()),
-                None => ("none".to_string(), "none".to_string()),
-            };
-            if crate::grades::at_least(&ncode, &nrd, &format!("{code}+{rd}")) {
+            let (name, code) = (b[0].as_str().unwrap_or(""), b[1].as_str().unwrap_or(""));
+            let ncode = after.get(addr).map(|a| a[1].as_str().unwrap_or("")).unwrap_or("none");
+            if crate::grades::at_least(ncode, code) {
                 continue;
             }
-            out.push(format!("WARNING: {addr} {name} fell {code}+{rd} -> {ncode}+{nrd} in {rel}, whose only change since its last compile was \
+            out.push(format!("WARNING: {addr} {name} fell {code} -> {ncode} in {rel}, whose only change since its last compile was \
                               made by dcp ({by}): if the command did not name {name}, the dcp writer changed more than it should \
                               (git diff {rel}; a dcp bug to report)"));
         }

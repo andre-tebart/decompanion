@@ -182,8 +182,6 @@ pub enum Role {
     /// an experiment's result over one object (`experiment`: G.grade, the outcome byte / draft; `tiebreak`:
     /// M.tiebreak, the declaration-set probe of a function, tiebreak.rs)
     Experiment,
-    /// our source against its own standard (`readability`: G.grade), no claim about the original
-    Readability,
     /// our build state (`build`: one per unit)
     Build,
     /// a rule's intermediate result, read by other rules (`evidence`)
@@ -194,7 +192,6 @@ pub fn role(kind: &str) -> Role {
     match kind {
         "name" => Role::Phi,
         "experiment" | "tiebreak" => Role::Experiment,
-        "readability" => Role::Readability,
         "build" => Role::Build,
         "evidence" => Role::Aux,
         k => Question::ALL.iter().copied().find(|q| q.kinds().contains(&k)).map(Role::Claim).unwrap_or(Role::Aux),
