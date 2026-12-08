@@ -7,9 +7,11 @@
 //!
 //! Without the declaration a target's units are the files src/<unit>.c that hold a function or a datum with an
 //! address of that target, in the order of their least function address (link.rs). A unit file none of whose
-//! definitions has an address of any target is one of every target when it holds an unlinked function, or code at
-//! all (ill-formed, the scan's L.src; it is still compiled, so the build shows it). A head alone (`dcp unit new`) is
-//! no unit yet.
+//! definitions has an address of any target is one of every target without the declaration when it holds an
+//! unlinked function, or code at all (ill-formed, the scan's L.src; it is still compiled, so the build shows it),
+//! unless another target's `units` names it: then it is that target's file (a unit of its whose code /OPT:REF removed
+//! all of), and a target without the declaration takes it only by an address of its own. A head alone (`dcp unit
+//! new`) is no unit yet.
 //!
 //! A unit's functions are those the target's view of the file holds (its `#if` on the target's macros chooses); one
 //! without an address of the target is listed with no address, as an unlinked function is: code the target's
@@ -28,7 +30,7 @@ use crate::frontend;
 use crate::fsmemo;
 use crate::project::{native_path, Project};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 /// A translation unit of a target.
@@ -84,9 +86,10 @@ fn functions_of(part: &crate::srcscan::FilePart, target: &str, default: &str, al
 /// with the functions the target's view of it holds; a file the scan does not hold is an error. Without it, in unit
 /// name order, planned from the file list: every `src/<unit>.c` with a function or a datum addressed for the target,
 /// and every one without a definition addressed for any target that holds an unlinked function or code at all
-/// (ill-formed, L.src), so its compile shows what is wrong instead of its row going.
-pub fn units(root: &str, scan: &frontend::Scan, target: &str, default: &str, names: &HashMap<String, String>, declared: Option<&[String]>)
-             -> Result<Vec<Tu>, String> {
+/// (ill-formed, L.src), so its compile shows what is wrong instead of its row going, unless `claimed` (the files other
+/// targets' `units` name) holds it: a file of another target without an address of this one is none of its units.
+pub fn units(root: &str, scan: &frontend::Scan, target: &str, default: &str, names: &HashMap<String, String>, declared: Option<&[String]>,
+             claimed: &HashSet<&str>) -> Result<Vec<Tu>, String> {
     let by_file: BTreeMap<&str, &crate::srcscan::FilePart> = scan.parts.iter().map(|p| (p.rel.as_str(), &**p)).collect();
     let tu = |rel: &str, unit: &str, functions: Vec<(Option<i64>, String)>, order: Option<usize>| -> Result<Tu, String> {
         let path = native_path(&format!("{root}/{rel}"));
@@ -113,13 +116,18 @@ pub fn units(root: &str, scan: &frontend::Scan, target: &str, default: &str, nam
         let of_target = if addressed_anywhere {
             fns.iter().any(|f| f.0.is_some()) || data().any(|d| address_for(&d.5, target, default).is_some())
         } else {
-            !fns.is_empty() || part.no_unit.is_some()
+            (!fns.is_empty() || part.no_unit.is_some()) && !claimed.contains(rel)
         };
         if of_target {
             out.push(tu(rel, unit, fns, None)?);
         }
     }
     Ok(out)
+}
+
+/// The files the other targets' `units` name (a target without the declaration takes one only by an address of its).
+pub fn claimed(p: &Project) -> HashSet<&str> {
+    p.targets.iter().filter(|t| t.name != p.target_name).flat_map(|t| t.units.iter().flatten()).map(|f| f.as_str()).collect()
 }
 
 /// The file of a unit of the target: its declared file, else src/<unit>.c.
@@ -144,7 +152,7 @@ pub fn plan(p: &Project) -> Result<Rc<Vec<Tu>>, String> {
     let targets: Vec<String> = p.targets.iter().map(|t| t.name.clone()).collect();
     let (decls, _) = crate::decl::load(&crate::decl::files(&root), &root, &targets);
     let names = unit_files(&decls, &p.target_name, &targets[0]);
-    let out = Rc::new(units(&root, &scan, &p.target_name, &targets[0], &names, p.target.units.as_deref())?);
+    let out = Rc::new(units(&root, &scan, &p.target_name, &targets[0], &names, p.target.units.as_deref(), &claimed(p))?);
     PLANS.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() > 2 {
@@ -239,7 +247,7 @@ fn rows(units: &[Tu]) -> Vec<TuRow> {
 /// The translation units of one target of a scan (tu.units).
 #[cfg(test)]
 pub fn plan_scan_units(root: &str, scan: &frontend::Scan, target: &str, default: &str, names: Option<HashMap<String, String>>) -> Result<Vec<TuRow>> {
-    Ok(rows(&units(&native_path(root), scan, target, default, &names.unwrap_or_default(), None).map_err(crate::error::Error::runtime)?))
+    Ok(rows(&units(&native_path(root), scan, target, default, &names.unwrap_or_default(), None, &HashSet::new()).map_err(crate::error::Error::runtime)?))
 }
 
 #[cfg(test)]

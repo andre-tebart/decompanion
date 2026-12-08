@@ -643,7 +643,7 @@ mod tests {
         // the plan keeps the file as a unit of every target (its compile shows what is wrong), without functions;
         // NetOpen has an address of tiny only: other's unit lists it without one (not linked into other)
         for t in ["tiny", "other"] {
-            let units = crate::plan::units(&root, &sc, t, "tiny", &HashMap::new(), None).unwrap();
+            let units = crate::plan::units(&root, &sc, t, "tiny", &HashMap::new(), None, &Default::default()).unwrap();
             let got: Vec<(&str, usize)> = units.iter().map(|u| (u.unit.as_str(), u.functions.len())).collect();
             assert_eq!(got, [("gv", 0), ("net", 3)], "{t}");
             let open = units[1].functions.iter().find(|f| f.1 == "NetOpen").unwrap();
@@ -663,7 +663,7 @@ mod tests {
             return;
         }
         let cfg = "[[target]]\nname = \"exe\"\npath = \"game.exe\"\n\n[[target]]\nname = \"server\"\npath = \"server.dll\"\n\
-                   units = [\"src/srv/ai.c\", \"src/gs.c\", \"src/cm.c\"]\ndefines = [\"SERVER\"]\nreason.units = \"u\"\nreason.defines = \"d\"\n";
+                   units = [\"src/srv/ai.c\", \"src/gs.c\", \"src/compress.c\", \"src/cm.c\"]\ndefines = [\"SERVER\"]\nreason.units = \"u\"\nreason.defines = \"d\"\n";
         let ai = "int ai_Count = 1;  /* 0x402000 */\nint ai_Shared = 0;  /* 0x402010, server:0x10005000 */\n\n/* 0x401000, thinks */\nint ai_Think(void)\n{\n    return ai_Count;\n}\n";
         let srv_ai = "int ai_State = 0;  /* server:0x10002f00 */\n\n/* server:0x10001000, thinks */\nint ai_Think(void)\n{\n    return ai_State;\n}\n";
         let gs = "int ai_NextCrimeId = 1;  /* 0x402100, server:0x10003000 */\nint gs_Exe = 2;  /* 0x402104 */\n\n/* 0x401100, steps */\nvoid gs_Step(void)\n{\n}\n";
@@ -671,7 +671,9 @@ mod tests {
                   /* 0x401200, server:0x10002000, runs */\nint cm_Run(void)\n{\n    return cm_Speed[0];\n}\n\n\
                   #ifndef SERVER\n/* 0x401300, the exe's */\nvoid cm_Exe(void)\n{\n}\n#endif\n";
         let root = tree("targets", &[("decompanion.toml", cfg), ("src/ai.c", ai), ("src/srv/ai.c", srv_ai), ("src/gs.c", gs), ("src/cm.c", cm),
-                                     ("src/tab.c", "int tab_X = 3;  /* 0x402200 */\n")]);
+                                     ("src/tab.c", "int tab_X = 3;  /* 0x402200 */\n"),
+                                     // the server's file of no address (its code removed by /OPT:REF)
+                                     ("src/compress.c", "/* removed by /OPT:REF: nothing calls it */\nint compress(void)\n{\n    return 0;\n}\n")]);
         let sc = scan(&root, None).unwrap();
         // ai_Think: once per target, each from its target's file
         let mut think: Vec<(&str, Vec<String>)> = sc.functions().filter(|f| f.0 .3 == "ai_Think").map(|f| (f.0 .0.as_str(), f.1 .3.clone())).collect();
@@ -685,16 +687,23 @@ mod tests {
         // only L16: an address of the server in a file its units do not list
         let errs: Vec<String> = sc.parts.iter().flat_map(|p| p.errors.iter()).chain(sc.own_errors.iter()).map(|e| format!("{}:{} {} {}", e.0, e.1, e.2, e.3)).collect();
         assert_eq!(errs, ["src/ai.c:2 L16 ai_Shared: its address comment lists server, whose units do not list src/ai.c"]);
-        let plan = |t: &str, declared: Option<&[String]>| crate::plan::units(&root, &sc, t, "exe", &HashMap::new(), declared).unwrap();
-        let declared: Vec<String> = ["src/srv/ai.c", "src/gs.c", "src/cm.c"].iter().map(|s| s.to_string()).collect();
-        let srv = plan("server", Some(&declared));
+        let plan = |t: &str, declared: Option<&[String]>, claimed: &std::collections::HashSet<&str>| {
+            crate::plan::units(&root, &sc, t, "exe", &HashMap::new(), declared, claimed).unwrap()
+        };
+        let declared: Vec<String> = ["src/srv/ai.c", "src/gs.c", "src/compress.c", "src/cm.c"].iter().map(|s| s.to_string()).collect();
+        let srv = plan("server", Some(&declared), &Default::default());
         let rows = |us: &[crate::plan::Tu]| us.iter().map(|u| (u.unit.clone(), u.file.clone(), u.functions.clone(), u.order)).collect::<Vec<_>>();
         let s = |x: &str| x.to_string();
         assert_eq!(rows(&srv), [(s("ai"), s("src/srv/ai.c"), vec![(Some(0x10001000), s("ai_Think"))], Some(0)),
                                 (s("gs"), s("src/gs.c"), vec![(None, s("gs_Step"))], Some(1)),
-                                (s("cm"), s("src/cm.c"), vec![(Some(0x10002000), s("cm_Run"))], Some(2))]);
-        // the exe: its address comments, a unit of data only among them (tab)
-        let exe = plan("exe", None);
+                                (s("compress"), s("src/compress.c"), vec![(None, s("compress"))], Some(2)),
+                                (s("cm"), s("src/cm.c"), vec![(Some(0x10002000), s("cm_Run"))], Some(3))]);
+        // the exe: its address comments, a unit of data only among them (tab). compress.c, which the server's units
+        // name and which holds no address of the exe, is none of its units; unclaimed, a unit file of an unlinked
+        // function and no address is one of every target without the declaration
+        let claimed: std::collections::HashSet<&str> = declared.iter().map(|f| f.as_str()).collect();
+        let exe = plan("exe", None, &claimed);
+        assert!(plan("exe", None, &Default::default()).iter().any(|u| u.unit == "compress"));
         assert_eq!(rows(&exe), [(s("ai"), s("src/ai.c"), vec![(Some(0x401000), s("ai_Think"))], None),
                                 (s("cm"), s("src/cm.c"), vec![(Some(0x401200), s("cm_Run")), (Some(0x401300), s("cm_Exe"))], None),
                                 (s("gs"), s("src/gs.c"), vec![(Some(0x401100), s("gs_Step"))], None), (s("tab"), s("src/tab.c"), vec![], None)]);
@@ -704,10 +713,24 @@ mod tests {
         assert_eq!(un, [crate::link::Unaddressed { unit: s("gs"), file: s("src/gs.c"), functions: vec![s("gs_Step")], data: vec![s("gs_Exe")] }]);
         assert!(crate::link::unaddressed(&sc, &srv, "server", "exe", &[s("gs_Exe")].into_iter().collect())[0].data.is_empty());
         assert!(crate::link::unaddressed(&sc, &exe, "exe", "exe", &mapped).is_empty());
-        // the units the server's image holds, in its order: gs's data lies after ai's, before cm's
-        let image = crate::link::image_units(&sc, "server", "exe");
-        assert_eq!(image, [(s("src/srv/ai.c"), "code", 0x10001000), (s("src/gs.c"), "data", 0x10003000), (s("src/cm.c"), "code", 0x10002000),
-                           (s("src/ai.c"), "data", 0x10005000)]);
+        // the units the server's image holds, in its order: gs's data lies after ai's, before cm's (.data); ai.c's
+        // datum lies in .bss, where no code unit has data: after them all
+        let sections = [(s(".data"), 0x10002f00, 0x10004800), (s(".bss"), 0x10004800, 0x10006000), (s(".rdata"), 0x10006000, 0x10007000)];
+        let image = crate::link::image_units(&sc, "server", "exe", &sections, &[], &[]);
+        let row = |u: &crate::link::ImageUnit| (u.file.clone(), u.kind, u.at, u.note.clone());
+        assert_eq!(image.iter().map(row).collect::<Vec<_>>(),
+                   [(s("src/srv/ai.c"), "code", 0x10001000, s("")), (s("src/gs.c"), "data", 0x10003000, s(".data 0x10003000 between ai and cm")),
+                    (s("src/cm.c"), "code", 0x10002000, s("")), (s("src/ai.c"), "data", 0x10005000, s(".bss 0x10005000 no code unit's data there"))]);
+        // the literals: a code unit's by its first user (cm's at 0x10003100 in .data, 0x10006000 in .rdata), one a unit
+        // without code holds by its object (compress's in .data, gs's in .rdata): compress lies between ai and cm;
+        // gs's .data says between ai and cm, its .rdata after cm: the sections disagree, the first decides
+        let lits = [(0x10002f80, 0x10001000), (0x10003100, 0x10002000), (0x10006000, 0x10002004), (0x10006010, 0x10001000)];
+        let held = [(0x10002f80, s("src/compress.c")), (0x10006010, s("src/gs.c"))];
+        let image = crate::link::image_units(&sc, "server", "exe", &sections, &lits, &held);
+        assert_eq!(image.iter().map(row).collect::<Vec<_>>(),
+                   [(s("src/srv/ai.c"), "code", 0x10001000, s("")), (s("src/compress.c"), "data", 0x10002f80, s(".data 0x10002f80 between ai and cm")),
+                    (s("src/gs.c"), "data", 0x10003000, s(".data 0x10003000 between ai and cm, .rdata 0x10006010 after cm; the sections disagree: placed by .data")),
+                    (s("src/cm.c"), "code", 0x10002000, s("")), (s("src/ai.c"), "data", 0x10005000, s(".bss 0x10005000 no code unit's data there"))]);
     }
 
     /// The scan's time on a tree named by DCP_PERF_ROOT (a copy of a project's src/ and include/ with its

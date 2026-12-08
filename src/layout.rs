@@ -1394,11 +1394,9 @@ impl LitUnits {
 
 /// The literals our sources define, by the unit that defines them (L3 judges a literal by it, not by its first
 /// user): a datum with an address whose extent holds the literal (`char fmt[] = "...";` in the unit at that slot),
-/// else the first unit in the object order whose object holds a string literal COMDAT (`??_C@`, /Gf, which /O1 and
-/// /O2 imply) of the literal's bytes: LINK keeps one copy of a pooled literal, the first object's in the link
-/// order, even when the function that uses it there is dropped (/OPT:REF) and another unit's function references
-/// it. A literal of neither (no object yet, or a literal without /Gf: each object its own copy) is its first
-/// user's.
+/// else the unit whose object contributes the copy LINK places there (placed_copies), in the object order: a unit
+/// whose code /OPT:REF removed entirely still owns its literals at its place in that order. A literal of neither
+/// (no object yet, or as many copies of its bytes in the image as the link places neither) is its first user's.
 pub fn lit_owners(root: &str, objects: &HashMap<String, (String, bool)>, img: &crate::pe::Image, lits: &[Lit], sources: &[std::rc::Rc<Claim>], units: &[Unit],
                   order: Option<&[String]>) -> Result<HashMap<i64, LitOwner>> {
     let lu = LitUnits { order: order.map(|o| o.to_vec()), owners: HashMap::new() };
@@ -1407,20 +1405,7 @@ pub fn lit_owners(root: &str, objects: &HashMap<String, (String, bool)>, img: &c
         (f.lo, f.lo + f.value.get("size").and_then(|v| v.as_i64()).unwrap_or(0).max(1), f)
     }).collect();
     data.sort_by_key(|d| (d.0, d.1));
-    // the objects' string literal COMDATs, the bytes -> the first unit in the order holding them
-    let mut objs: Vec<(usize, String, String)> = objects.iter().filter(|(_, (h, ok))| *ok && !h.is_empty())
-        .filter_map(|(u, (h, _))| lu.rank(units, u).map(|r| (r, u.clone(), h.clone()))).collect();
-    objs.sort();
-    let mut comdat: HashMap<Vec<u8>, String> = HashMap::new();
-    for (_, unit, h) in objs {
-        let Some(o) = crate::object_if(&format!("{root}/build/obj/{h}.obj"))? else { continue };
-        for s in o.0.symbols.iter().filter(|s| s.constant() == Some("string") && s.secnum > 0) {
-            let Some(d) = o.0.sections.get(s.secnum as usize).and_then(|x| x.data.as_ref()) else { continue };
-            if let Some(b) = d.get(s.value as usize..) {
-                comdat.entry(b.to_vec()).or_insert_with(|| unit.clone());
-            }
-        }
-    }
+    let mut rest: Vec<(i64, Vec<u8>)> = vec![];
     for l in lits {
         let i = data.partition_point(|d| d.0 <= l.lo);
         if let Some((_, hi, f)) = data[..i].iter().rev().find(|d| l.lo < d.1) {
@@ -1430,11 +1415,90 @@ pub fn lit_owners(root: &str, objects: &HashMap<String, (String, bool)>, img: &c
                 continue;
             }
         }
-        if let Some(u) = comdat.get(&img.read(l.lo as u32, (l.hi - l.lo) as usize)) {
-            out.insert(l.lo, LitOwner { unit: u.clone(), how: "its object's literal, the first in the link order".into(), by: String::new() });
+        rest.push((l.lo, img.read(l.lo as u32, (l.hi - l.lo) as usize)));
+    }
+    // the objects' string literals, in the object order
+    let mut ranked: Vec<(usize, String, String)> = objects.iter().filter(|(_, (h, ok))| *ok && !h.is_empty())
+        .filter_map(|(u, (h, _))| lu.rank(units, u).map(|r| (r, u.clone(), h.clone()))).collect();
+    ranked.sort();
+    let mut objs: Vec<(String, Vec<(Vec<u8>, bool)>)> = vec![];
+    for (_, unit, h) in ranked {
+        if let Some(o) = crate::object_if(&format!("{root}/build/obj/{h}.obj"))? {
+            objs.push((unit, obj_literals(&o.0)));
         }
     }
+    for (lo, (unit, how)) in placed_copies(&objs, &rest) {
+        out.insert(lo, LitOwner { unit, how, by: String::new() });
+    }
     Ok(out)
+}
+
+/// An object's string literals as LINK places them: (the string's bytes with its NUL, pooled). Pooled: a `??_C@`
+/// COMDAT (/Gf, which VC6's /O1 and /O2 imply: pick-any, one copy in the whole link); else a `$SG<n>` static of the
+/// object's own data section (no /Gf: every object its own copy, and the section, no COMDAT, stays in the link when
+/// /OPT:REF removes every function of the object).
+pub fn obj_literals(o: &crate::coff::Obj) -> Vec<(Vec<u8>, bool)> {
+    let mut out = vec![];
+    for s in o.symbols.iter().filter(|s| s.secnum > 0) {
+        let pooled = s.constant() == Some("string");
+        if !pooled && !(s.cls == 3 && s.name.starts_with("$SG")) {
+            continue;
+        }
+        let Some(sec) = o.sections.get(s.secnum as usize) else { continue };
+        let Some(d) = sec.data.as_ref().filter(|_| !sec.code()) else { continue };
+        let end = if pooled {
+            d.len()
+        } else {
+            let next = sec.syms.iter().map(|&k| o.symbols[k].value as usize).filter(|&v| v > s.value as usize).min().unwrap_or(d.len()).min(d.len());
+            d.get(s.value as usize..next).and_then(|b| b.iter().position(|&c| c == 0)).map(|k| s.value as usize + k + 1).unwrap_or(next)
+        };
+        if let Some(b) = d.get(s.value as usize..end) {
+            out.push((b.to_vec(), pooled));
+        }
+    }
+    out
+}
+
+/// The unit whose copy LINK places at each literal of the image (`lits`: address, bytes): `objs` the objects'
+/// literals (obj_literals) in the link order. The link holds one copy of a literal per unpooled literal of an
+/// object and one pooled copy, the first object's in the link order (pick-any: kept even when the function that
+/// uses it there is dropped and another unit's function references it); the objects' data lies in the link order,
+/// so when the image holds as many literals of those bytes as the link has copies, the k-th by address is the
+/// k-th copy. A literal only pooled copies hold is the first holder's wherever it lies; any other count decides
+/// nothing.
+pub fn placed_copies(objs: &[(String, Vec<(Vec<u8>, bool)>)], lits: &[(i64, Vec<u8>)]) -> Vec<(i64, (String, String))> {
+    let mut at: HashMap<&[u8], Vec<i64>> = HashMap::new();
+    for (lo, b) in lits {
+        at.entry(b.as_slice()).or_default().push(*lo);
+    }
+    // the bytes -> the units of the link's copies in the link order, whether one is pooled, the unpooled ones
+    let mut copies: HashMap<&[u8], (Vec<&str>, bool, usize)> = HashMap::new();
+    for (unit, ls) in objs {
+        for (b, pooled) in ls.iter().filter(|(b, _)| at.contains_key(b.as_slice())) {
+            let c = copies.entry(b.as_slice()).or_default();
+            if !*pooled || !c.1 {
+                c.0.push(unit);
+            }
+            c.1 |= *pooled;
+            c.2 += usize::from(!*pooled);
+        }
+    }
+    let mut out = vec![];
+    for (bytes, mut los) in at {
+        los.sort();
+        let Some((units, _, unpooled)) = copies.get(bytes) else { continue };
+        if *unpooled == 0 {
+            out.extend(los.into_iter().map(|lo| (lo, (units[0].to_string(), "its object's literal, the first in the link order".to_string()))));
+        } else if units.len() == los.len() {
+            let n = units.len();
+            for (k, (lo, unit)) in los.into_iter().zip(units).enumerate() {
+                let how = if n == 1 { "its object's literal".to_string() } else { format!("its object's literal, copy {} of {n} in the link order", k + 1) };
+                out.push((lo, (unit.to_string(), how)));
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// L3 (B-LIT contradiction): in one data section the literals, in address order, belong to units that never go
@@ -1867,6 +1931,57 @@ mod tests_pure {
         let swapped = declared(&["trees", "mem", "net"], vec![]);
         assert!(lit_issues(&units, &[lit(0x2000, 0x1100, 0), lit(0x2004, 0x1000, 0)], &swapped).is_empty());
         assert_eq!(lit_issues(&units, &[lit(0x2000, 0x1000, 0), lit(0x2004, 0x1100, 0)], &swapped).len(), 1);
+    }
+
+    /// server.dll (gildegold a5ad35cb): net.obj, linked between mem and trees, lost all its code to /OPT:REF; its
+    /// literal stayed at its slot, and the only user is srv_net's copy of net_Error after server_main. The owner is
+    /// the object whose copy LINK places there, pooled (`??_C@`, /Gf: VC6's /O2 implies it) or the object's own
+    /// `$SG` copy (no /Gf): the code-less unit owns it at its place in the declared order, and L3 holds.
+    #[test]
+    fn literal_of_a_codeless_unit() {
+        use crate::coff::{Obj, Section, Symbol};
+        // obj_literals: a `??_C@` COMDAT is pooled (its section's bytes), a `$SG` static of the object's .data its
+        // own copy up to its NUL (the alignment zeros after it are no part of it); code and other symbols are none
+        let sec = |name: &str, chars: u32, data: &[u8], syms: Vec<usize>| Section { name: name.into(), chars, size: data.len() as u32, data: Some(data.to_vec()),
+                                                                               relocs: vec![], syms };
+        let sym = |index: usize, name: &str, value: u32, secnum: i16, cls: u8| Symbol { index, name: name.into(), value, secnum, typ: 0, cls };
+        let o = Obj { name: String::new(),
+                      sections: vec![sec("", 0, &[], vec![]), sec(".text", 0x6000_0020, &[0xc3], vec![0]), sec(".data", 0xc000_0040, b"ab\0\0cde\0", vec![1, 2, 3]),
+                                     sec(".data", 0xc000_1040, b"xy\0", vec![4])],
+                      symbols: vec![sym(0, "_f", 0, 1, 2), sym(1, "$SG10", 0, 2, 3), sym(2, "_g_X", 4, 2, 2), sym(3, "$SG11", 4, 2, 3),
+                                    sym(4, "??_C@_02xy@", 0, 3, 2)],
+                      by_index: Default::default() };
+        assert_eq!(obj_literals(&o), [(b"ab\0".to_vec(), false), (b"cde\0".to_vec(), false), (b"xy\0".to_vec(), true)]);
+        let w = b"Unknown winsock error %u!!!\0".to_vec();
+        let m = b"m:pool_get_f\0".to_vec();
+        let units = [u("mem", 0x1000, 0x1100, "decl:mem", "x"), u("trees", 0x1100, 0x1200, "decl:trees", "x"),
+                     u("server_main", 0x1200, 0x1300, "decl:server_main", "x"), u("srv_net", 0x1300, 0x1400, "decl:srv_net", "x")];
+        let lit = |lo: i64, first: i64| Lit { lo, hi: lo + 4, first, section: ".data".into(), data_refs: 0 };
+        let lits = [lit(0x2000, 0x1000), lit(0x2004, 0x1300), lit(0x2020, 0x1100)];
+        let order = ["mem", "net", "trees", "server_main", "srv_net"];
+        let with = |owners: Vec<(i64, (String, String))>| LitUnits {
+            order: Some(order.iter().map(|s| s.to_string()).collect()),
+            owners: owners.into_iter().map(|(lo, (unit, how))| (lo, LitOwner { unit, how, by: String::new() })).collect(),
+        };
+        // by its first user the literal goes back (srv_net's, before trees')
+        assert_eq!(lit_issues(&units, &lits, &with(vec![])).len(), 1);
+        let s = |x: &str| x.to_string();
+        // pooled: one copy, the first holder's in the link order (net, ahead of srv_net)
+        let pooled = [(s("mem"), vec![(m.clone(), true)]), (s("net"), vec![(w.clone(), true)]), (s("trees"), vec![]), (s("srv_net"), vec![(w.clone(), true)])];
+        let image = [(0x2000, m.clone()), (0x2004, w.clone())];
+        let placed = placed_copies(&pooled, &image);
+        assert_eq!(placed, [(0x2000, (s("mem"), s("its object's literal, the first in the link order"))),
+                            (0x2004, (s("net"), s("its object's literal, the first in the link order")))]);
+        assert!(lit_issues(&units, &lits, &with(placed)).is_empty());
+        // unpooled: every object its own copy, the k-th in the image the k-th in the link order
+        let own = [(s("net"), vec![(w.clone(), false)]), (s("srv_net"), vec![(w.clone(), false)])];
+        let placed = placed_copies(&own, &[(0x2040, w.clone()), (0x2004, w.clone())]);
+        assert_eq!(placed, [(0x2004, (s("net"), s("its object's literal, copy 1 of 2 in the link order"))),
+                            (0x2040, (s("srv_net"), s("its object's literal, copy 2 of 2 in the link order")))]);
+        assert!(lit_issues(&units, &lits, &with(placed)).is_empty());
+        // two copies in the link, one in the image: nothing decided (the first user stands)
+        assert!(placed_copies(&own, &[(0x2004, w.clone())]).is_empty());
+        assert_eq!(placed_copies(&own[..1], &[(0x2004, w.clone())]), [(0x2004, (s("net"), s("its object's literal")))]);
     }
 
     #[test]

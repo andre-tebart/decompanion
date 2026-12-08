@@ -85,44 +85,130 @@ pub fn kept_lines(map_text: &str, unaddressed: &[Unaddressed], unit_of: &dyn Fn(
     out
 }
 
-/// The units a target's image holds, from the address comments of every unit file: (file, the evidence: `code` at the
-/// least function address of the target, else `data` at the least datum address), in the image's order: the units
-/// with code by that address, a unit of data only after the last unit whose data lies before its own.
-pub fn image_units(scan: &crate::frontend::Scan, target: &str, default: &str) -> Vec<(String, &'static str, i64)> {
+/// A unit the target's image holds (image_units): its file, the evidence (`code` at the least function address of
+/// the target, else `data`), its address, and for a unit of data only where its data lies among the code units'.
+#[derive(Debug, PartialEq)]
+pub struct ImageUnit {
+    pub file: String,
+    pub kind: &'static str,
+    pub at: i64,
+    pub note: String,
+}
+
+/// The units a target's image holds, from the address comments of every unit file, in the image's order: the units
+/// with code by their least function address; a unit of data only (its code all removed by /OPT:REF) by where its
+/// data lies among the code units' data, per section (`sections`: name, lo, hi): after the code unit with the last
+/// data before its own, before the one with the first data after it. Data: the data definitions with an address of
+/// the target and the image's literals (`lits`: address, its first user's address: the unit of that function's;
+/// `held`: a literal a unit without code holds, by its object: that unit's). Sections that disagree are named; the
+/// unit is then placed by the first of them (by its lowest address). A unit no section of whose data lies among the
+/// code units' data follows them all.
+pub fn image_units(scan: &crate::frontend::Scan, target: &str, default: &str, sections: &[(String, i64, i64)], lits: &[(i64, i64)],
+                   held: &[(i64, String)]) -> Vec<ImageUnit> {
     let addr = |a: &[(Option<String>, u64)]| a.iter().find(|(t, _)| t.as_deref().unwrap_or(default) == target).map(|x| x.1 as i64);
-    let mut code: Vec<(String, i64, Option<i64>)> = vec![];
-    let mut data_only: Vec<(String, i64)> = vec![];
+    let section = |a: i64| sections.iter().find(|s| s.1 <= a && a < s.2).map(|s| s.0.as_str()).unwrap_or("");
+    let mut code: Vec<(String, i64)> = vec![];
+    let mut data_only: Vec<String> = vec![];
+    let mut fns: Vec<(i64, &str)> = vec![];
+    // file -> its data: (section, address)
+    let mut data: HashMap<&str, Vec<(&str, i64)>> = HashMap::new();
     for part in scan.parts.iter().filter(|p| p.rel.starts_with("src/") && p.rel.ends_with(".c")) {
-        let c = part.functions.iter().filter_map(|f| addr(&f.0 .4)).min();
-        let d = part.data.iter().filter(|d| d.4 == "def").filter_map(|d| addr(&d.5)).min();
-        match (c, d) {
-            (Some(c), d) => code.push((part.rel.clone(), c, d)),
-            (None, Some(d)) => data_only.push((part.rel.clone(), d)),
-            _ => {}
+        let fs: Vec<i64> = part.functions.iter().filter_map(|f| addr(&f.0 .4)).collect();
+        let ds: Vec<(&str, i64)> = part.data.iter().filter(|d| d.4 == "def").filter_map(|d| addr(&d.5)).map(|a| (section(a), a)).collect();
+        match fs.iter().min() {
+            Some(&c) => code.push((part.rel.clone(), c)),
+            None if !ds.is_empty() || held.iter().any(|h| h.1 == part.rel) => data_only.push(part.rel.clone()),
+            None => continue,
+        }
+        fns.extend(fs.iter().map(|&a| (a, part.rel.as_str())));
+        data.entry(part.rel.as_str()).or_default().extend(ds);
+    }
+    fns.sort();
+    let held_at: HashMap<i64, &str> = held.iter().filter(|h| data_only.contains(&h.1)).map(|h| (h.0, h.1.as_str())).collect();
+    for &(lo, first) in lits {
+        let file = held_at.get(&lo).copied().or_else(|| fns[..fns.partition_point(|f| f.0 <= first)].last().map(|f| f.1));
+        if let Some(f) = file {
+            data.entry(f).or_default().push((section(lo), lo));
         }
     }
     code.sort_by_key(|x| x.1);
-    data_only.sort_by_key(|x| x.1);
-    let mut out: Vec<(String, &'static str, i64, Option<i64>)> = code.into_iter().map(|(f, c, d)| (f, "code", c, d)).collect();
-    for (f, d) in data_only {
-        let at = out.iter().rposition(|x| x.3.is_some_and(|x| x < d)).map(|k| k + 1).unwrap_or(0);
-        out.insert(at, (f, "data", d, Some(d)));
+    let n = code.len();
+    let name = |k: usize| crate::project::unit_stem(&code[k].0).to_string();
+    // gap g: after code unit g - 1, before code unit g (0 ..= n); (gap, the address it is placed by, the unit, note)
+    let mut placed: Vec<(usize, i64, String, i64, String)> = vec![];
+    for f in data_only {
+        let Some(own) = data.get(f.as_str()) else { continue };
+        let mut secs: Vec<&str> = own.iter().map(|x| x.0).collect();
+        secs.sort_by_key(|s| own.iter().filter(|x| x.0 == *s).map(|x| x.1).min());
+        secs.dedup();
+        // per section: (its lowest address, the gaps it allows lo..=hi: None when no code unit's data is there, the
+        // text)
+        let mut per: Vec<(&str, i64, Option<(usize, usize)>, String)> = vec![];
+        for s in secs {
+            let (lo, hi) = own.iter().filter(|x| x.0 == s).fold((i64::MAX, i64::MIN), |(l, h), x| (l.min(x.1), h.max(x.1)));
+            let mut before: Option<(i64, usize)> = None;
+            let mut after: Option<(i64, usize)> = None;
+            for (k, (cf, _)) in code.iter().enumerate() {
+                for &(_, a) in data.get(cf.as_str()).into_iter().flatten().filter(|x| x.0 == s) {
+                    if a < lo && before.is_none_or(|b| a > b.0) {
+                        before = Some((a, k));
+                    }
+                    if a > hi && after.is_none_or(|b| a < b.0) {
+                        after = Some((a, k));
+                    }
+                }
+            }
+            let gaps = (before.is_some() || after.is_some()).then(|| (before.map(|b| b.1 + 1).unwrap_or(0), after.map(|b| b.1).unwrap_or(n)));
+            let place = match (before, after) {
+                (Some(b), Some(a)) => format!("between {} and {}", name(b.1), name(a.1)),
+                (Some(b), None) => format!("after {}", name(b.1)),
+                (None, Some(a)) => format!("before {}", name(a.1)),
+                (None, None) => "no code unit's data there".to_string(),
+            };
+            let sec = if s.is_empty() { String::new() } else { format!("{s} ") };
+            per.push((s, lo, gaps, format!("{sec}{lo:#x} {place}")));
+        }
+        let constrained: Vec<&(&str, i64, Option<(usize, usize)>, String)> = per.iter().filter(|x| x.2.is_some()).collect();
+        let (g0, g1) = constrained.iter().filter_map(|x| x.2).fold((0, n), |(l, h), (a, b)| (l.max(a), h.min(b)));
+        let mut note = per.iter().map(|x| x.3.clone()).collect::<Vec<_>>().join(", ");
+        // no section's data among the code units' says nothing: after them all
+        let (gap, by) = match constrained.first() {
+            None => (n, per[0].1),
+            Some(_) if constrained.iter().all(|x| x.2.is_some_and(|(a, b)| a <= b)) && g0 <= g1 => (g0, constrained[0].1),
+            Some(first) => {
+                note.push_str(&format!("; the sections disagree: placed by {}", if first.0.is_empty() { "the lowest address" } else { first.0 }));
+                let (a, b) = first.2.unwrap();
+                (a.min(b), first.1)
+            }
+        };
+        placed.push((gap, by, f, by, note));
     }
-    out.into_iter().map(|(f, k, a, _)| (f, k, a)).collect()
+    placed.sort();
+    let mut out = vec![];
+    let mut it = placed.into_iter().peekable();
+    for g in 0..=n {
+        while let Some((_, _, f, at, note)) = it.next_if(|x| x.0 == g) {
+            out.push(ImageUnit { file: f, kind: "data", at, note });
+        }
+        if g < n {
+            out.push(ImageUnit { file: code[g].0.clone(), kind: "code", at: code[g].1, note: String::new() });
+        }
+    }
+    out
 }
 
 /// The notes of a target's units against its image (image_units): a declared unit the image shows no trace of, a
 /// unit the image holds that the declaration does not name, and the proposal of the `units` line in the image's
 /// order when the declaration differs (always for a target other than the default one that declares none).
-pub fn units_notes(image: &[(String, &'static str, i64)], declared: Option<&[String]>, target: &str, default_target: bool) -> Vec<String> {
+pub fn units_notes(image: &[ImageUnit], declared: Option<&[String]>, target: &str, default_target: bool) -> Vec<String> {
     let mut out = vec![];
-    let held: Vec<&str> = image.iter().map(|x| x.0.as_str()).collect();
+    let held: Vec<&str> = image.iter().map(|x| x.file.as_str()).collect();
     if let Some(d) = declared {
         for f in d.iter().filter(|f| !held.contains(&f.as_str())) {
             out.push(format!("units: {target}'s image shows no trace of {f} (no function or datum of it has an address of {target})"));
         }
-        for (f, kind, a) in image.iter().filter(|x| !d.contains(&x.0)) {
-            out.push(format!("units: {target}'s image holds {kind} of {f} (at {a:#010x}); the declared units do not name it"));
+        for u in image.iter().filter(|x| !d.contains(&x.file)) {
+            out.push(format!("units: {target}'s image holds {} of {} (at {:#010x}); the declared units do not name it", u.kind, u.file, u.at));
         }
         let order: Vec<&str> = d.iter().map(|s| s.as_str()).filter(|f| held.contains(f)).collect();
         if out.is_empty() && order == held {
@@ -132,9 +218,33 @@ pub fn units_notes(image: &[(String, &'static str, i64)], declared: Option<&[Str
         return out;
     }
     let line = held.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(", ");
-    let evidence = image.iter().map(|(f, k, a)| format!("{f} {k} {a:#x}")).collect::<Vec<_>>().join(", ");
+    let evidence = image.iter().map(|u| {
+        if u.note.is_empty() { format!("{} {} {:#x}", u.file, u.kind, u.at) } else { format!("{} {} {:#x} ({})", u.file, u.kind, u.at, u.note) }
+    }).collect::<Vec<_>>().join(", ");
     out.push(format!("units = [{line}]  (proposed from {target}'s image, in its order; evidence: {evidence})"));
     out
+}
+
+/// The image's literals for image_units: (address, its first user's address) of each (L.analyze's lit evidence), and
+/// those a unit without an address of a function holds by its object's literals (layout::obj_literals): (address, its
+/// file).
+fn image_literals(x: &Ctx, root: &str, plan: &[crate::plan::Tu], tus: &HashMap<String, crate::compile::TuRow>)
+                  -> Result<(Vec<(i64, i64)>, Vec<(i64, String)>), String> {
+    let ev = x.facts("evidence")?;
+    let lits = crate::layout::lits_of(&ev);
+    let mut held = vec![];
+    let mut at: HashMap<Vec<u8>, Vec<i64>> = HashMap::new();
+    for l in &lits {
+        at.entry(x.img.read(l.lo as u32, (l.hi - l.lo) as usize)).or_default().push(l.lo);
+    }
+    for t in plan.iter().filter(|t| t.first_addr().is_none()) {
+        let Some(row) = tus.get(&t.unit).filter(|r| r.ok && !r.obj_hash.is_empty()) else { continue };
+        let Some(o) = crate::object_if(&crate::compile::obj_path(root, &row.obj_hash)).map_err(|e| e.to_string())? else { continue };
+        for (b, _) in crate::layout::obj_literals(&o.0) {
+            held.extend(at.get(&b).into_iter().flatten().map(|&lo| (lo, t.file.clone())));
+        }
+    }
+    Ok((lits.iter().map(|l| (l.lo, l.first)).collect(), held))
 }
 
 fn name_of(p: &str) -> String {
@@ -1173,8 +1283,14 @@ pub fn full_link_with(p: &Project, variant: Option<(&str, &HashMap<String, Strin
     if !p.target.defines.is_empty() && p.defines_decl().1.is_empty() {
         rep.errors.push("defines is declared without a reason (reason.defines)".into());
     }
-    rep.notes.extend(units_notes(&image_units(&scan, &p.target_name, &default), declared_units.as_deref(), &p.target_name, p.is_default_target()));
     let tus = crate::compile::tu_rows(&db).map_err(|e| e.to_string())?;
+    if !p.is_default_target() || declared_units.is_some() {
+        let (lits, held) = image_literals(&x, &root, &plan, &tus)?;
+        let sections: Vec<(String, i64, i64)> = img.sections.iter()
+            .map(|s| (s.name.clone(), (img.base + s.va) as i64, (img.base + s.va + s.vsize.max(s.raw_size)) as i64)).collect();
+        let image = image_units(&scan, &p.target_name, &default, &sections, &lits, &held);
+        rep.notes.extend(units_notes(&image, declared_units.as_deref(), &p.target_name, p.is_default_target()));
+    }
     let mut builds = x.facts("build")?;
     // the objects in the target's declared units' order, else by the least address of their functions
     let order = |f: &Claim| f.value.get("order").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
@@ -1705,7 +1821,8 @@ mod tests {
     /// order; nothing when the declaration is the image's; the default target without a declaration gets none.
     #[test]
     fn units_against_the_image() {
-        let image = vec![("src/srv/ai.c".to_string(), "code", 0x10001000), ("src/gs.c".to_string(), "data", 0x10003000), ("src/cm.c".to_string(), "code", 0x10002000)];
+        let iu = |file: &str, kind: &'static str, at: i64| ImageUnit { file: file.into(), kind, at, note: String::new() };
+        let image = vec![iu("src/srv/ai.c", "code", 0x10001000), iu("src/gs.c", "data", 0x10003000), iu("src/cm.c", "code", 0x10002000)];
         let d = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert!(units_notes(&image, Some(&d(&["src/srv/ai.c", "src/x.c", "src/gs.c", "src/cm.c"])), "server", false)
             == ["units: server's image shows no trace of src/x.c (no function or datum of it has an address of server)",
@@ -1717,6 +1834,10 @@ mod tests {
         assert!(units_notes(&image, Some(&d(&["src/srv/ai.c", "src/gs.c", "src/cm.c"])), "server", false).is_empty());
         assert_eq!(units_notes(&image, None, "server", false).len(), 1);
         assert!(units_notes(&image, None, "exe", true).is_empty());
+        // a unit of data only carries where its data lies
+        let net = ImageUnit { file: "src/net.c".into(), kind: "data", at: 0x10027950, note: ".data 0x10027950 between mem and trees".into() };
+        assert!(units_notes(&[iu("src/mem.c", "code", 0x10001000), net, iu("src/trees.c", "code", 0x10002000)], None, "server", false)[0]
+            .ends_with("evidence: src/mem.c code 0x10001000, src/net.c data 0x10027950 (.data 0x10027950 between mem and trees), src/trees.c code 0x10002000)"));
     }
 
     /// The unaddressed functions the link map holds in their unit's object are kept; one another object defines is not.

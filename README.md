@@ -376,17 +376,26 @@ path = "{game}/server/server.dll"
   target's units. Each target reads each of its files as its compile does: functions, data, address comments and
   names all come from that target's view. Without `units` a target's units are the files `src/<unit>.c` holding a
   function or a datum with an address of it, in the order of their least function address: a single-target project,
-  and the default target of most, needs no declaration.
+  and the default target of most, needs no declaration. A file another target's `units` names is one of those only
+  by such an address: a unit of that target whose code /OPT:REF removed entirely (no address anywhere) stays out of
+  the targets that do not declare it.
 - The declared units are the target's object order for the layout checks too. L3 (the literals of a data section
   follow the object order) judges a literal by the unit that defines it in the sources: a datum with an address that
-  holds it (`char fmt[] = "...";`), else the first unit in the order whose object holds the pooled literal (`??_C@`,
-  /Gf, implied by /O2: LINK keeps the first object's copy, even when only another unit's function references it),
-  else its first user's unit. A literal whose slot lies apart from its user's code is a unit at that slot that holds
-  it (a function /OPT:REF drops that uses the same string, or a datum), not an exception.
+  holds it (`char fmt[] = "...";`), else the unit whose object contributes the copy LINK places there: a pooled
+  literal (`??_C@`, /Gf, which VC6's /O1 and /O2 imply) is one copy, the first object's in the order, even when only
+  another unit's function references it; an object's own literal (`$SG`, no /Gf) is its copy, the k-th of the
+  image's literals of those bytes the k-th copy in the order. Else (no object yet, or the counts differ) its first
+  user's unit. A literal whose slot lies apart from its user's code is a unit at that slot that holds it (a unit
+  whose code /OPT:REF removed entirely owns its literals at its place, a function dropped that uses the same string,
+  or a datum), not an exception.
 - `dcp --target NAME link` notes the `units = [...]` line the image proposes (the units whose code or data the image
   holds, by the address comments, in its order, each with its evidence: `code` at its first function, `data` for a
   unit of data only), a declared unit the image shows no trace of, and a unit the image holds that the declaration
-  does not name.
+  does not name. A unit of data only (its code all removed by /OPT:REF) is placed by where its data lies among the
+  code units' data, per section: its data with an address, and the image's literals its object holds (a code unit's
+  literals by their first user). The evidence names each section's place (`src/net.c data 0x10027950 (.data
+  0x10027950 between mem and trees, .bss 0x10031234 between mem and vfs)`) and when the sections disagree, which
+  one placed it; a unit no section of whose data lies among the code units' follows them all.
 - The per-target fact: `dcp link` lists, per unit, the functions and data the target's view of its units defines
   that the target's image has no address of (`unaddressed`; a datum another declaration maps is not counted). It is
   the measure of what the target's compile holds beyond its image; after a link, `kept` lists those functions the
