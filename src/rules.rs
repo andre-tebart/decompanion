@@ -48,7 +48,6 @@ pub struct Inputs {
     pub linted: Vec<String>,
     pub units: HashMap<String, String>, // unit -> its text's hash today (M.lint)
     pub max_debt: i64,                  // the gate's bound on declared regressions ([gate] max_debt; M1.baseline)
-    pub import_libs: Vec<String>,       // the import library names the full link can take (S4.import.libs; implib.rs)
 }
 
 #[cfg(test)]
@@ -1186,7 +1185,6 @@ pub(crate) fn dispatch(ctx: &Ctx) -> Result<Out> {
         "S.entry" => crate::setup::s_entry(ctx, db, &mut out),
         "S.relocs" => crate::setup::s_relocs(ctx, db, &mut out),
         "S7.entry.section" => crate::setup::s7_entry_section(ctx, db, &mut out),
-        "S4.import.libs" => crate::setup::s4_import_libs(ctx, db, &mut out),
         "C.overlap" => crate::setup::c_overlap(ctx, db, &mut out),
         "C.ref.target" => crate::setup::c_ref_target(ctx, db, &mut out),
         "C.name.alias" => crate::layout::c_name_alias(ctx, db, &mut out),

@@ -14,9 +14,9 @@
 //!   libs.archives        the static libraries linked in                 dcp libs declare ARCHIVE...   (due once the root is
 //!                        declared; open again while the last link has unresolved names an undeclared archive defines:
 //!                        link class `library`)
-//!   libs.imports         the import libraries of the DLLs without one   dcp libs declare, [toolchain] lib_dirs, or
-//!                        (implib.rs; nothing is made from the image's   dcp libs def DLL + import_defs   (listed once
-//!                        import directory)                                                                the root is declared)
+//!   libs.imports         the import libraries of the image's DLLs no    library_order (dcp link proposes it), dcp libs
+//!                        declared library provides (implib.rs; the      hints + lib_dirs, or dcp libs def DLL +
+//!                        image's import directory adds no library)      import_defs   (listed once the root is declared)
 //!   link.exports         the module definition of the image's exports   dcp exports def + exports_def   (a target whose
 //!                        (nothing is made from the image's export table)                                image exports)
 //!   analyzer             the third-party analyzer for the drafts        dcp analyzer declare ghidra|none
@@ -271,7 +271,9 @@ fn link_library_names(p: &Project) -> Vec<String> {
     let f = p.root.join("build").join("link").join(&p.target_name).join("link.json");
     let Ok(text) = std::fs::read_to_string(f) else { return vec![] };
     let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    v["unresolved"]["library"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default()
+    // the imports an undeclared import library defines are libs.imports'
+    v["unresolved"]["library"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).filter(|s| !s.starts_with(crate::coff::IMPORT_PREFIX))
+        .map(|s| s.to_string()).collect()).unwrap_or_default()
 }
 
 /// The toolchain, libs and analyzer obligations of the current target (open ones only).
@@ -361,13 +363,18 @@ fn setup_obligations(c: &Ctx) -> Result<Vec<Obligation>> {
     }
     // the import libraries: due once the root is declared (the toolchain's library directories are known then)
     if !c.decl_str("root").is_empty() {
-        let missing = crate::implib::dlls_without_library(p, &c.img);
+        let missing = crate::implib::dlls_without_declared_library(p, &c.img);
         if !missing.is_empty() {
             let tc = crate::toolchain::Vc6;
-            let ev: Vec<String> = missing.iter().map(|d| format!("{d}: no {}", tc.import_library_name(d))).collect();
-            out.push(Obligation::new("libs.imports", t, format!("the import libraries of {} DLL(s) the image imports", missing.len()),
-                                     format!("{} in the library directories, the archives or import_defs", ev.join(", ")),
-                                     "dcp libs hints DIR...; dcp libs declare ... ARCHIVE --why \"...\", or dcp libs def DLL and import_defs = [...] with reason.import_defs", ""));
+            let ev: Vec<String> = missing.iter().map(|(d, f)| match f {
+                Some(f) => format!("{d}: {} in the library directories ({}), not declared", tc.import_library_name(d), f.replace('\\', "/")),
+                None => format!("{d}: no {} in the library directories", tc.import_library_name(d)),
+            }).collect();
+            out.push(Obligation::new("libs.imports", t, format!("the import libraries of {} DLL(s) the image imports that no declared library provides",
+                                                                missing.len()),
+                                     ev.join(", "),
+                                     "library_order = [...] with reason.library_order (dcp link's note `library order of the image` proposes the line); \
+                                      dcp libs hints DIR... finds a library (lib_dirs), dcp libs def DLL drafts a module definition (import_defs)", ""));
         }
     }
     // the export module definition: due when the image exports

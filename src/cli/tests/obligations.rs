@@ -53,7 +53,7 @@ fn setup_lists_the_toolchain_obligations() {
     let (code, again) = dcp(&f, &["findings", "--category", "obligation"]);
     assert!(code == 0 && obligations(&again) == obligations(&out), "{again}");
     let (_, rules) = dcp(&f, &["rules", "-v"]);
-    for r in ["S.crt.code", "S.crt.refs", "S.crt.data", "S4.import.libs"] {
+    for r in ["S.crt.code", "S.crt.refs", "S.crt.data"] {
         assert!(rules.lines().any(|l| l.starts_with(&format!("{r} ")) && l.contains(" waiting ")), "{r}");
     }
     assert!(rules.contains("    waiting: libs.archives  (dcp findings --category obligation)")

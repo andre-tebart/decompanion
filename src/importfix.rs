@@ -1,10 +1,10 @@
-//! The import area of the full link (link.rs), read only: after the link every DLL's hints and address table are
-//! compared with the image's (facts of the report, nothing is changed); and the import members of an import
-//! library read for `dcp libs hints` (implib.rs).
+//! The import area of the full link (link.rs), read only: after the link the import directory and every DLL's hints
+//! and address table are compared with the image's (facts of the report, nothing is changed); and the import members
+//! of an import library read for `dcp libs hints` (implib.rs).
 //!
 //! A hint is an index into the DLL's export name table, which the import library's member carries and LINK copies
 //! into the hint/name table. The image's hints are the ones of the import libraries the original was linked with:
-//! they tell which SDK's libraries those were, and the full link takes the declared or found library unchanged.
+//! they tell which SDK's libraries those were, and the full link takes the declared library unchanged.
 //!
 //! LINK 6 lays the hint/name table out in pull order (which the library order on the command line settles) and sorts
 //! the address tables (.idata$5 / .idata$4) by module name with qsort: the order inside one DLL's block is a
@@ -240,6 +240,36 @@ pub fn iat_notes(rows: &[IatOrder]) -> Vec<String> {
     out
 }
 
+/// Our import directory against the image's: the DLLs in descriptor order. `import directory: the image's (N DLLs)`
+/// when both hold the same DLLs in the same order (case ignored), else the DLLs only one side has and the order of the
+/// common ones. LINK pulls the descriptors in the order it searches the import libraries (library_order); a DLL only
+/// the image has is one whose imports nothing of ours references yet, or one no declared library provides.
+pub fn descriptor_note(ours: &[Import], original: &[Import]) -> String {
+    let (a, b) = (crate::implib::dlls_of(ours), crate::implib::dlls_of(original));
+    let has = |v: &[String], d: &str| v.iter().any(|x| x.eq_ignore_ascii_case(d));
+    let common_a: Vec<&String> = a.iter().filter(|d| has(&b, d)).collect();
+    let common_b: Vec<&String> = b.iter().filter(|d| has(&a, d)).collect();
+    let same_order = common_a.iter().zip(&common_b).all(|(x, y)| x.eq_ignore_ascii_case(y));
+    if a.len() == b.len() && common_a.len() == a.len() && same_order {
+        return format!("import directory: the image's ({} DLLs in its descriptor order)", b.len());
+    }
+    let mut parts = vec![];
+    let only_b: Vec<&str> = b.iter().filter(|d| !has(&a, d)).map(|d| d.as_str()).collect();
+    let only_a: Vec<&str> = a.iter().filter(|d| !has(&b, d)).map(|d| d.as_str()).collect();
+    if !only_b.is_empty() {
+        parts.push(format!("only the image's: {}", only_b.join(", ")));
+    }
+    if !only_a.is_empty() {
+        parts.push(format!("only ours: {}", only_a.join(", ")));
+    }
+    if !same_order {
+        let line = |v: &[&String]| v.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(" < ");
+        parts.push(format!("descriptor order ours {}, the image's {} (LINK pulls the descriptors in the order it searches the import \
+                            libraries: library_order)", line(&common_a), line(&common_b)));
+    }
+    format!("import directory: {} DLLs (the image's {}): {}", a.len(), b.len(), parts.join("; "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,6 +365,12 @@ mod tests {
                                        ADVAPI32.dll 0/0 (the image's: 1); 1 other DLLs in the image's order",
                                       "imports of KERNEL32.dll: only the image's: lstrlenA", "imports of GDI32.dll: only ours: TextOutA",
                                       "imports of ADVAPI32.dll: only the image's: RegCloseKey"]);
+        assert_eq!(descriptor_note(&ours, &theirs), "import directory: 3 DLLs (the image's 3): only the image's: ADVAPI32.dll; only ours: GDI32.dll");
+        let swapped = [imp("USER32.dll", "MessageBoxA"), imp("KERNEL32.dll", "Sleep")];
+        assert_eq!(descriptor_note(&swapped, &theirs), "import directory: 2 DLLs (the image's 3): only the image's: ADVAPI32.dll; descriptor order \
+                                                        ours USER32.dll < KERNEL32.dll, the image's kernel32.dll < USER32.dll (LINK pulls the \
+                                                        descriptors in the order it searches the import libraries: library_order)");
+        assert_eq!(descriptor_note(&theirs, &theirs), "import directory: the image's (3 DLLs in its descriptor order)");
         let same = iat_order(&theirs, &theirs);
         assert_eq!(iat_notes(&same), ["import address tables in the image's order: 6 entries in 3 DLLs"]);
     }

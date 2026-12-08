@@ -1,12 +1,17 @@
-//! Import libraries: the one the full link takes for each DLL the image imports, the module definitions a target
-//! declares (`import_defs = ["lib/NAME.def"]`) made into import libraries by the toolchain's LIB.EXE, the draft of
-//! one from the image's imports (`dcp libs def DLL`), and `dcp libs hints`: which import libraries carry the image's
-//! hints. No import library is written from the image or changed after the toolchain wrote it.
+//! Import libraries: the libraries of the full link from declarations only (resolve_libraries), which of them
+//! provides each DLL the image imports (library_of_dlls; the DLLs none provides are the open obligation
+//! libs.imports), the module definitions a target declares (`import_defs = ["lib/NAME.def"]`) made into import
+//! libraries by the toolchain's LIB.EXE, the draft of one from the image's imports (`dcp libs def DLL`), and
+//! `dcp libs hints`: which import libraries carry the image's hints. No import library is written from the image or
+//! changed after the toolchain wrote it, and the image's import directory never adds a library to the link.
 //!
-//! The import library of a DLL (KERNEL32.dll: kernel32.lib, Toolchain.import_library_name) is, in this order: the
-//! one LIB makes of a declared module definition of that stem (lib/kernel32.def), a declared archive of that name,
-//! the first of that name in the library directories (the project's libs/, [toolchain] lib_dirs, VC98/Lib). A DLL
-//! with none is a link error and the open obligation libs.imports.
+//! The libraries of the link are the ones `library_order` names, in its order, each resolved by its file name: the
+//! import library LIB makes of a declared module definition of that stem (lib/kernel32.def: kernel32.lib), a
+//! declared archive of that name, the first of that name in the library directories (the project's libs/,
+//! [toolchain] lib_dirs, VC98/Lib). Without `library_order`: the import libraries of the declared module definitions
+//! by file name, then the declared archives as declared. A library provides a DLL when its file name is the one the
+//! toolchain names for it (KERNEL32.dll: kernel32.lib, Toolchain.import_library_name), else when its first linker
+//! member names the DLL's import descriptor (`__IMPORT_DESCRIPTOR_<stem>`).
 //!
 //! VC6 LIB /DEF (6.00.8447), by experiment: one short import member per EXPORTS entry;
 //! - the symbol is `_NAME` and the name type NOPREFIX: the member imports NAME and a caller links it through
@@ -28,7 +33,7 @@ use crate::cliread::{record, Tok};
 use crate::importfix::LibImport;
 use crate::pe::Import;
 use crate::project::{native_path, sha256_parts, Project};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -47,23 +52,6 @@ pub fn library_dirs(p: &Project, tools: &crate::vc6::Tools) -> Vec<String> {
     v
 }
 
-/// The import library names (lower case) the full link can take: the target's archives, the *.lib of the library
-/// directories and the import libraries of the declared module definitions.
-pub fn available_names(p: &Project) -> BTreeSet<String> {
-    let mut out: BTreeSet<String> = BTreeSet::new();
-    for d in library_dirs(p, &crate::vc6::Tools::of(p)) {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let n = e.file_name().to_string_lossy().to_lowercase();
-            if n.ends_with(".lib") {
-                out.insert(n);
-            }
-        }
-    }
-    out.extend(p.archives_decl().0.unwrap_or_default().iter().map(|a| name_of(&p.expand(a)).to_lowercase()));
-    out.extend(p.import_defs_decl().0.iter().map(|d| format!("{}.lib", stem_of(d).to_lowercase())));
-    out
-}
-
 /// The DLLs of the image's import directory, in its order, once (case ignored).
 pub fn dlls_of(imports: &[Import]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
@@ -75,11 +63,115 @@ pub fn dlls_of(imports: &[Import]) -> Vec<String> {
     out
 }
 
-/// The DLLs of the image no import library is available for (available_names).
-pub fn dlls_without_library(p: &Project, img: &crate::pe::Image) -> Vec<String> {
-    let have = available_names(p);
+/// The first library of this file name (case ignored) in the directories, in their order.
+pub fn find_library(dirs: &[String], name: &str) -> Option<String> {
+    for d in dirs {
+        for c in [format!("{d}\\{name}"), format!("{d}\\{}", name.to_uppercase())] {
+            if Path::new(&c).is_file() {
+                return Some(c);
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(d) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+                    return Some(native_path(&e.path().to_string_lossy()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The libraries of the link from declarations only: `order` (library_order, file names as written) resolved name
+/// by name (`defs`: (the module definition as declared, its import library); `archives`: the declared archives;
+/// `find`: the library directories), or without it the definitions' import libraries by file name, then the
+/// archives as declared. (libraries, errors): a name that resolves to nothing, a name twice, a declared library the
+/// order does not name, and a file name both a definition and an archive make are errors.
+pub fn resolve_libraries(order: &[String], defs: &[(String, String)], archives: &[String], find: &dyn Fn(&str) -> Option<String>) -> (Vec<String>, Vec<String>) {
+    let key = |x: &str| name_of(x).to_lowercase();
+    let mut errors = vec![];
+    for (rel, lib) in defs {
+        if let Some(a) = archives.iter().find(|a| key(a) == key(lib)) {
+            errors.push(format!("{} is declared twice: import_defs {rel} and the archive {}", name_of(lib), a.replace('\\', "/")));
+        }
+    }
+    if order.is_empty() {
+        let mut libs: Vec<String> = defs.iter().map(|d| d.1.clone()).collect();
+        libs.sort_by_key(|l| key(l));
+        libs.extend(archives.iter().filter(|a| !defs.iter().any(|d| key(&d.1) == key(a))).cloned());
+        return (libs, errors);
+    }
+    let (mut libs, mut named): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    for n in order {
+        let k = key(n);
+        if named.contains(&k) {
+            errors.push(format!("library_order names {n} twice"));
+            continue;
+        }
+        named.push(k.clone());
+        let hit = defs.iter().find(|d| key(&d.1) == k).map(|d| d.1.clone()).or_else(|| archives.iter().find(|a| key(a) == k).cloned()).or_else(|| find(n));
+        match hit {
+            Some(l) => libs.push(l),
+            None => errors.push(format!("library_order: {n} is no library: no import_defs makes it, no declared archive has that name, and the library \
+                                         directories (libs/, [toolchain] lib_dirs, VC98/Lib) hold none (dcp libs hints DIR... finds import libraries, \
+                                         dcp libs def DLL drafts a module definition)")),
+        }
+    }
+    let unnamed: Vec<String> = defs.iter().map(|d| name_of(&d.1)).chain(archives.iter().map(|a| name_of(a)))
+        .filter(|n| !named.contains(&n.to_lowercase())).collect();
+    if !unnamed.is_empty() {
+        errors.push(format!("library_order does not name the declared {} (it names every library of the link, searched in its order)", unnamed.join(", ")));
+    }
+    (libs, errors)
+}
+
+/// DLL (lower case) -> the library of `libs` that provides it: the one of the toolchain's name for it, else the first
+/// whose first linker member names the DLL's import descriptor (read only for a DLL no name matches).
+pub fn library_of_dlls(dlls: &[String], libs: &[String]) -> HashMap<String, String> {
     let tc = crate::toolchain::Vc6;
-    dlls_of(&img.imports()).into_iter().filter(|d| !have.contains(&tc.import_library_name(d))).collect()
+    let mut out = HashMap::new();
+    let mut stems: Vec<Option<HashSet<String>>> = vec![None; libs.len()];
+    for dll in dlls {
+        let name = tc.import_library_name(dll);
+        if let Some(l) = libs.iter().find(|l| name_of(l).eq_ignore_ascii_case(&name)) {
+            out.insert(dll.to_lowercase(), l.clone());
+            continue;
+        }
+        let stem = stem_of(dll).to_lowercase();
+        for (i, l) in libs.iter().enumerate() {
+            let s = stems[i].get_or_insert_with(|| descriptor_stems(Path::new(l)).flatten().unwrap_or_default());
+            if s.contains(&stem) {
+                out.insert(dll.to_lowercase(), l.clone());
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The libraries of the target's link as declared (resolve_libraries; a module definition's import library by its
+/// path in build/implib/, whether LIB made it yet or not), its errors left to the link.
+pub fn declared_libraries(p: &Project, tools: &crate::vc6::Tools) -> Vec<String> {
+    let defs: Vec<(String, String)> = p.import_defs_decl().0.iter().map(|r| (r.clone(), def_lib(p, r))).collect();
+    let archives: Vec<String> = p.archives_decl().0.unwrap_or_default().iter().map(|a| p.expand(a)).collect();
+    let dirs = library_dirs(p, tools);
+    resolve_libraries(&p.library_order_decl().0, &defs, &archives, &|n| find_library(&dirs, n)).0
+}
+
+/// The DLLs of `dlls` no library of `libs` provides (library_of_dlls), each with the library of its name `find`
+/// finds (the library directories), in the given order.
+pub fn undeclared_dlls(dlls: &[String], libs: &[String], find: &dyn Fn(&str) -> Option<String>) -> Vec<(String, Option<String>)> {
+    let have = library_of_dlls(dlls, libs);
+    let tc = crate::toolchain::Vc6;
+    dlls.iter().filter(|d| !have.contains_key(&d.to_lowercase())).map(|d| (d.clone(), find(&tc.import_library_name(d)))).collect()
+}
+
+/// The DLLs of the image the declared libraries provide no import library for (the obligation libs.imports), each
+/// with the library of its name in the library directories.
+pub fn dlls_without_declared_library(p: &Project, img: &crate::pe::Image) -> Vec<(String, Option<String>)> {
+    let tools = crate::vc6::Tools::of(p);
+    let dirs = library_dirs(p, &tools);
+    undeclared_dlls(&dlls_of(&img.imports()), &declared_libraries(p, &tools), &|n| find_library(&dirs, n))
 }
 
 // ------------------------------------------------------------------------------------------------ declared .def files
@@ -97,12 +189,16 @@ pub fn implib_dir(p: &Project) -> PathBuf {
     p.build_dir().join("implib").join(&p.target_name)
 }
 
+/// The import library a declared definition makes: build/implib/<target>/<stem>.lib.
+pub fn def_lib(p: &Project, rel: &str) -> String {
+    native_path(&format!("{}/{}.lib", implib_dir(p).to_string_lossy(), stem_of(&p.expand(rel))))
+}
+
 /// A declared definition's library (build/implib/<target>/<stem>.lib) and the key of its inputs: the toolchain root,
 /// the path as declared and the file's content. A file that is not there is an error.
 pub fn def_key(p: &Project, root: Option<&str>, rel: &str) -> Result<(String, String), String> {
-    let def = p.expand(rel);
-    let text = std::fs::read(&def).map_err(|e| format!("import_defs: {rel}: {e}"))?;
-    let lib = native_path(&format!("{}/{}.lib", implib_dir(p).to_string_lossy(), stem_of(&def)));
+    let text = std::fs::read(p.expand(rel)).map_err(|e| format!("import_defs: {rel}: {e}"))?;
+    let lib = def_lib(p, rel);
     let parts = ["implib".to_string(), "1".into(), root.unwrap_or("").to_string(), rel.to_string(), crate::fsmemo::hex(&<sha2::Sha256 as sha2::Digest>::digest(&text))];
     Ok((lib, sha256_parts(&parts)))
 }
@@ -393,6 +489,71 @@ mod tests {
                           ("mss32.dll".to_string(), vec![])]);
     }
 
+    /// The libraries of the link are the declared ones: library_order resolved name by name (a definition's import
+    /// library, a declared archive, the library directories), else the definitions' and the archives.
+    #[test]
+    fn libraries_from_declarations_only() {
+        let defs = vec![("lib/mss32.def".to_string(), "C:/p/build/implib/t/mss32.lib".to_string())];
+        let archives = vec!["C:/vc/VC98/Lib/LIBC.LIB".to_string(), "C:/dx7/lib/dinput.lib".to_string()];
+        let find = |n: &str| ["kernel32.lib", "ddraw.lib"].contains(&n.to_lowercase().as_str()).then(|| format!("C:/sdk/{}", n.to_lowercase()));
+        // nothing declared: the definitions' import libraries by file name, then the archives as declared; nothing of
+        // the library directories
+        let (libs, errors) = resolve_libraries(&[], &defs, &archives, &find);
+        assert_eq!(libs, ["C:/p/build/implib/t/mss32.lib", "C:/vc/VC98/Lib/LIBC.LIB", "C:/dx7/lib/dinput.lib"]);
+        assert!(errors.is_empty(), "{errors:?}");
+        // declared: in its order, each by its file name
+        let order: Vec<String> = ["KERNEL32.LIB", "dinput.lib", "mss32.lib", "ddraw.lib", "libc.lib"].iter().map(|s| s.to_string()).collect();
+        let (libs, errors) = resolve_libraries(&order, &defs, &archives, &find);
+        assert_eq!(libs, ["C:/sdk/kernel32.lib", "C:/dx7/lib/dinput.lib", "C:/p/build/implib/t/mss32.lib", "C:/sdk/ddraw.lib", "C:/vc/VC98/Lib/LIBC.LIB"]);
+        assert!(errors.is_empty(), "{errors:?}");
+        // a name that resolves to nothing, a name twice, a declared library not named, a name two declarations make
+        let order: Vec<String> = ["kernel32.lib", "zlib.lib", "Kernel32.lib", "libc.lib", "mss32.lib"].iter().map(|s| s.to_string()).collect();
+        let twice = vec!["C:/x/mss32.lib".to_string()];
+        let (libs, errors) = resolve_libraries(&order, &defs, &[archives.clone(), twice].concat(), &find);
+        assert_eq!(libs, ["C:/sdk/kernel32.lib", "C:/vc/VC98/Lib/LIBC.LIB", "C:/p/build/implib/t/mss32.lib"]);
+        assert_eq!(errors.len(), 4, "{errors:?}");
+        assert_eq!(errors[0], "mss32.lib is declared twice: import_defs lib/mss32.def and the archive C:/x/mss32.lib");
+        assert!(errors[1].starts_with("library_order: zlib.lib is no library: no import_defs makes it, no declared archive has that name"), "{errors:?}");
+        assert_eq!(errors[2], "library_order names Kernel32.lib twice");
+        assert_eq!(errors[3], "library_order does not name the declared dinput.lib (it names every library of the link, searched in its order)");
+    }
+
+    /// libs.imports: the DLLs the declared libraries provide no import library for, by the library's name or its
+    /// import descriptor; what the library directories hold of the name is evidence, never a library of the link.
+    #[test]
+    fn dlls_without_a_declared_library() {
+        let d = crate::testkit::scratch("implib-undeclared");
+        std::fs::create_dir_all(d.join("sdk")).unwrap();
+        std::fs::write(d.join("sdk/KERNEL32.LIB"), b"").unwrap();
+        // an import library of another name: its first linker member names DSOUND's descriptor
+        let mut table = vec![0u8; 4];
+        table.extend(b"__IMPORT_DESCRIPTOR_DSOUND\0");
+        let mut head = format!("{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", "/", 0, 0, 0, 0, table.len()).into_bytes();
+        head.extend(&table);
+        std::fs::write(d.join("sdk/dx.lib"), [&b"!<arch>\n"[..], &head].concat()).unwrap();
+        let sdk = d.join("sdk").to_string_lossy().replace('\\', "/");
+        let cfg = |order: &str| format!("[target]\nname = \"t\"\npath = \"t.exe\"\narchives = [\"{sdk}/dx.lib\"]\nreason.archives = \"x\"\n{order}\
+                                         [toolchain]\nlib_dirs = [\"{sdk}\"]\n");
+        let dlls: Vec<String> = ["KERNEL32.dll", "DSOUND.dll", "mss32.dll"].iter().map(|s| s.to_string()).collect();
+        std::fs::write(d.join(crate::project::CONFIG_NAME), cfg("")).unwrap();
+        let p = Project::open(&d, None, "core").unwrap();
+        let tools = crate::vc6::Tools::of(&p);
+        let dirs = library_dirs(&p, &tools);
+        let libs = declared_libraries(&p, &tools);
+        assert_eq!(libs.len(), 1, "{libs:?}");
+        let missing = undeclared_dlls(&dlls, &libs, &|n| find_library(&dirs, n));
+        // (file names compared in lower case: a case-insensitive file system finds the name as asked)
+        assert_eq!(missing.iter().map(|m| (m.0.as_str(), m.1.as_deref().map(|f| name_of(f).to_lowercase()))).collect::<Vec<_>>(),
+                   [("KERNEL32.dll", Some("kernel32.lib".to_string())), ("mss32.dll", None)]);
+        // declared: kernel32.lib from the library directories provides KERNEL32.dll
+        std::fs::write(d.join(crate::project::CONFIG_NAME), cfg("library_order = [\"kernel32.lib\", \"dx.lib\"]\nreason.library_order = \"x\"\n")).unwrap();
+        let p = Project::open(&d, None, "core").unwrap();
+        let libs = declared_libraries(&p, &tools);
+        assert_eq!(libs.iter().map(|l| name_of(l).to_lowercase()).collect::<Vec<_>>(), ["kernel32.lib", "dx.lib"]);
+        let missing = undeclared_dlls(&dlls, &libs, &|n| find_library(&dirs, n));
+        assert_eq!(missing, [("mss32.dll".to_string(), None)]);
+    }
+
     /// A project of one target (no image needed) declaring lib/mss32.def.
     fn project(d: &Path) -> Project {
         std::fs::write(d.join(crate::project::CONFIG_NAME),
@@ -413,7 +574,6 @@ mod tests {
         assert_ne!(def_key(&p, Some("C:/vc6"), "lib/mss32.def").unwrap().1, k0);
         std::fs::write(d.join("lib/mss32.def"), "LIBRARY mss32\nEXPORTS\n    AIL_shutdown@0\n").unwrap();
         assert_ne!(def_key(&p, None, "lib/mss32.def").unwrap().1, k0);
-        assert!(available_names(&p).contains("mss32.lib"));
     }
 
     /// LIB of VC6 (DCP_VC6) on a definition: the members' symbols, name types and hints as the module doc states.

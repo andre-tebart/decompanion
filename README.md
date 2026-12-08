@@ -127,7 +127,7 @@ cflags = ["/O2", "/Gy"]
 archives = ["{toolchain.root}/VC98/Lib/LIBC.LIB"]
 resources = ["res/game.rc"]        # the resource scripts RC compiles for the link
 import_defs = ["lib/mss32.def"]    # module definitions LIB /DEF makes import libraries of, for DLLs no SDK has
-library_order = ["kernel32.lib", "ddraw.lib", "LIBC.LIB"]  # every library of the link in search order (see Library order)
+library_order = ["kernel32.lib", "ddraw.lib", "LIBC.LIB"]  # the libraries of the link in search order (see Libraries)
 link_time = "0x3f7a867a"           # the link's time stamp, through the toolchain's LNKCRT_TIME (see Link time stamp)
 kind = "gui"                       # gui, console or dll: LINK's /SUBSYSTEM:WINDOWS, /SUBSYSTEM:CONSOLE or /DLL (see The link line)
 base = "0x400000"                  # the preferred load address: LINK's /BASE
@@ -170,17 +170,23 @@ means byte for byte.
 
 ### Import libraries
 
-The full link takes each imported DLL's import library unchanged (KERNEL32.dll: `kernel32.lib`): the one LIB makes
-of a declared module definition of that stem, else a declared archive of that name, else the first of that name in
-`libs/`, `[toolchain] lib_dirs` and `VC98/Lib`. Nothing is made from the binary's import directory; a DLL without a
-library is a link error and the open obligation `libs.imports`.
+The libraries of the link are the declared ones (see Libraries); the binary's import directory adds none. A library
+provides a DLL when its file name is the DLL's (KERNEL32.dll: `kernel32.lib`) or its first linker member names the
+DLL's import descriptor; it links unchanged. A DLL the binary imports that no declared library provides is the open
+obligation `libs.imports` (`KERNEL32.dll: kernel32.lib in the library directories (C:/sdk/Lib/KERNEL32.LIB), not
+declared`), and once a source references one of its imports, an error of the link per DLL: `no declared library
+provides KERNEL32.dll (2 unresolved import symbol(s): __imp__Sleep@4, ...): name kernel32.lib in library_order (the
+library directories hold C:/sdk/Lib/KERNEL32.LIB)`. After the link the report compares our import directory with
+the binary's: `import directory: the image's (10 DLLs in its descriptor order)`, else the DLLs only one side has and
+the descriptor order of the common ones, then each DLL's address table and imports (`imports of KERNEL32.dll: only
+the image's: lstrlenA`).
 
 The hints the linked hint/name table carries are the library's. The link report compares them with the binary's,
 per DLL (`import hints of KERNEL32.dll (...KERNEL32.LIB): 72 of 160 the image's; ours/the image's: Sleep 662/839,
 ...`): they tell which SDK's libraries the original was linked with. `dcp libs hints DIR...` reads the import
 libraries under the directories (a Platform SDK's or a DirectX SDK's `Lib`) and lists, per DLL, which ones carry
-the binary's hints for how many of its imports, the most first; declare the one that fits with its reason
-(`dcp libs declare`, or `lib_dirs`).
+the binary's hints for how many of its imports, the most first; name the one that fits in `library_order` (its
+directory in `lib_dirs`, or the archive in `archives`), with the reasons.
 
 A DLL no SDK has (a third-party one) gets a module definition, committed like a resource script:
 
@@ -188,9 +194,9 @@ A DLL no SDK has (a third-party one) gets a module definition, committed like a 
 dcp libs def mss32.dll                     # writes lib/mss32.def when none is there yet, else prints the draft
 ```
 
-Declare it (`import_defs = ["lib/mss32.def"]`, `reason.import_defs = "..."`); the link runs the toolchain's
-`LIB /DEF:lib/mss32.def /MACHINE:IX86 /OUT:mss32.lib` in `build/implib/<target>/` and links that library. What VC6
-LIB makes of an entry: `NAME` is the symbol `_NAME` importing `NAME` (name type NOPREFIX; LIB writes no other for
+Declare it (`import_defs = ["lib/mss32.def"]`, `reason.import_defs = "..."`, and `mss32.lib` in `library_order` when
+the target declares one); the link runs the toolchain's `LIB /DEF:lib/mss32.def /MACHINE:IX86 /OUT:mss32.lib` in
+`build/implib/<target>/` and links that library. What VC6 LIB makes of an entry: `NAME` is the symbol `_NAME` importing `NAME` (name type NOPREFIX; LIB writes no other for
 an import by name, so `_f@4` is the symbol `__f@4` importing `_f@4`); `NAME @N` imports by ordinal N; the hint of
 `NAME` is its index among the file's names sorted byte by byte (NONAME entries left out). A definition therefore
 gives the DLL's own hints only when it lists the DLL's whole export name table.
@@ -207,23 +213,34 @@ sources reference (two names of the same bytes are two sections), the build of t
 the binary's), or a unit of ours that defines them in the binary's order (INITGUID / DEFINE_GUID: VC6 places a
 unit's data in definition order). `the image's N at the image's addresses` means placed as in the binary.
 
-### Library order
+### Libraries
+
+The libraries on the link line come from declarations only: `library_order = [...]` with `reason.library_order`
+names the libraries of the link (file names, import libraries and archives mixed, case-insensitive) in their search
+order. Each name is, in this order: the import library of a declared module definition of that stem (`import_defs`),
+a declared archive of that name (`archives`), the first library of that name in `libs/`, `[toolchain] lib_dirs` and
+`VC98/Lib`. Without `library_order` the link has the module definitions' import libraries by file name, then the
+declared archives in declaration order (`library order: not declared (library_order), ...`), and nothing of the
+library directories. LINK itself adds the default libraries the objects name (`/DEFAULTLIB`: `LIBC.LIB`,
+`OLDNAMES.LIB` of the CRT) from the same directories. A name that resolves to no library, a name twice, a declared
+archive or module definition the order does not name, and a file name both a module definition and an archive make
+are link errors.
 
 LINK searches the libraries in command-line order, and that order shows in the binary: the import directory holds
 the DLLs' descriptors in the order LINK searched their import libraries, library code and data lie in search order,
-and the Rich header lists the comp ids in reverse order of the first object that carried each. The link line comes
-from declarations only: `library_order = [...]` with `reason.library_order` names every library of the link (file
-names, import libraries and archives mixed, case-insensitive) in its search order; without one, the import
-libraries by file name, then the declared archives in declaration order (`library order: not declared, ...`). A
-name the link does not search, a library named twice or not at all, and import libraries against the import
-directory's descriptor order (the import directory would not be the binary's) are link errors.
+and the Rich header lists the comp ids in reverse order of the first object that carried each. Import libraries
+declared against the import directory's descriptor order (the import directory would not be the binary's) are a
+link error.
 
 The binary's facts are a note, never the link line: the chains each source shows (the import directory, every
 section's first contributions of placed members, import thunks and library units, the Rich header's comp ids only
 one library carries), the ones our order goes against, and an order that holds them all, to paste:
 `library order of the image: .text: dinput.lib < mss32.lib < ddraw.lib < libc.lib; Rich: dxguid.lib < ddraw.lib;
 import directory: kernel32.lib < user32.lib < ...; ours against Rich (ddraw.lib before dxguid.lib); it gives
-library_order = ["kernel32.lib", ...]`. Where the chains say nothing the proposal keeps the order used.
+library_order = ["kernel32.lib", ...]`. Where the chains say nothing the proposal keeps the order used. The proposal
+holds the import libraries of the binary's DLLs no declared library provides as well (`(with kernel32.lib, ...: the
+import libraries of the image's DLLs no declared library provides)`), so a project without `library_order` can paste
+it whole.
 
 After the link, when our Rich entries are the binary's in another order, the report names the order the binary's
 Rich header implies for the libraries with a comp id of their own: `Rich order: ours ...; the image's ...; read

@@ -124,23 +124,6 @@ pub fn s7_entry_section(ctx: &Ctx, db: &Connection, out: &mut Out) -> Result<()>
     Ok(())
 }
 
-/// S4.import.libs: every imported DLL's import library is among the ones the full link can take (native_inputs:
-/// import_libs, implib::available_names: the target's archives, the *.lib of the library directories, the import
-/// libraries of the declared module definitions).
-pub fn s4_import_libs(ctx: &Ctx, _db: &Connection, out: &mut Out) -> Result<()> {
-    let img = image(&ctx.image)?;
-    let tc = crate::toolchain::Vc6;
-    let have: std::collections::HashSet<String> = ctx.inputs.import_libs.iter().map(|n| n.to_lowercase()).collect();
-    for dll in crate::implib::dlls_of(&img.imports()) {
-        let name = tc.import_library_name(&dll);
-        if !have.contains(&name) {
-            out.finding("warn", "S4", img.base as i64, img.base as i64 + 1,
-                        format!("no import library {name} for {dll}: none in the library directories or the archives, no import_defs makes it"), "");
-        }
-    }
-    Ok(())
-}
-
 // ------------------------------------------------------------------------------------------------ facts-only rules
 
 use crate::store::{Claim, DERIVED, OPEN};
@@ -438,17 +421,12 @@ mod tests {
     }
 
     #[test]
-    fn entry_section_and_import_libs() {
+    fn entry_section() {
         let k = Kit::new(&build(None));
         for r in ["S.sections", "S.exports", "S.entry"] {
             k.record(r, &[], "");
         }
         let (_, c) = k.run("S7.entry.section", &["S.sections", "S.exports", "S.entry"], "");
-        assert!(c.is_empty());
-        let (_, c) = k.run("S4.import.libs", &[], r#"{"toolchain": "vc6", "root": null, "import_libs": []}"#);
-        assert_eq!(c.iter().map(|x| (x.severity.as_str(), x.message.as_str())).collect::<Vec<_>>(),
-                   [("warn", "no import library kernel32.lib for KERNEL32.dll: none in the library directories or the archives, no import_defs makes it")]);
-        let (_, c) = k.run("S4.import.libs", &[], r#"{"toolchain": "vc6", "root": null, "import_libs": ["kernel32.lib"]}"#);
         assert!(c.is_empty());
     }
 
