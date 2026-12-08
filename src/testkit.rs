@@ -256,6 +256,7 @@ compiler = "cl 12.00.9044"
 linker = "link 6.00.8447"
 cflags = ["/O2"]
 archives = []
+kind = "dll"
 reason = "test project"
 "#;
 

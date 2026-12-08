@@ -1137,10 +1137,10 @@ pub struct LayoutSharedArgs {
     /// the target whose built objects are searched for (default: the first target)
     #[arg(long, value_name = "TARGET")]
     pub from: Option<String>,
-    /// add `TARGET:0xADDR` to the address comment of every placed function
+    /// add `TARGET:0xADDR` to the address comment of every placed or decided function
     #[arg(long)]
     pub write: bool,
-    /// list every placed and every ambiguous function
+    /// list every placed function and every ambiguous one with the facts that bear on it
     #[arg(short, long)]
     pub verbose: bool,
 }

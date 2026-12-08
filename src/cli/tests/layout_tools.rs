@@ -559,6 +559,41 @@ fn unlinked_helper_builds_without_a_grade() {
     assert!(code == 0 && !out.contains("dword ptr [counter]") && out.contains("ret"), "{out}");
 }
 
+/// `dcp layout shared` over a second target whose image is the first one's link: scale and scale2 are identical,
+/// /OPT:ICF folds them onto one address, so the bytes alone cannot tell whose it is; the placed caller's calls name
+/// both there. spare and spare2, folded too, are called by nothing (a table holds them) and lie between the same
+/// placed neighbours: they stay ambiguous and `-v` names the place, the candidates, the tie and the facts. `--write`
+/// writes the placed and the decided.
+#[test]
+#[ignore = "e2e: VC6"]
+fn layout_shared_decides_and_lists_the_ambiguous() {
+    let Some(vc6) = vc6_root() else {
+        return;
+    };
+    let t = tiny2();
+    set_config(&t, "root = \"C:/nowhere/vc6\"\n", &format!("root = \"{vc6}\"\n"));
+    let same = |name: &str, k: &str| format!("int {name}(int x)\n{{\n    return x * {k} + 12345;\n}}\n");
+    unit(&t, "net", &[&format!("/* 0x10001000 */\n{}", same("scale", "1000")), &format!("/* 0x10001010 */\n{}", same("scale2", "1000")),
+                      "/* 0x10001020 */\nint use(int x)\n{\n    return scale(x) + scale2(x + 1) + 777777;\n}\n",
+                      &format!("/* 0x10001040 */\n{}", same("spare", "3000")), &format!("/* 0x10001050 */\n{}", same("spare2", "3000")),
+                      // what keeps them in the link (/OPT:REF): the DLL's entry calls use, a table holds the spares (no call)
+                      "int (*hooks[2])(int) = {spare, spare2};\n",
+                      "/* 0x10001060 */\nint __stdcall DllMain(void *h, unsigned long reason, void *reserved)\n{\n    return use((int)reason) + hooks[reason & 1]((int)reason);\n}\n"]);
+    let (_, out) = dcp(&t, &["build"]);
+    assert!(out.contains("link=tiny  ok=yes"), "{out}");
+    std::fs::copy(t.join("build/link/tiny/tiny.dll"), t.join("tiny2.dll")).unwrap();
+    let (code, out) = dcp(&t, &["--target", "other", "layout", "shared", "-v"]);
+    assert!(code == 0 && out.contains("searched=6  placed=2  decided=2  ambiguous=2  absent=0"), "{out}");
+    let at = |name: &str| out.lines().find(|l| l.contains(&format!("  {name}  size="))).unwrap_or_else(|| panic!("{out}")).split_whitespace().next().unwrap().to_string();
+    let use_at = at("use");
+    assert!(at("scale") == at("scale2") && out.contains("  scale  size=32  by=caller use calls it at "), "{out}");
+    assert!(out.contains("  ambiguous  other:0x") && out.contains(" spare (net, size=32) | tiny:0x10001050 spare2 (net, size=32)  tie: candidates' bytes identical outside relocations"), "{out}");
+    assert!(out.contains(&format!("    spare  order: between use@{use_at} and DllMain@")) && out.contains("other callers: none"), "{out}");
+    let (code, out) = dcp(&t, &["--target", "other", "layout", "shared", "--write"]);
+    assert!(code == 0 && out.contains("wrote 4 address comments in 1 files"), "{out}");
+    assert!(read(&t, "src/net.c").contains(&format!("/* 0x10001020, other:{use_at} */")), "{}", read(&t, "src/net.c"));
+}
+
 /// The queries and the journal: `dcp functions` lists the functions with and without a source, filters and counts
 /// them; `dcp journal add` counts an attempt that `dcp functions --attempts` and `dcp progress` read.
 #[test]

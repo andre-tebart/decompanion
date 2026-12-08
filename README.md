@@ -394,7 +394,11 @@ path = "{game}/server/server.dll"
   `dropped` the functions with an address that /OPT:REF discarded.
 - `dcp --target NAME layout shared` finds the functions of the sources that the target holds byte for byte (by the
   objects the default target was built from) and, with `--write`, adds their `NAME:0xADDR` addresses: the start of a
-  second target's layout.
+  second target's layout. A function whose bytes lie at several places (or a place several functions' bytes fit) is
+  decided by a placed caller's call or, when exactly one place lies between its placed neighbours in the unit order,
+  by that order; `-v` lists each one still ambiguous: the places, the candidates, why they tie and the facts that
+  bear on each (its neighbours, its callers). The files searched are the other target's units (its declared `units`,
+  else every `src/<unit>.c`); with declared `units` of the target, a file they do not name is not searched.
 
 On another machine, `decompanion.local.toml` (not committed) gives that machine's directories:
 

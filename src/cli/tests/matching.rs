@@ -580,10 +580,13 @@ fn build_names_a_record_layout_its_object_breaks() {
     let (_, out) = dcp(&t, &["build"]);
     assert!(!out.contains("M.layout"), "{out}");
     // the second field a common (another section: only the link places it): the build's link names it, not first
-    // dcp check. Only when the fixture links (at efa8f7f tiny.dll's link fails: its exports want an exports_def)
-    unit(&t, "net", &["int climate[1] = {1};  /* 0x10002000 */\nint weather[1];  /* 0x10002004 */\n", f]);
+    // dcp check. The link keeps get when something references it: the original's entry at 0x10001000 calls it, here
+    // the DllMain the CRT start-up of the DLL calls (without it /OPT:REF discards get and nothing is checked)
+    write(&t, "decl/text.dcl", "# code\n0x10001000 boundary start tu=net by=tag -- the entry calls f2\n0x10001030 boundary end tu=net -- f3 is another unit\n");
+    let main = "int get(int i);\n\n/* 0x10001000 */\nint __stdcall DllMain(void *h, unsigned long reason, void *reserved)\n{\n    return get((int)reason);\n}\n";
+    unit(&t, "net", &["int climate[1] = {1};  /* 0x10002000 */\nint weather[1];  /* 0x10002004 */\n", main, f]);
     let (_, out) = dcp(&t, &["build"]);
-    if out.contains("link=tiny  ok=yes") {
-        assert!(out.contains("link errors=1  M.layout=1  (the gate fails on them: dcp check)") && out.contains("our link at climate+"), "{out}");
-    }
+    assert!(out.contains("link=tiny  ok=yes") && out.contains("dropped=0") && !out.contains("L7"), "{out}");
+    assert!(out.contains("link errors=1  M.layout=1  (the gate fails on them: dcp check)")
+            && out.contains("the original keeps climate at weather-0x4, our link at weather-0x"), "{out}");
 }
