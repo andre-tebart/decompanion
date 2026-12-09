@@ -273,25 +273,30 @@ pub const Obj = struct {
         return null;
     }
 
-    /// A defined symbol's extent: from its value to the next named symbol of its section that does not start with
-    /// `$` (else the section's end); the first named `$` label inside ends the instructions (VC6 puts a switch's
-    /// jump table after the function's code, labelled `$L...`).
+    /// A defined symbol's extent: from its value to the next named symbol of its section that is no label inside
+    /// a function (`inner`; else the section's end); the first such label ends the instructions (VC6 puts a switch's
+    /// jump table after the function's code, labelled `$L...`; MASM code a jump table under a data label).
     pub fn extent(self: *const Obj, sym: Symbol) Extent {
         const sec = self.section(@intCast(sym.secnum));
         var e: Extent = .{ .start = sym.value, .end = sec.size, .code_end = sec.size };
         var it = self.symbols();
         while (it.next()) |s| {
-            if (s.secnum != sym.secnum or !s.named() or s.value <= sym.value) continue;
-            if (s.name.len > 0 and s.name[0] == '$') continue;
+            if (s.secnum != sym.secnum or !s.named() or s.value <= sym.value or inner(s, sec)) continue;
             e.end = @min(e.end, s.value);
         }
         e.code_end = e.end;
         it = self.symbols();
         while (it.next()) |s| {
             if (s.secnum != sym.secnum or !s.named() or s.value <= sym.value or s.value >= e.end) continue;
-            if (s.name.len > 0 and s.name[0] == '$') e.code_end = @min(e.code_end, s.value);
+            if (inner(s, sec)) e.code_end = @min(e.code_end, s.value);
         }
         return e;
+    }
+
+    /// A label inside a function of section `sec`: a `$` label (`$L12`, `$SG34`), or a symbol of no function type
+    /// in a code section (MASM's data labels, `LeadUpVec`).
+    pub fn inner(s: Symbol, sec: Section) bool {
+        return (s.name.len > 0 and s.name[0] == '$') or (sec.code() and !s.function());
     }
 };
 
@@ -300,13 +305,13 @@ pub const Obj = struct {
 pub const Marks = struct {
     list: []const Mark,
 
-    pub const Mark = struct { sec: u16, value: u32, dollar: bool };
+    pub const Mark = struct { sec: u16, value: u32, inner: bool };
 
     pub fn init(arena: std.mem.Allocator, obj: *const Obj) !Marks {
         var l: std.ArrayList(Mark) = .empty;
         var it = obj.symbols();
         while (it.next()) |s| if (s.secnum > 0 and s.named())
-            try l.append(arena, .{ .sec = @intCast(s.secnum), .value = s.value, .dollar = s.name.len > 0 and s.name[0] == '$' });
+            try l.append(arena, .{ .sec = @intCast(s.secnum), .value = s.value, .inner = Obj.inner(s, obj.section(@intCast(s.secnum))) });
         std.mem.sort(Mark, l.items, {}, struct {
             fn lt(_: void, a: Mark, b: Mark) bool {
                 return a.sec < b.sec or (a.sec == b.sec and a.value < b.value);
@@ -332,7 +337,7 @@ pub const Marks = struct {
         var e: Extent = .{ .start = value, .end = size, .code_end = size };
         for (m.list[m.after(sec, value)..]) |x| {
             if (x.sec != sec) break;
-            if (!x.dollar) {
+            if (!x.inner) {
                 e.end = x.value;
                 break;
             }
@@ -340,6 +345,12 @@ pub const Marks = struct {
         }
         e.code_end = @min(e.code_end, e.end);
         return e;
+    }
+
+    /// The last named symbol of a section before `value` (its value), else the section's start.
+    pub fn before(m: Marks, sec: u16, value: u32) u32 {
+        const k = m.after(sec, value -| 1);
+        return if (k > 0 and m.list[k - 1].sec == sec and m.list[k - 1].value < value) m.list[k - 1].value else 0;
     }
 
     /// A datum's end: the next named symbol of its section (a `$SG` string's too), else the section's end.

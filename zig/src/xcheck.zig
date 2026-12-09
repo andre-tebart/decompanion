@@ -29,6 +29,7 @@ const compare = @import("compare.zig");
 const main = @import("main.zig");
 const addrs = @import("addrs.zig");
 const ninja = @import("ninja.zig");
+const diff = @import("diff.zig");
 
 const gpa = std.testing.allocator;
 const io = std.testing.io;
@@ -368,12 +369,21 @@ test "cross-check the mapping inputs against the Rust dcp" {
         var statics: usize = 0;
         var unplaced: usize = 0;
         var unlinked: usize = 0;
+        var library: usize = 0;
+        var libfuncs: std.StringHashMapUnmanaged(void) = .empty;
+        var commons: std.StringHashMapUnmanaged(void) = .empty; // a library's among them: no store definition
         for (es) |x| {
             const key = try std.fmt.allocPrint(arena, "{x} {s}", .{ x.addr, x.symbol() });
             if (names.get(x.symbol(), x.unit())) |s| {
+                if (s.lib != null) { // a library symbol's entry (a Rust dcp function when it is a source's, MSS_auto_cleanup)
+                    library += 1;
+                    if (s.function) try libfuncs.put(arena, key, {});
+                    continue;
+                }
                 if (s.va != x.addr) std.debug.print("{s}: {s} is at 0x{x}, the table says 0x{x}\n", .{ pt.name, x.name, s.va, x.addr });
                 try std.testing.expectEqual(x.addr, s.va);
                 try (if (s.function) &funcs else &data).put(arena, key, {});
+                if (std.mem.eql(u8, s.object, "<common>")) try commons.put(arena, key, {});
                 continue;
             }
             const found = units: for (t.units, objs) |u, o| {
@@ -408,6 +418,10 @@ test "cross-check the mapping inputs against the Rust dcp" {
             const F = struct { addr: u32, name: []const u8 };
             const f = try std.json.parseFromSliceLeaky(F, arena, line, .{ .ignore_unknown_fields = true });
             const k = try std.fmt.allocPrint(arena, "{x} {s}", .{ f.addr, f.name });
+            if (libfuncs.contains(k)) {
+                nf -= 1;
+                continue;
+            }
             if (!funcs.contains(k)) std.debug.print("{s}: not a function of the table: {s}\n", .{ pt.name, k });
             try std.testing.expect(funcs.contains(k));
         }
@@ -436,13 +450,15 @@ test "cross-check the mapping inputs against the Rust dcp" {
             if (std.mem.startsWith(u8, l, "data ")) {
                 if (!data.contains(k)) std.debug.print("{s}: not a datum of the table: {s}\n", .{ pt.name, k });
                 if (data.contains(k)) nd += 1 else dropped += 1;
+                _ = commons.remove(k);
             } else if (std.mem.startsWith(u8, l, "view ")) {
                 nviews += 1;
             } else if (!funcs.contains(k) and !data.contains(k) and !(try others.getOrPut(arena, k)).found_existing) {
                 std.debug.print("{s}: a name of the sources the table does not hold: {s}\n", .{ pt.name, k });
             }
         }
-        try std.testing.expectEqual(nd, data.count());
+        try std.testing.expectEqual(nd + commons.count(), data.count()); // the rest: the libraries' commons
+        library += commons.count();
 
         // the link replayed with /MAP into our directory: the build's image, the build's map's symbols
         const l = try client.replayLink(arena, io, t, try std.fmt.allocPrint(arena, "{s}/link-x/{s}", .{ work, pt.name }));
@@ -468,9 +484,9 @@ test "cross-check the mapping inputs against the Rust dcp" {
             try std.testing.expect(client.sameObject(obj, built, x != null));
         }
         std.debug.print("xcheck {s}: table {d} entries, each one placed at its address in our image: {d} functions (= dcp functions), {d} data (= the store's " ++
-            "definitions but {d} the table leaves out; {d} static data placed by their objects, {d} not placeable, {d} no symbol of our link); the store's " ++
+            "definitions but {d} the table leaves out; {d} library symbols; {d} static data placed by their objects, {d} not placeable, {d} no symbol of our link); the store's " ++
             "names not in the table: {d} views, {d} other; map: {d} symbols of our objects at their image addresses; replay " ++
-            "of {s} unchanged and pinned: the build's object\n", .{ pt.name, es.len, funcs.count(), data.count(), dropped, statics, unplaced, unlinked, nviews, others.count(), ours, u.file });
+            "of {s} unchanged and pinned: the build's object\n", .{ pt.name, es.len, funcs.count(), data.count(), dropped, library, statics, unplaced, unlinked, nviews, others.count(), ours, u.file });
     }
 }
 
@@ -511,10 +527,11 @@ test "cross-check the comparison on the project" {
     var timing: client.Timing = .{};
     const targets = try client.model(arena, io, p, work, &timing, &msg);
     for (p.targets, targets) |pt, t| {
-        const in = main.loadTarget(arena, io, pt, t, p.root, work, &msg) catch |x| {
+        var in = main.loadTarget(arena, io, pt, t, p.root, work, &msg) catch |x| {
             std.debug.print("{s}\n", .{msg});
             return x;
         };
+        in.keep = true;
         try std.testing.expectEqualSlices(u8, in.original.data, in.ours.data);
         const r = try compare.run(arena, io, in);
         var byte: usize = 0;
@@ -529,6 +546,28 @@ test "cross-check the comparison on the project" {
         for (r.libs) |l| try std.testing.expectEqual(0, l.diff);
         for (r.gaps) |g| if (g.kind == .other or g.kind == .fill)
             std.debug.print("{s}: uncovered 0x{x}..0x{x} ({d} bytes) {t}\n", .{ pt.name, g.lo, g.hi, g.hi - g.lo, g.kind });
-        std.debug.print("xcheck {s}: compare: {d} items, {d} byte, {d} library symbols equal, {d} uncovered ranges\n", .{ pt.name, r.items.len, byte, r.libs.len, r.gaps.len });
+        var library: usize = 0;
+        for (r.items) |it| library += @intFromBool(it.library);
+        std.debug.print("xcheck {s}: compare: {d} items ({d} library entries), {d} byte, {d} library symbols equal, {d} uncovered ranges\n", .{ pt.name, r.items.len, library, byte, r.libs.len, r.gaps.len });
+        // diff: every 97th item shows no line or row of one side only and no differing field
+        var shown: usize = 0;
+        var k: usize = 0;
+        while (k < r.items.len) : (k += 97) {
+            if (r.items[k].state != .byte) continue;
+            var out: std.Io.Writer.Allocating = .init(arena);
+            try diff.show(arena, &out.writer, r, k, null);
+            var lines = std.mem.splitScalar(u8, out.written(), '\n');
+            _ = lines.next();
+            while (lines.next()) |l| if (l.len > 0 and (l[0] == '-' or l[0] == '+' or l[0] == '!' or std.mem.startsWith(u8, l, "  field"))) {
+                std.debug.print("{s}: diff {s}: {s}\n", .{ pt.name, r.items[k].name, l });
+                return error.TestUnexpectedResult;
+            };
+            shown += 1;
+        }
+        // the guard: written, then passing (in the work directory, not the project's)
+        var discard: std.Io.Writer.Discarding = .init(&.{});
+        try std.testing.expectEqual(0, try main.guard(arena, io, &discard.writer, work, pt, in, r, true));
+        try std.testing.expectEqual(0, try main.guard(arena, io, &discard.writer, work, pt, in, r, false));
+        std.debug.print("xcheck {s}: diff of {d} items equal; check --update, then check: ok\n", .{ pt.name, shown });
     }
 }

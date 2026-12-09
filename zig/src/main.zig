@@ -5,7 +5,8 @@
 //!   dcp disasm-obj <obj> <symbol>          a function of an object, its relocations named
 //! The project's (the decompanion.toml above the cwd, or --root DIR; dcp's own files in <root>/build/dcp, or DCP_WORK):
 //!   dcp model                              the client's build as Ninja gives it: per target its link and units
-//!   dcp build                              run the client's build; its failures per unit
+//!   dcp build                              run the client's build; its failures per unit; then per target the
+//!                                          status line and the guard (`check`): fails when an item fell
 //!   dcp replay <target> <unit> [file]      the unit's compile replayed (with the text of `file`): its object
 //!                                          against the build's
 //!   dcp map <target>                       the target's /MAP (the build's, else the link replayed with /MAP)
@@ -18,6 +19,17 @@
 //!                                          size difference after them)
 //!   dcp uncovered [target] [--kind K]      the original's ranges no item, library code or literal covers, by
 //!                                          class (directory:<name>, fill, zero, other)
+//!   dcp diff [target] <name|0xaddr> [--context N]
+//!                                          an item side by side (diff.zig): a function's instructions aligned,
+//!                                          data as hex rows (N: the lines or rows shown around a difference;
+//!                                          default: all)
+//!   dcp try [target] <name> <variants file> [--apply N]
+//!                                          each variant of a function's text compiled in a copy of its unit and
+//!                                          judged from the object (trial.zig), one row per variant; --apply N
+//!                                          writes variant N into the unit's source
+//!   dcp check [target] [--update]          the regression guard: every item of matched/<target>.txt still byte
+//!                                          (else exit 1, the fallen named), the new byte items reported; the
+//!                                          status line; --update rewrites the list (every target by default)
 
 const std = @import("std");
 pub const pe = @import("pe.zig");
@@ -29,6 +41,9 @@ pub const client = @import("client.zig");
 pub const map = @import("map.zig");
 pub const addrs = @import("addrs.zig");
 pub const compare = @import("compare.zig");
+pub const lib = @import("lib.zig");
+pub const diff = @import("diff.zig");
+pub const trial = @import("trial.zig");
 
 const usage =
     \\usage: dcp dump-pe <image>
@@ -38,10 +53,13 @@ const usage =
     \\       dcp [--root DIR] model | build | replay <target> <unit> [file] | map <target>
     \\       dcp [--root DIR] status [target] [--time] | uncovered [target] [--kind K]
     \\       dcp [--root DIR] list [target] [--state byte|draft|missing|unplaced] [--unit U] [--by diff]
+    \\       dcp [--root DIR] diff [target] <name|0xaddr> [--context N]
+    \\       dcp [--root DIR] try [target] <name> <variants file> [--apply N]
+    \\       dcp [--root DIR] check [target] [--update]
     \\
 ;
 
-const project_commands = [_][]const u8{ "model", "build", "replay", "map", "status", "list", "uncovered" };
+const project_commands = [_][]const u8{ "model", "build", "replay", "map", "status", "list", "uncovered", "diff", "try", "check" };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -57,10 +75,11 @@ pub fn main(init: std.process.Init) !void {
     }
     if (args.len >= 2) for (project_commands) |c| if (std.mem.eql(u8, args[1], c)) {
         return projectCommand(init, w, root, args[1..]) catch |e| switch (e) {
-            error.Failed => return e,
+            error.Failed => std.process.exit(1), // the reason already written (fail flushed)
             else => {
                 try w.print("dcp: {s}\n", .{@errorName(e)});
-                return fail(w, "");
+                w.flush() catch {};
+                std.process.exit(1);
             },
         };
     };
@@ -136,7 +155,13 @@ fn projectCommand(init: std.process.Init, w: *std.Io.Writer, root_arg: ?[]const 
         }
         for (r.other) |f| try w.print("  FAIL {s}\n       {s}\n", .{ f.outputs, f.log });
         if (r.code != 0 and r.failed.len == 0 and r.other.len == 0) try w.print("{s}\n", .{r.out});
-        if (r.code != 0) return fail(w, "");
+        var fallen: usize = 0;
+        if (r.code == 0) for (p.targets, targets) |pt, t| {
+            const in = loadTarget(arena, io, pt, t, p.root, work, &msg) catch |e| return failMsg(w, e, msg);
+            const cr = try compare.run(arena, io, in);
+            fallen += try guard(arena, io, w, p.root, pt, in, cr, false);
+        };
+        if (r.code != 0 or fallen > 0) return fail(w, "");
     } else if (std.mem.eql(u8, cmd, "replay") and args.len >= 3) {
         const k = targetIndex(p, args[1]) orelse return fail(w, "dcp: no such target\n");
         const u = targets[k].unitNamed(args[2]) orelse return fail(w, "dcp: no such unit\n");
@@ -161,6 +186,51 @@ fn projectCommand(init: std.process.Init, w: *std.Io.Writer, root_arg: ?[]const 
             if (s.function) funcs += 1;
         };
         try w.print("map={s}  module={s}  base=0x{x}  sections={d}  symbols={d}  ours={d}  functions={d}  ms={d:.1}\n", .{ path, m.module, m.base, m.sections.len, m.symbols.len, ours, funcs, ms(io, t0) });
+    } else if (std.mem.eql(u8, cmd, "check")) {
+        var update = false;
+        var only: ?[]const u8 = null;
+        for (args[1..]) |a| {
+            if (std.mem.eql(u8, a, "--update")) update = true else if (only == null and a.len > 0 and a[0] != '-') only = a else return fail(w, usage);
+        }
+        if (only) |n| if (targetIndex(p, n) == null) return fail(w, "dcp: no such target\n");
+        var fallen: usize = 0;
+        for (p.targets, targets) |pt, t| {
+            if (only) |n| if (!std.mem.eql(u8, n, pt.name)) continue;
+            const in = loadTarget(arena, io, pt, t, p.root, work, &msg) catch |e| return failMsg(w, e, msg);
+            const r = try compare.run(arena, io, in);
+            fallen += try guard(arena, io, w, p.root, pt, in, r, update);
+        }
+        try w.print("ms={d:.1}\n", .{ms(io, t0)});
+        if (fallen > 0) return fail(w, "");
+    } else if (std.mem.eql(u8, cmd, "diff") or std.mem.eql(u8, cmd, "try")) {
+        // [target] then the positional words; --context N, --apply N
+        var pos: std.ArrayList([]const u8) = .empty;
+        var context: ?u32 = null;
+        var apply: ?usize = null;
+        var k: usize = 1;
+        while (k < args.len) : (k += 1) {
+            const a = args[k];
+            if ((std.mem.eql(u8, a, "--context") or std.mem.eql(u8, a, "--apply")) and k + 1 < args.len) {
+                k += 1;
+                const v = std.fmt.parseInt(u32, args[k], 10) catch return fail(w, usage);
+                if (a[2] == 'c') context = v else apply = v;
+            } else if (a.len > 0 and a[0] != '-') try pos.append(arena, a) else return fail(w, usage);
+        }
+        const want: usize = if (cmd[0] == 'd') 1 else 2;
+        if (pos.items.len != want and pos.items.len != want + 1) return fail(w, usage);
+        const ti = if (pos.items.len > want) targetIndex(p, pos.items[0]) orelse return fail(w, "dcp: no such target\n") else 0;
+        const rest = pos.items[pos.items.len - want ..];
+        var in = loadTarget(arena, io, p.targets[ti], targets[ti], p.root, work, &msg) catch |e| return failMsg(w, e, msg);
+        in.keep = true;
+        const r = try compare.run(arena, io, in);
+        const i = findItem(r, rest[0]) orelse {
+            try w.print("dcp: {s}: no item of the table of {s}\n", .{ rest[0], p.targets[ti].name });
+            return fail(w, "");
+        };
+        if (cmd[0] == 'd') {
+            try diff.show(arena, w, r, i, context);
+            try w.print("ms={d:.1}\n", .{ms(io, t0)});
+        } else try tryVariants(arena, io, w, r, i, targets[ti], p.targets[ti].name, work, rest[1], apply, t0);
     } else if (std.mem.eql(u8, cmd, "status") or std.mem.eql(u8, cmd, "list") or std.mem.eql(u8, cmd, "uncovered")) {
         var o: Opts = .{};
         var k: usize = 1;
@@ -210,6 +280,194 @@ fn projectCommand(init: std.process.Init, w: *std.Io.Writer, root_arg: ?[]const 
     } else return fail(w, usage);
 }
 
+/// The item of a name (`name` or `unit:name` of the table, or its symbol) or of an original address (`0x...`: the
+/// item there, else the one holding it).
+fn findItem(r: compare.Result, key: []const u8) ?usize {
+    if (std.mem.startsWith(u8, key, "0x")) {
+        const a = std.fmt.parseInt(u32, key[2..], 16) catch return null;
+        var best: ?usize = null;
+        for (r.items, 0..) |it, k| {
+            if (it.addr == a) return k;
+            if (it.addr < a and a - it.addr < @max(it.size, 1)) best = k;
+        }
+        return best;
+    }
+    for (r.items, 0..) |it, k| if (std.mem.eql(u8, it.name, key)) return k;
+    for (r.items, 0..) |it, k| {
+        const sym = it.name[if (std.mem.indexOfScalar(u8, it.name, ':')) |c| c + 1 else 0..];
+        if (std.mem.eql(u8, sym, key)) return k;
+    }
+    return null;
+}
+
+/// `dcp try`: the variants compiled in parallel (each in its own scratch directory), one row each; with `apply` the
+/// variant written into the unit's source.
+fn tryVariants(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, r: compare.Result, i: usize, t: ninja.Target, tname: []const u8, work: []const u8, file: []const u8, apply: ?usize, t0: std.Io.Timestamp) !void {
+    const c = r.ctx.?;
+    const it = r.items[i];
+    if (!it.function or it.obj == compare.none) return failMsg(w, error.Failed, try std.fmt.allocPrint(arena, "{s}: not a function of our objects", .{it.name}));
+    const o = c.in.objects[it.obj];
+    if (o.lib != null) return failMsg(w, error.Failed, try std.fmt.allocPrint(arena, "{s}: library code ({s}:{s})", .{ it.name, o.lib.?, o.name }));
+    const u = t.unitNamed(o.unit) orelse return failMsg(w, error.Failed, try std.fmt.allocPrint(arena, "{s}: no unit {s} in the build", .{ it.name, o.unit }));
+    const sym = o.obj.symbol(it.sym).name;
+    const vs = try trial.variants(arena, try std.Io.Dir.cwd().readFileAlloc(io, file, arena, .unlimited));
+    if (vs.len == 0) return failMsg(w, error.Failed, try std.fmt.allocPrint(arena, "{s}: no variant (each starts with a line `//-- <label>`)", .{file}));
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, u.source, arena, .unlimited);
+    const name = coff.undecorate(sym);
+    const span = trial.definition(text, name) catch |e| return failMsg(w, e, try std.fmt.allocPrint(arena, "{s}: {s} of {s} by a plain scan ({s})", .{ u.file, name, if (e == error.Ambiguous) "more than one definition" else "no definition", @errorName(e) }));
+    if (apply) |n| {
+        if (n < 1 or n > vs.len) return failMsg(w, error.Failed, try std.fmt.allocPrint(arena, "--apply {d}: the file holds {d} variants", .{ n, vs.len }));
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = u.source, .data = try trial.replaced(arena, text, span, vs[n - 1].text) });
+        try w.print("applied variant {d} {s} to {s}\n", .{ n, vs[n - 1].label, u.file });
+        return;
+    }
+    try w.print("try {s} 0x{x:0>8} {s} unit={s} variants={d}  (the build's: {t} differing={d})\n", .{ tname, it.addr, it.name, o.unit, vs.len, it.state, it.diff });
+    const Job = struct {
+        arena: std.heap.ArenaAllocator,
+        text: []const u8,
+        dir: []const u8,
+        out: compiler_out = .{},
+        const compiler_out = struct { ok: bool = false, log: []const u8 = "", outcome: trial.Outcome = .{ .state = .missing }, ms: f64 = 0, err: ?anyerror = null };
+
+        fn run(j: *@This(), io_: std.Io, u_: ninja.Unit, c_: *const compare.Ctx, it_: compare.Item, sym_: []const u8) void {
+            j.go(io_, u_, c_, it_, sym_) catch |e| {
+                j.out.err = e;
+            };
+        }
+        fn go(j: *@This(), io_: std.Io, u_: ninja.Unit, c_: *const compare.Ctx, it_: compare.Item, sym_: []const u8) !void {
+            const a = j.arena.allocator();
+            const s0 = std.Io.Timestamp.now(io_, .awake);
+            const rp = try client.replayCompile(a, io_, u_, j.text, j.dir);
+            j.out.ms = ms(io_, s0);
+            j.out.ok = rp.ok;
+            j.out.log = rp.log;
+            if (!rp.ok) return;
+            const data = try std.Io.Dir.cwd().readFileAlloc(io_, rp.object, a, .unlimited);
+            const obj = try coff.Obj.parse(data);
+            j.out.outcome = try trial.judge(a, c_, it_, &obj, sym_);
+        }
+    };
+    const jobs = try arena.alloc(Job, vs.len);
+    var g: std.Io.Group = .init;
+    for (vs, jobs, 0..) |v, *j, k| {
+        j.* = .{ .arena = .init(std.heap.smp_allocator), .text = try trial.replaced(arena, text, span, v.text), .dir = try std.fmt.allocPrint(arena, "{s}/try/{s}/{d}", .{ work, tname, k + 1 }) };
+        g.async(io, Job.run, .{ j, io, u, c, it, sym });
+    }
+    try g.await(io);
+    for (vs, jobs, 1..) |v, j, k| {
+        try w.print("{d} {s}: ", .{ k, if (v.label.len > 0) v.label else "-" });
+        if (j.out.err) |e| {
+            try w.print("error {s}\n", .{@errorName(e)});
+        } else if (!j.out.ok) {
+            // the compiler's first error line
+            var first: []const u8 = "compile failed";
+            var ls = std.mem.splitScalar(u8, j.out.log, '\n');
+            while (ls.next()) |l| if (std.mem.indexOf(u8, l, "error") != null) {
+                first = std.mem.trim(u8, l, " \r");
+                break;
+            };
+            try w.print("compile failed: {s}\n", .{first});
+        } else {
+            const x = j.out.outcome;
+            try w.print("{t} differing={d} size={d}", .{ x.state, x.diff, x.size });
+            if (x.first != compare.none and x.state != .byte) try w.print(" first=+0x{x}", .{x.first});
+            if (x.grow != 0) try w.print(" grow={s}{d}", .{ if (x.grow > 0) "+" else "", x.grow });
+            try w.print("  ({d:.0} ms)\n", .{j.out.ms});
+        }
+    }
+    try w.print("ms={d:.1}\n", .{ms(io, t0)});
+}
+
+/// The status line: the image, the items byte of all, by kind, the states.
+fn summary(w: *std.Io.Writer, pt: config.Target, in: compare.Inputs, r: compare.Result) !void {
+    var n: [4][2]usize = @splat(.{ 0, 0 }); // all, functions, data, library: (byte, count)
+    var st: [4]usize = @splat(0);
+    for (r.items) |it| {
+        st[@backingInt(it.state)] += 1;
+        for ([_]usize{ 0, if (it.library) 3 else if (it.function) 1 else 2 }) |k| {
+            n[k][1] += 1;
+            if (it.state == .byte) n[k][0] += 1;
+        }
+    }
+    try w.print("{s}: image={s} byte={d}/{d} (functions {d}/{d}, data {d}/{d}, library {d}/{d}) draft={d} missing={d} unplaced={d}\n", .{
+        pt.name, if (imageEqual(pt, in)) "equal" else "differs", n[0][0], n[0][1], n[1][0], n[1][1], n[2][0], n[2][1], n[3][0], n[3][1], st[1], st[2], st[3],
+    });
+}
+
+fn imageEqual(pt: config.Target, in: compare.Inputs) bool {
+    if (pt.sha256.len == 0) return std.mem.eql(u8, in.ours.data, in.original.data);
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(in.ours.data, &sha, .{});
+    var hex: [64]u8 = undefined;
+    _ = std.fmt.bufPrint(&hex, "{x}", .{&sha}) catch unreachable;
+    return std.ascii.eqlIgnoreCase(&hex, pt.sha256);
+}
+
+/// The regression guard of a target: the status line, each item of matched/<target>.txt no longer byte (returned:
+/// their count), the byte items the list lacks; with `update` the list rewritten (the byte items now).
+pub fn guard(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, root: []const u8, pt: config.Target, in: compare.Inputs, r: compare.Result, update: bool) !usize {
+    try summary(w, pt, in, r);
+    const path = try std.fmt.allocPrint(arena, "{s}/matched/{s}.txt", .{ root, pt.name });
+    const dir = std.Io.Dir.cwd();
+    if (update) {
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(arena, "# {s}: the items byte when `dcp check --update` wrote this; `dcp check` fails when one is no longer\n", .{pt.name});
+        var n: usize = 0;
+        for (r.items) |it| if (it.state == .byte) {
+            try out.print(arena, "0x{x:0>8} {s}\n", .{ it.addr, it.name });
+            n += 1;
+        };
+        try dir.createDirPath(io, try std.fmt.allocPrint(arena, "{s}/matched", .{root}));
+        try dir.writeFile(io, .{ .sub_path = path, .data = out.items });
+        try w.print("{s}: matched/{s}.txt written: {d} byte items\n", .{ pt.name, pt.name, n });
+        return 0;
+    }
+    const text = dir.readFileAlloc(io, path, arena, .unlimited) catch |e| switch (e) {
+        error.FileNotFound => {
+            try w.print("{s}: no matched/{s}.txt (dcp check --update writes it)\n", .{ pt.name, pt.name });
+            return 0;
+        },
+        else => return e,
+    };
+    var by_name: std.StringHashMapUnmanaged(usize) = .empty;
+    for (r.items, 0..) |it, k| try by_name.put(arena, it.name, k);
+    const listed = try arena.alloc(bool, r.items.len);
+    @memset(listed, false);
+    var fallen: usize = 0;
+    var total: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const l = std.mem.trim(u8, raw[0 .. std.mem.indexOfScalar(u8, raw, '#') orelse raw.len], " \t\r");
+        if (l.len == 0) continue;
+        var f = std.mem.tokenizeAny(u8, l, " \t");
+        const addr = f.next().?;
+        const name = f.next() orelse continue;
+        total += 1;
+        const k = by_name.get(name) orelse {
+            try w.print("  fallen {s} {s}: no longer in the table\n", .{ addr, name });
+            fallen += 1;
+            continue;
+        };
+        listed[k] = true;
+        const it = r.items[k];
+        if (it.state == .byte) continue;
+        fallen += 1;
+        try w.print("  fallen 0x{x:0>8} {s}: {t}", .{ it.addr, it.name, it.state });
+        if (it.state == .draft) try w.print(" differing={d}", .{it.diff});
+        if (it.first != compare.none) try w.print(" first=+0x{x}", .{it.first});
+        if (it.grow != 0) try w.print(" grow={s}{d}", .{ if (it.grow > 0) "+" else "", it.grow });
+        try w.writeAll("\n");
+    }
+    var new: usize = 0;
+    for (r.items, listed) |it, l| if (it.state == .byte and !l) {
+        if (new < 10) try w.print("  new byte 0x{x:0>8} {s}\n", .{ it.addr, it.name });
+        new += 1;
+    };
+    if (new > 10) try w.print("  ... {d} more new byte items\n", .{new - 10});
+    try w.print("{s}: check {s}: {d} of {d} listed items fell, {d} new byte items\n", .{ pt.name, if (fallen > 0) "FAILED" else "ok", fallen, total, new });
+    return fallen;
+}
+
 const Opts = struct {
     target: ?[]const u8 = null,
     time: bool = false,
@@ -246,6 +504,7 @@ pub fn loadTarget(arena: std.mem.Allocator, io: std.Io, pt: config.Target, t: ni
         const b = u.object[if (std.mem.lastIndexOfAny(u8, u.object, "/\\")) |k| k + 1 else 0..];
         try objects.append(arena, .{ .name = b, .unit = ninja.stem(u.file), .obj = coff.Obj.parse(data) catch continue });
     }
+    try archiveMembers(arena, io, t, files[2].map orelse return files[2].err, &objects);
     return .{
         .original = try pe.Image.parse(files[0].data.?),
         .ours = try pe.Image.parse(files[1].data.?),
@@ -253,6 +512,32 @@ pub fn loadTarget(arena: std.mem.Allocator, io: std.Io, pt: config.Target, t: ni
         .table = table,
         .objects = objects.items,
     };
+}
+
+/// The archive members the map names (`LIBC:memmove.obj`) as objects, from the archives where the link finds them
+/// (lib.zig); an archive not found leaves its symbols library code of no object.
+fn archiveMembers(arena: std.mem.Allocator, io: std.Io, t: ninja.Target, m: map.Map, objects: *std.ArrayList(compare.Object)) !void {
+    var wanted: std.StringArrayHashMapUnmanaged(std.StringHashMapUnmanaged(void)) = .empty; // lib -> member names
+    for (m.symbols) |s| {
+        const l = s.lib orelse continue;
+        if (!std.ascii.endsWithIgnoreCase(s.object, ".obj")) continue;
+        const g = try wanted.getOrPut(arena, l);
+        if (!g.found_existing) g.value_ptr.* = .empty;
+        try g.value_ptr.put(arena, try std.ascii.allocLowerString(arena, s.object), {});
+    }
+    for (wanted.keys(), wanted.values()) |l, names| {
+        for (try lib.candidates(arena, l, t.inputs, t.args)) |path| {
+            const data = std.Io.Dir.cwd().readFileAlloc(io, path, std.heap.smp_allocator, .unlimited) catch continue;
+            var it = lib.members(data) catch continue;
+            var low: [256]u8 = undefined;
+            while (it.next()) |x| {
+                const b = lib.baseName(x.name);
+                if (b.len > low.len or !names.contains(std.ascii.lowerString(&low, b))) continue;
+                try objects.append(arena, .{ .name = b, .unit = ninja.stem(b), .obj = coff.Obj.parse(x.data) catch continue, .lib = l });
+            }
+            break;
+        }
+    }
 }
 
 /// A file read in a task of its own (the map parsed there too); it lives until the process ends.
@@ -291,21 +576,23 @@ fn status(w: *std.Io.Writer, pt: config.Target, in: compare.Inputs, r: compare.R
     const hn = @min(in.original.headers_size, in.original.data.len);
     const headers = in.ours.data.len >= hn and std.mem.eql(u8, in.ours.data[0..hn], in.original.data[0..hn]);
     try w.print("target={s} image={s} sha256={s} headers={s}\n", .{ pt.name, if (equal) "equal" else "differs", &hex, if (headers) "equal" else "differ" });
+    // the table's items: all, then the sources' functions and data, then the library symbols the table names
     const Row = struct { count: [4]usize = @splat(0), bytes: [4]u64 = @splat(0) };
-    var rows: [3]Row = @splat(.{}); // all, functions, data
+    var rows: [4]Row = @splat(.{});
     for (r.items) |it| {
         const s = @backingInt(it.state);
         // a missing or unplaced item: the original's room (up to its next item)
         const n: u64 = if (it.state == .byte or it.state == .draft) it.size else it.room;
-        for ([_]usize{ 0, if (it.function) 1 else 2 }) |k| {
+        for ([_]usize{ 0, if (it.library) 3 else if (it.function) 1 else 2 }) |k| {
             rows[k].count[s] += 1;
             rows[k].bytes[s] += n;
         }
     }
-    for (rows, [_][]const u8{ "items", "functions", "data" }) |row, name| {
+    for (rows, [_][]const u8{ "items", "functions", "data", "library" }) |row, name| {
         try w.print("{s:<9} count={d} byte={d} draft={d} missing={d} unplaced={d}\n", .{ name, row.count[0] + row.count[1] + row.count[2] + row.count[3], row.count[0], row.count[1], row.count[2], row.count[3] });
         try w.print("{s:<9} bytes={d} byte={d} draft={d} missing={d} unplaced={d}\n", .{ name, row.bytes[0] + row.bytes[1] + row.bytes[2] + row.bytes[3], row.bytes[0], row.bytes[1], row.bytes[2], row.bytes[3] });
     }
+    // library code no entry names: compared at its own address
     var lb: u64 = 0;
     var ld: u64 = 0;
     var ln: usize = 0;
@@ -314,7 +601,7 @@ fn status(w: *std.Io.Writer, pt: config.Target, in: compare.Inputs, r: compare.R
         ld += l.diff;
         if (l.diff > 0) ln += 1;
     }
-    try w.print("library   count={d} bytes={d} differ={d} differing={d}\n", .{ r.libs.len, lb, ln, ld });
+    try w.print("libcode   count={d} bytes={d} differ={d} differing={d}\n", .{ r.libs.len, lb, ln, ld });
     for (r.sections) |s| {
         try w.print("section {s:<8} va=0x{x:0>8} size={d}", .{ s.name, s.va, s.size });
         for (s.bytes, 0..) |n, k| try w.print(" {s}={d}", .{ @tagName(@as(compare.Kind, @fromBackingInt(@intCast(k)))), n });
@@ -457,5 +744,8 @@ test {
     _ = map;
     _ = addrs;
     _ = compare;
+    _ = lib;
+    _ = diff;
+    _ = trial;
     _ = @import("xcheck.zig");
 }

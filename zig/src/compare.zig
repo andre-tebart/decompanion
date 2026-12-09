@@ -21,8 +21,8 @@
 //! - no item outgrows its room in the original (up to its next item or library symbol); a function's original ends
 //!   where ours does: the bytes after ours up to the function alignment are fill (a contribution may start there,
 //!   unnamed library data for one: the uncovered ranges show what follows).
-//! Else it is `draft`: the bytes not shown equal (each such field counts its width), the first of them, the size
-//! difference. `missing`: no symbol of our link; `unplaced`: in our link, not placed by the rules above.
+//! Else it is `draft`: the bytes not shown equal (a wrong field: the bytes in which the value it must hold differs
+//! from the original's; all of them when that value is unknown), the first of them, the size difference. `missing`: no symbol of our link; `unplaced`: in our link, not placed by the rules above.
 //!
 //! Library code (a map symbol of an archive member, `LIBC:memmove.obj`, an import's `kernel32:KERNEL32.dll`) is not
 //! in the tables: assumed at the original's address, compared there byte for byte up to the next symbol of the map.
@@ -44,11 +44,13 @@ pub const none = std.math.maxInt(u32);
 /// The parallel tasks of a phase (each a run of objects or items).
 const tasks = 24;
 
-/// VC6's: CL aligns its functions to it, LINK its COMDAT contributions.
+/// VC6's: CL aligns its functions to it, LINK its COMDAT contributions (an object section's own alignment rules
+/// where it has one: MASM's code is 4-aligned).
 const function_alignment = 16;
 
-/// One of our objects: the map's name for it (the file's name, `bio.c.obj`), its unit (the source's stem).
-pub const Object = struct { name: []const u8, unit: []const u8, obj: coff.Obj };
+/// One of our objects or a member of a library archive the link used: the map's name for it (the file's name,
+/// `bio.c.obj`, `memmove.obj`), its unit (the name's stem), the archive (the map's `LIBC` of `LIBC:memmove.obj`).
+pub const Object = struct { name: []const u8, unit: []const u8, obj: coff.Obj, lib: ?[]const u8 = null };
 
 pub const Inputs = struct {
     original: pe.Image,
@@ -56,6 +58,7 @@ pub const Inputs = struct {
     map: map.Map,
     table: []const addrs.Entry,
     objects: []const Object,
+    keep: bool = false, // keep the context for `detail` and the trials (trial.zig): Result.ctx
 };
 
 pub const State = enum { byte, draft, missing, unplaced };
@@ -96,6 +99,7 @@ pub const Result = struct {
     libs: []Lib,
     sections: []Section,
     gaps: []Gap, // in address order; `item`, `library`, `literal` never
+    ctx: ?*const Ctx = null, // with Inputs.keep
 };
 
 pub const directory_names = [16][]const u8{ "export", "import", "resource", "exception", "security", "basereloc", "debug", "copyright", "globalptr", "tls", "loadconfig", "boundimport", "iat", "delayimport", "com", "reserved" };
@@ -115,6 +119,7 @@ const Prep = struct {
     pairs: std.ArrayList([2]u32) = .empty, // (map symbol, symbol index): our symbols the map lists
     commons: std.ArrayList(coff.Symbol) = .empty,
     statics: std.ArrayList(u32) = .empty, // the named static symbols (no `$` label)
+    absolutes: std.ArrayList(coff.Symbol) = .empty, // the external absolute symbols (`__except_list`)
     err: ?anyerror = null,
 };
 
@@ -129,11 +134,12 @@ const Worker = struct {
     err: ?anyerror = null,
 };
 
-const Ctx = struct {
+pub const Ctx = struct {
     in: Inputs,
     items: []Item,
     kind: []MapKind, // per map symbol
     first: std.StringHashMapUnmanaged(u32) = .empty, // decorated name -> its first map symbol
+    absolutes: std.StringHashMapUnmanaged(u32) = .empty, // the objects' external absolute symbols, their values
     next: []u32, // the next map symbol of the same name
     msym: [][2]u32, // per map symbol of ours: its object and symbol index (none: not found)
     item_of_map: []u32,
@@ -142,6 +148,8 @@ const Ctx = struct {
     spans: []Span = &.{}, // placed items by our address
     by_sec: []SecKey = &.{}, // placed items of an object section, by object, section, offset
     libs: []Lib = &.{},
+    our_imports: std.AutoHashMapUnmanaged(u32, pe.Import) = .empty, // by address table slot
+    orig_imports: std.AutoHashMapUnmanaged(u32, pe.Import) = .empty,
     orig_sites: []u32 = &.{}, // the original's base relocations (sorted), empty without
     our_sites: []u32 = &.{},
 };
@@ -160,11 +168,11 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
     @memset(c.msym, .{ none, 0 });
     @memset(c.item_of_map, none);
     for (c.preps) |*p| p.* = .{ .arena = .init(std.heap.smp_allocator) };
-    defer for (c.preps) |*p| p.arena.deinit();
+    defer if (!in.keep) for (c.preps) |*p| p.arena.deinit();
 
     // the map's symbols: whose, by name (each name's symbols chained in the map's order)
     var by_obj: std.StringHashMapUnmanaged(void) = .empty;
-    for (in.objects) |o| try by_obj.put(arena, o.name, {});
+    for (in.objects) |o| if (o.lib == null) try by_obj.put(arena, o.name, {});
     try c.first.ensureTotalCapacity(arena, @intCast(m.symbols.len));
     var mi = m.symbols.len;
     while (mi > 0) {
@@ -205,14 +213,17 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
     for (c.preps) |p| if (p.err) |e| return e;
 
     // the objects' findings: their symbols in the map, commons' sizes, the static data the table names
-    var commons: std.StringHashMapUnmanaged(u32) = .empty;
+    var commons: std.StringHashMapUnmanaged(struct { size: u32, ours: bool }) = .empty; // the largest; one of ours
     for (c.preps, in.objects, 0..) |p, o, k| {
         for (p.pairs.items) |x| if (c.msym[x[0]][0] == none) {
             c.msym[x[0]] = .{ @intCast(k), x[1] };
         };
+        for (p.absolutes.items) |s| try c.absolutes.put(arena, s.name, s.value);
         for (p.commons.items) |s| {
             const g = try commons.getOrPut(arena, s.name);
-            g.value_ptr.* = if (g.found_existing) @max(g.value_ptr.*, s.value) else s.value;
+            if (!g.found_existing) g.value_ptr.* = .{ .size = 0, .ours = false };
+            g.value_ptr.size = @max(g.value_ptr.size, s.value);
+            g.value_ptr.ours = g.value_ptr.ours or o.lib == null;
         }
         if (want.count() > 0) for (p.statics.items) |index| {
             const s = o.obj.symbol(index);
@@ -241,10 +252,26 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
                 it.sym = ms[1];
             },
             .common => {
-                it.size = commons.get(s.name) orelse continue;
+                const x = commons.get(s.name) orelse continue;
+                it.size = x.size;
+                it.library = !x.ours; // only library members define it
                 it.placed = true;
             },
-            .library, .absolute => {},
+            .library => {
+                // a symbol of an archive member: placed and compared as ours; an alias the member does not define
+                // (OLDNAMES' `_stricmp` for `__stricmp`) through a symbol of the same member at its address
+                var ms = c.msym[k];
+                var same = m.at(s.va);
+                while (ms[0] == none) {
+                    const x = same.next() orelse break;
+                    if (std.mem.eql(u8, x.object, s.object)) ms = c.msym[same.k - 1];
+                }
+                if (ms[0] != none) {
+                    it.obj = ms[0];
+                    it.sym = ms[1];
+                }
+            },
+            .absolute => {},
         }
     }
     for (c.items, 0..) |*it, i| {
@@ -272,11 +299,16 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
     std.mem.sortUnstable(u32, starts.items, {}, std.sort.asc(u32));
     var libs: std.ArrayList(Lib) = .empty;
     for (m.symbols, c.kind, c.item_of_map) |s, k, i| {
-        if (k != .library) continue;
+        // a common no object of ours or archive member we read defines (its member holds nothing else of the
+        // link): a library's, up to the next symbol
+        const lone_common = k == .common and i != none and !c.items[i].placed;
+        if (k != .library and !lone_common) continue;
         const size = libSize(&c, starts.items, s);
         if (i != none) {
+            if (c.items[i].obj != none) continue;
             c.items[i].size = size;
             c.items[i].placed = true;
+            c.items[i].library = true;
             continue;
         }
         try libs.append(arena, .{ .va = s.va, .size = size, .name = s.name, .object = s.object });
@@ -314,6 +346,12 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
     c.spans = spans.items;
     c.by_sec = by_sec.items;
 
+    // the imports by slot
+    for ([_]*std.AutoHashMapUnmanaged(u32, pe.Import){ &c.our_imports, &c.orig_imports }, [_]*const pe.Image{ &in.ours, &in.original }) |h, img| {
+        var it = img.imports();
+        while (it.next()) |x| try h.put(arena, x.slot, x);
+    }
+
     // the base relocations, when the original has them
     if (in.original.directory(pe.dir.basereloc) != null) {
         c.orig_sites = try sites(arena, in.original);
@@ -350,7 +388,13 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
         l.diff = d.n;
     }
     const cov = try coverage(&c, arena, literals.items);
-    return .{ .items = c.items, .libs = c.libs, .sections = cov.sections, .gaps = cov.gaps };
+    var r: Result = .{ .items = c.items, .libs = c.libs, .sections = cov.sections, .gaps = cov.gaps };
+    if (in.keep) {
+        const kept = try arena.create(Ctx);
+        kept.* = c;
+        r.ctx = kept;
+    }
+    return r;
 }
 
 // ------------------------------------------------------------------------------------------------ an object
@@ -378,12 +422,17 @@ fn prepareObject(c: *const Ctx, k: usize, p: *Prep) !void {
             try p.commons.append(a, s);
             continue;
         }
+        if (s.secnum == -1 and s.external()) try p.absolutes.append(a, s);
         if (s.secnum <= 0 or !s.named()) continue;
         if (s.cls == coff.sym_class.static and s.name.len > 0 and s.name[0] != '$') try p.statics.append(a, s.index);
         var j = c.first.get(s.name) orelse none;
         while (j != none) : (j = c.next[j]) {
             const ms = c.in.map.symbols[j];
-            if (c.kind[j] != .ours or !std.mem.eql(u8, ms.object, o.name)) continue;
+            const mine = if (o.lib) |l|
+                c.kind[j] == .library and ms.lib != null and std.ascii.eqlIgnoreCase(ms.lib.?, l) and std.ascii.eqlIgnoreCase(ms.object, o.name)
+            else
+                c.kind[j] == .ours and std.mem.eql(u8, ms.object, o.name);
+            if (!mine) continue;
             try p.pairs.append(a, .{ j, s.index });
             const sec: u16 = @intCast(s.secnum);
             if (p.bases[sec] == none) p.bases[sec] = ms.va -% s.value;
@@ -453,7 +502,7 @@ fn compareItem(c: *const Ctx, w: *Worker, it: *Item, self: u32) !void {
     const n = it.size;
     var d: Diffs = .{};
     if (it.obj == none) {
-        try rawDiff(c, a, it.ours, it.addr, n, &d);
+        try linkerMade(c, a, it, &d);
     } else {
         try compareRange(c, w, it.obj, it.sec, it.off, n, it.ours, it.addr, self, 0, &d);
         // a DLL's base relocations: where the original has them (a field already differing counts once)
@@ -477,12 +526,13 @@ fn compareItem(c: *const Ctx, w: *Worker, it: *Item, self: u32) !void {
     }
     it.diff = d.n;
     it.first = d.first;
-    // the size: no item outgrows its room; a function's original ends where ours does (fill up to the function
-    // alignment: another contribution may start there)
+    // the size: no item outgrows its room; a function's original ends where ours does (fill up to the alignment of
+    // its contribution: another one may start there)
     if (n > it.room) {
         it.grow = @as(i64, n) - it.room;
     } else if (it.function and n < it.room) {
-        const end = @min(it.room, std.mem.alignForward(u32, it.addr + n, function_alignment) - it.addr);
+        const al = if (it.obj == none) function_alignment else alignment(c.in.objects[it.obj].obj.section(it.sec).chars);
+        const end = @min(it.room, std.mem.alignForward(u32, it.addr + n, al) - it.addr);
         const tail = try view(a, &c.in.original, it.addr + n, end - n);
         if (tail) |x| if (!isFill(x)) {
             var e = x.len;
@@ -494,15 +544,52 @@ fn compareItem(c: *const Ctx, w: *Worker, it: *Item, self: u32) !void {
     it.state = if (it.diff == 0 and it.grow == 0) .byte else .draft;
 }
 
-/// The differences of a range: the bytes not shown equal, the first of them, the relocated fields among them.
+/// An item of no object (a common, library code of no archive member, what LINK makes for an import): byte for
+/// byte, but an import's address table slot (`__imp__Sleep@4`) is equal when both name the same import, and its
+/// thunk (`_Sleep@4`: `jmp dword ptr [slot]`) when its slot translates to the original's.
+fn linkerMade(c: *const Ctx, a: std.mem.Allocator, it: *const Item, d: *Diffs) !void {
+    if (it.library and it.size == 4) if (c.our_imports.get(it.ours)) |x| {
+        const y = c.orig_imports.get(it.addr) orelse return d.add(0, 4);
+        const same = std.ascii.eqlIgnoreCase(x.dll, y.dll) and x.ordinal == y.ordinal and x.hint == y.hint and
+            (x.name == null) == (y.name == null) and (x.name == null or std.mem.eql(u8, x.name.?, y.name.?));
+        if (!same) d.add(0, 4);
+        return;
+    };
+    if (it.library and it.function and it.size >= 6) if (c.in.ours.bytes(it.ours, 6)) |x| if (std.mem.startsWith(u8, x, "\xff\x25")) {
+        const slot = std.mem.readInt(u32, x[2..6], .little);
+        if (c.our_imports.contains(slot)) {
+            const y = (try view(a, &c.in.original, it.addr, 6)) orelse return d.add(0, 6);
+            for (0..2) |k| if (x[k] != y[k]) d.add(@intCast(k), 1);
+            const e = if (itemAt(c, slot)) |i| translate(c, i, slot) else slot;
+            const n = differing(std.mem.readInt(u32, y[2..6], .little), e);
+            if (n > 0) d.add(2, n);
+            var rest: Diffs = .{};
+            try rawDiff(c, a, it.ours + 6, it.addr + 6, it.size - 6, &rest);
+            if (rest.n > 0) d.add(rest.first + 6, rest.n);
+            return;
+        }
+    };
+    try rawDiff(c, a, it.ours, it.addr, it.size, d);
+}
+
+/// The differences of a range: the bytes not shown equal, the first of them, the relocated fields among them; for
+/// `detail` the differing bytes marked and the relocated fields named.
 const Diffs = struct {
     n: u32 = 0,
     first: u32 = none,
     fields: std.ArrayList(u32) = .empty,
+    mask: ?[]bool = null,
+    named: ?*std.ArrayList(Field) = null,
 
     fn add(d: *Diffs, k: u32, n: u32) void {
         d.n += n;
         d.first = @min(d.first, k);
+        d.mark(k, @max(n, 1));
+    }
+
+    fn mark(d: *Diffs, k: u32, n: u32) void {
+        const m = d.mask orelse return;
+        for (k..@min(k + n, m.len)) |j| m[j] = true;
     }
 };
 
@@ -555,19 +642,113 @@ fn compareRange(c: *const Ctx, w: *Worker, k_obj: u32, sec_n: u16, off: u32, n: 
             coff.rel.dir32nb => .{ v +% c.in.ours.base, u +% c.in.original.base },
             else => continue, // SECTION / SECREL: debug information
         };
-        const ok = switch (try expect(c, w, k_obj, r, t, self)) {
-            .addr => |e| e == target,
-            .unnamed => |un| depth < 4 and try unnamed(c, w, un, t, target, depth + 1),
-            .none => false,
+        // a wrong field counts the bytes in which the value it must hold differs from the original's (unknown: all)
+        const n_diff: u32 = switch (try expect(c, w, k_obj, r, t, self)) {
+            .addr => |e| differing(u, u +% (e -% target)),
+            .unnamed => |un| if (depth < 4 and try unnamed(c, w, un, t, target, depth + 1)) 0 else r.width(),
+            .none => r.width(),
         };
-        if (!ok) {
-            d.add(k, r.width());
+        if (n_diff > 0) {
+            d.add(k, n_diff);
+            d.mark(k, r.width());
             try d.fields.append(a, k);
+        }
+        if (d.named) |l| {
+            // the names: what the original's field refers to; ours the same when equal, else what ours must be
+            const theirs = try origName(c, a, target);
+            const mine = if (n_diff == 0) theirs else switch (try expect(c, w, k_obj, r, t, self)) {
+                .addr => |e| try origName(c, a, e),
+                else => try ourName(c, a, t),
+            };
+            try l.append(a, .{ .off = k, .width = r.width(), .equal = n_diff == 0, .ours = mine, .orig = theirs, .ours_value = t, .orig_value = target });
         }
     }
 }
 
-const Unnamed = struct { obj: u32, sec: u16, off: u32, len: u32 };
+/// A relocated field of an item (`detail`): what it refers to on each side, by name.
+pub const Field = struct { off: u32, width: u8, equal: bool, ours: []const u8, orig: []const u8, ours_value: u32, orig_value: u32 };
+
+/// An item's bytes on both sides, the differing ones marked (a field: all its bytes), its relocated fields named
+/// (an item of no object: none).
+pub const Detail = struct { ours: []const u8, orig: []const u8, differs: []bool, fields: []const Field };
+
+/// The comparison of item i again, in detail (the result of a run with Inputs.keep).
+pub fn detail(r: Result, arena: std.mem.Allocator, i: usize) !Detail {
+    const c = r.ctx.?;
+    const it = c.items[i];
+    var w: Worker = .{ .arena = .init(arena), .lo = 0, .hi = 0 };
+    w.res = try arena.alloc(?[]Res, c.in.objects.len);
+    @memset(w.res, null);
+    const n = it.size;
+    var named: std.ArrayList(Field) = .empty;
+    var d: Diffs = .{ .mask = try arena.alloc(bool, n), .named = &named };
+    @memset(d.mask.?, false);
+    if (it.obj == none) try linkerMade(c, arena, &it, &d) else try compareRange(c, &w, it.obj, it.sec, it.off, n, it.ours, it.addr, @intCast(i), 0, &d);
+    const x = try arena.alloc(u8, n);
+    const y = try arena.alloc(u8, n);
+    c.in.ours.read(it.ours, x);
+    c.in.original.read(it.addr, y);
+    return .{ .ours = x, .orig = y, .differs = d.mask.?, .fields = named.items };
+}
+
+/// An address of the original by name: an import's address table slot, an item or library code holding it
+/// (`name`, `name+0x10`), a string (`"text"`), else after an item (`name+0x2c`: unnamed data) or `0x...`.
+pub fn origName(c: *const Ctx, a: std.mem.Allocator, v: u32) ![]const u8 {
+    if (c.orig_imports.get(v)) |x| return importName(a, x);
+    var lo: usize = 0;
+    var hi: usize = c.items.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (c.items[mid].addr <= v) lo = mid + 1 else hi = mid;
+    }
+    const prev: ?*const Item = if (lo > 0) &c.items[lo - 1] else null;
+    if (prev) |p| if (v - p.addr < @max(p.size, 1)) return plus(a, p.name, v - p.addr);
+    const l = firstLibAfter(c.libs, v);
+    if (l > 0 and v - c.libs[l - 1].va < c.libs[l - 1].size) return plus(a, coff.undecorate(c.libs[l - 1].name), v - c.libs[l - 1].va);
+    if (try stringAt(a, &c.in.original, v)) |s| return s;
+    if (prev) |p| if (c.in.original.sectionOf(v)) |s| if (s.va <= p.addr) return plus(a, p.name, v - p.addr);
+    return std.fmt.allocPrint(a, "0x{x}", .{v});
+}
+
+/// An address of our image by name: an import's slot, a placed item or library code holding it, a string.
+pub fn ourName(c: *const Ctx, a: std.mem.Allocator, v: u32) ![]const u8 {
+    if (c.our_imports.get(v)) |x| return importName(a, x);
+    if (itemAt(c, v)) |i| return plus(a, c.items[i].name, v - c.items[i].ours);
+    const l = firstLibAfter(c.libs, v);
+    if (l > 0 and v - c.libs[l - 1].va < c.libs[l - 1].size) return plus(a, coff.undecorate(c.libs[l - 1].name), v - c.libs[l - 1].va);
+    if (try stringAt(a, &c.in.ours, v)) |s| return s;
+    return std.fmt.allocPrint(a, "0x{x}", .{v});
+}
+
+fn importName(a: std.mem.Allocator, x: pe.Import) ![]const u8 {
+    if (x.name) |n| return std.fmt.allocPrint(a, "imp:{s}", .{n});
+    return std.fmt.allocPrint(a, "imp:{s}#{d}", .{ x.dll, x.ordinal });
+}
+
+fn plus(a: std.mem.Allocator, name: []const u8, d: u32) ![]const u8 {
+    return if (d == 0) name else std.fmt.allocPrint(a, "{s}+0x{x}", .{ name, d });
+}
+
+/// A C string at va (printable, 1..64 bytes, NUL-terminated) quoted, `\r`, `\n`, `\t` escaped.
+fn stringAt(a: std.mem.Allocator, img: *const pe.Image, va: u32) !?[]const u8 {
+    const b = img.fileBytes(va) orelse return null;
+    const e = std.mem.indexOfScalar(u8, b[0..@min(b.len, 65)], 0) orelse return null;
+    if (e == 0) return null;
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(a, '"');
+    for (b[0..e]) |ch| switch (ch) {
+        '\r' => try out.appendSlice(a, "\\r"),
+        '\n' => try out.appendSlice(a, "\\n"),
+        '\t' => try out.appendSlice(a, "\\t"),
+        '"' => try out.appendSlice(a, "\\\""),
+        0x20...0x21, 0x23...0x7e => try out.append(a, ch),
+        else => return null,
+    };
+    try out.append(a, '"');
+    return out.items;
+}
+
+const Unnamed = struct { obj: u32, sec: u16, off: u32, len: u32, at: u32 = 0 }; // the field points `at` bytes into it
 const Expect = union(enum) { addr: u32, unnamed: Unnamed, none };
 
 /// The original's address a relocation against `r.symbol` of object `k` must refer to, ours referring to `t` (from
@@ -593,6 +774,11 @@ fn expect(c: *const Ctx, w: *Worker, k: u32, r: coff.Reloc, t: u32, self: u32) !
     if (preceding(c, os.obj, os.sec, off)) |i| return .{ .addr = c.items[i].addr +% (off - c.items[i].off) };
     // unnamed: up to the next symbol of its section
     const sec = c.in.objects[os.obj].obj.section(os.sec);
+    if (off == sec.size and off > 0) {
+        // one past the section's last datum (a table's end): that datum, ending where the field points
+        const start = c.preps[os.obj].marks.before(os.sec, off);
+        return .{ .unnamed = .{ .obj = os.obj, .sec = os.sec, .off = start, .len = off - start, .at = off - start } };
+    }
     if (off >= sec.size) return .none;
     return .{ .unnamed = .{ .obj = os.obj, .sec = os.sec, .off = off, .len = c.preps[os.obj].marks.dataEnd(os.sec, sec.size, off) - off } };
 }
@@ -612,11 +798,13 @@ fn resolve(c: *const Ctx, w: *Worker, k: u32, index: u32) !Res {
     // a symbol of this object, unless an external one of a section the link dropped (another object's COMDAT won)
     if (s.secnum > 0 and (!s.external() or c.preps[k].bases[@intCast(s.secnum)] != none)) {
         r = .{ .section = .{ .obj = k, .sec = @intCast(s.secnum) } };
+    } else if (s.secnum == -1 or c.absolutes.contains(s.name)) {
+        r = .library; // an absolute symbol: its value
     } else if (c.first.get(s.name)) |j| {
         const i = c.item_of_map[j];
         if (i != none and c.items[i].placed) {
             r = .{ .item = i };
-        } else if (c.kind[j] == .library) {
+        } else if (c.kind[j] != .ours) { // no entry (library code, a common, an absolute symbol): at its own address
             r = .library;
         } else if (c.msym[j][0] != none) {
             const o = c.msym[j][0];
@@ -661,16 +849,31 @@ fn secKey(obj: u32, sec: u16, off: u32) u64 {
     return (@as(u64, obj) << 48) | (@as(u64, sec) << 32) | off;
 }
 
+/// The bytes in which the original's field value `u` and the expected one differ. (The field holds the address less
+/// a constant per relocation type: the expected value is the original's plus the expected address less its target.)
+fn differing(u: u32, expected: u32) u32 {
+    const x = u ^ expected;
+    var n: u32 = 0;
+    for (0..4) |k| n += @intFromBool((x >> @intCast(8 * k)) & 0xff != 0);
+    return n;
+}
+
 /// Unnamed data of ours at `t` against the original's at `target`: when equal, its bytes are covered.
 fn unnamed(c: *const Ctx, w: *Worker, u: Unnamed, t: u32, target: u32, depth: u8) error{OutOfMemory}!bool {
-    const key = (@as(u64, t) << 32) | target;
+    const key = (@as(u64, t -% u.at) << 32) | (target -% u.at);
     if (w.verified.get(key)) |ok| return ok;
     var d: Diffs = .{};
-    try compareRange(c, w, u.obj, u.sec, u.off, u.len, t, target, none, depth, &d);
+    try compareRange(c, w, u.obj, u.sec, u.off, u.len, t -% u.at, target -% u.at, none, depth, &d);
     const a = w.arena.allocator();
-    if (d.n == 0) try w.literals.append(a, .{ .lo = target, .hi = target +| u.len, .kind = .literal });
+    if (d.n == 0) try w.literals.append(a, .{ .lo = target -% u.at, .hi = (target -% u.at) +| u.len, .kind = .literal });
     try w.verified.put(a, key, d.n == 0);
     return d.n == 0;
+}
+
+/// An object section's alignment (IMAGE_SCN_ALIGN_*; none given: 16).
+pub fn alignment(chars: u32) u32 {
+    const k = (chars >> 20) & 0xf;
+    return if (k == 0) 16 else @as(u32, 1) << @intCast(k - 1);
 }
 
 /// VC6's fill between functions: int3 and nop runs, and CL's two- and three-byte alignment forms.
@@ -1005,8 +1208,10 @@ test "items: draft by a byte, a reference, a literal, a base relocation, the siz
     const ours = tst.ours();
     const cases = [_]struct { off: usize, v: u32, len: u8, item: usize, diff: u32, first: u32 }{
         .{ .off = 0x40a, .v = 0xc2, .len = 1, .item = 0, .diff = 1, .first = 10 }, // f's ret
-        .{ .off = 0x401, .v = 0x1000_2184, .len = 4, .item = 0, .diff = 4, .first = 1 }, // f reads st, not x
-        .{ .off = 0x406, .v = 7, .len = 4, .item = 0, .diff = 4, .first = 6 }, // f calls g+1
+        .{ .off = 0x401, .v = 0x1000_2184, .len = 4, .item = 0, .diff = 1, .first = 1 }, // f reads st, not x
+        .{ .off = 0x406, .v = 7, .len = 4, .item = 0, .diff = 1, .first = 6 }, // f calls g+1
+        .{ .off = 0x406, .v = 0xff06, .len = 4, .item = 0, .diff = 1, .first = 6 }, // f calls g+0xff00
+        .{ .off = 0x401, .v = 0x1000_2080, .len = 4, .item = 0, .diff = 1, .first = 1 }, // f reads x-0x100
         .{ .off = 0x7a1, .v = 'o', .len = 1, .item = 1, .diff = 4, .first = 1 }, // the literal says "ho"
         .{ .off = 0x784, .v = 6, .len = 1, .item = 3, .diff = 1, .first = 0 }, // st's initializer
         .{ .off = 0x420, .v = 0x56, .len = 1, .item = none, .diff = 1, .first = 0 }, // memcpy
