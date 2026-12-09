@@ -62,14 +62,27 @@ pub const SymbolsAt = struct {
 /// Our objects' symbols by their undecorated names (an address table's names, addrs.zig).
 pub const Names = struct {
     m: Map,
-    first: std.StringHashMapUnmanaged(u32) = .empty, // the first symbol of a name, one of ours before a library's
+    first: std.StringHashMapUnmanaged(Chain) = .empty,
+    next: []u32, // per symbol: the next one of the same undecorated name, in the map's order (none: the last)
+
+    /// The symbols of a name: the first one (one of ours before a library's) and the chain in the map's order.
+    const Chain = struct { pick: u32, head: u32, tail: u32 };
+    const none = std.math.maxInt(u32);
 
     pub fn init(arena: std.mem.Allocator, m: Map) !Names {
-        var n: Names = .{ .m = m };
+        var n: Names = .{ .m = m, .next = try arena.alloc(u32, m.symbols.len) };
+        @memset(n.next, none);
         try n.first.ensureTotalCapacity(arena, @intCast(m.symbols.len));
-        for (m.symbols, 0..) |s, k| {
+        for (m.symbols, 0..) |s, i| {
+            const k: u32 = @intCast(i);
             const g = n.first.getOrPutAssumeCapacity(undecorate(s.name));
-            if (!g.found_existing or (s.ours() and !m.symbols[g.value_ptr.*].ours())) g.value_ptr.* = @intCast(k);
+            if (!g.found_existing) {
+                g.value_ptr.* = .{ .pick = k, .head = k, .tail = k };
+                continue;
+            }
+            n.next[g.value_ptr.tail] = k;
+            g.value_ptr.tail = k;
+            if (s.ours() and !m.symbols[g.value_ptr.pick].ours()) g.value_ptr.pick = k;
         }
         return n;
     }
@@ -82,10 +95,13 @@ pub const Names = struct {
 
     /// `get`'s symbol as its index in the map's symbols.
     pub fn index(n: Names, name: []const u8, unit: ?[]const u8) ?u32 {
-        const k = n.first.get(name) orelse return null;
-        const u = unit orelse return k;
-        for (n.m.symbols, 0..) |s, j| if (std.mem.eql(u8, undecorate(s.name), name) and
-            s.object.len > u.len and std.mem.startsWith(u8, s.object, u) and s.object[u.len] == '.') return @intCast(j);
+        const c = n.first.get(name) orelse return null;
+        const u = unit orelse return c.pick;
+        var j = c.head;
+        while (j != none) : (j = n.next[j]) {
+            const o = n.m.symbols[j].object;
+            if (o.len > u.len and std.mem.startsWith(u8, o, u) and o[u.len] == '.') return j;
+        }
         return null;
     }
 };

@@ -58,8 +58,29 @@ pub const Inputs = struct {
     map: map.Map,
     table: []const addrs.Entry,
     objects: []const Object,
-    keep: bool = false, // keep the context for `detail` and the trials (trial.zig): Result.ctx
+    keep: bool = false, // keep the context for `detail`, `one` and the trials (trial.zig): Result.ctx
+    items: bool = true, // compare every item (else none: `one` compares one)
+    summary: bool = true, // library code compared, the coverage (Result.sections, Result.gaps)
+    index: ?Index = null, // the map's (`indexMap`), when made already
+    names: ?map.Names = null, // the map's, when made already
+    archives: []const []const u8 = &.{}, // the archives the members of `objects` come from (the result cache's)
 };
+
+/// The map's symbols by decorated name: the first of each, the next one of the same name (none: the last).
+pub const Index = struct { first: std.StringHashMapUnmanaged(u32), next: []u32 };
+
+pub fn indexMap(arena: std.mem.Allocator, m: map.Map) !Index {
+    var x: Index = .{ .first = .empty, .next = try arena.alloc(u32, m.symbols.len) };
+    try x.first.ensureTotalCapacity(arena, @intCast(m.symbols.len));
+    var k = m.symbols.len;
+    while (k > 0) {
+        k -= 1;
+        const g = x.first.getOrPutAssumeCapacity(m.symbols[k].name);
+        x.next[k] = if (g.found_existing) g.value_ptr.* else none;
+        g.value_ptr.* = @intCast(k);
+    }
+    return x;
+}
 
 pub const State = enum { byte, draft, missing, unplaced };
 
@@ -138,9 +159,9 @@ pub const Ctx = struct {
     in: Inputs,
     items: []Item,
     kind: []MapKind, // per map symbol
-    first: std.StringHashMapUnmanaged(u32) = .empty, // decorated name -> its first map symbol
+    first: std.StringHashMapUnmanaged(u32), // decorated name -> its first map symbol (Index)
     absolutes: std.StringHashMapUnmanaged(u32) = .empty, // the objects' external absolute symbols, their values
-    next: []u32, // the next map symbol of the same name
+    next: []const u32, // the next map symbol of the same name
     msym: [][2]u32, // per map symbol of ours: its object and symbol index (none: not found)
     item_of_map: []u32,
     sym_item: std.AutoHashMapUnmanaged(u64, u32) = .empty, // (object << 32 | symbol index) -> placed item
@@ -156,11 +177,13 @@ pub const Ctx = struct {
 
 pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
     const m = in.map;
+    const ix = in.index orelse try indexMap(arena, m);
     var c: Ctx = .{
+        .first = ix.first,
+        .next = ix.next,
         .in = in,
         .items = try arena.alloc(Item, in.table.len),
         .kind = try arena.alloc(MapKind, m.symbols.len),
-        .next = try arena.alloc(u32, m.symbols.len),
         .msym = try arena.alloc([2]u32, m.symbols.len),
         .item_of_map = try arena.alloc(u32, m.symbols.len),
         .preps = try arena.alloc(Prep, in.objects.len),
@@ -170,25 +193,16 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
     for (c.preps) |*p| p.* = .{ .arena = .init(std.heap.smp_allocator) };
     defer if (!in.keep) for (c.preps) |*p| p.arena.deinit();
 
-    // the map's symbols: whose, by name (each name's symbols chained in the map's order)
+    // the map's symbols: whose
     var by_obj: std.StringHashMapUnmanaged(void) = .empty;
     for (in.objects) |o| if (o.lib == null) try by_obj.put(arena, o.name, {});
-    try c.first.ensureTotalCapacity(arena, @intCast(m.symbols.len));
-    var mi = m.symbols.len;
-    while (mi > 0) {
-        mi -= 1;
-        const s = m.symbols[mi];
-        c.kind[mi] = if (s.section == 0) .absolute else if (std.mem.eql(u8, s.object, "<common>")) .common else if (by_obj.contains(s.object)) .ours else .library;
-        const g = c.first.getOrPutAssumeCapacity(s.name);
-        c.next[mi] = if (g.found_existing) g.value_ptr.* else none;
-        g.value_ptr.* = @intCast(mi);
-    }
+    for (m.symbols, c.kind) |s, *k| k.* = if (s.section == 0) .absolute else if (std.mem.eql(u8, s.object, "<common>")) .common else if (by_obj.contains(s.object)) .ours else .library;
 
     // the objects, in parallel; meanwhile the table's names: a map symbol, else a static of an object
     var group: std.Io.Group = .init;
     const nprep = @min(c.preps.len, tasks);
     for (0..nprep) |t| group.async(io, prepare, .{ &c, c.preps.len * t / nprep, c.preps.len * (t + 1) / nprep });
-    const names = try map.Names.init(arena, m);
+    const names = in.names orelse try map.Names.init(arena, m);
     var want: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
     for (in.table, c.items, 0..) |e, *it, i| {
         it.* = .{ .addr = e.addr, .name = e.name };
@@ -240,6 +254,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
     }
 
     // the items' placement and extent
+    var by_va: []const u64 = &.{}; // the map's symbols by address (va << 32 | index), made when needed
     for (m.symbols, 0..) |s, k| {
         const i = c.item_of_map[k];
         if (i == none) continue;
@@ -261,10 +276,13 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
                 // a symbol of an archive member: placed and compared as ours; an alias the member does not define
                 // (OLDNAMES' `_stricmp` for `__stricmp`) through a symbol of the same member at its address
                 var ms = c.msym[k];
-                var same = m.at(s.va);
-                while (ms[0] == none) {
-                    const x = same.next() orelse break;
-                    if (std.mem.eql(u8, x.object, s.object)) ms = c.msym[same.k - 1];
+                if (ms[0] == none) {
+                    if (by_va.len == 0) by_va = try byVa(arena, m);
+                    var j = lowerBound64(by_va, @as(u64, s.va) << 32);
+                    while (ms[0] == none and j < by_va.len and by_va[j] >> 32 == s.va) : (j += 1) {
+                        const x: u32 = @truncate(by_va[j]);
+                        if (std.mem.eql(u8, m.symbols[x].object, s.object)) ms = c.msym[x];
+                    }
                 }
                 if (ms[0] != none) {
                     it.obj = ms[0];
@@ -369,7 +387,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
     }
 
     // the items, in parallel (each task a run of them: mostly one object's)
-    const ntasks = @min(c.items.len / 64 + 1, tasks);
+    const ntasks = if (in.items) @min(c.items.len / 64 + 1, tasks) else 0;
     const workers = try arena.alloc(Worker, ntasks);
     for (workers, 0..) |*w, k| w.* = .{ .arena = .init(std.heap.smp_allocator), .lo = c.items.len * k / ntasks, .hi = c.items.len * (k + 1) / ntasks };
     defer for (workers) |*w| w.arena.deinit();
@@ -382,19 +400,31 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
         try literals.appendSlice(arena, w.literals.items);
     }
 
-    for (c.libs) |*l| {
-        var d: Diffs = .{};
-        try rawDiff(&c, arena, l.va, l.va, l.size, &d);
-        l.diff = d.n;
+    var r: Result = .{ .items = c.items, .libs = c.libs, .sections = &.{}, .gaps = &.{} };
+    if (in.summary) {
+        for (c.libs) |*l| {
+            var d: Diffs = .{};
+            try rawDiff(&c, arena, l.va, l.va, l.size, &d);
+            l.diff = d.n;
+        }
+        const cov = try coverage(&c, arena, literals.items);
+        r.sections = cov.sections;
+        r.gaps = cov.gaps;
     }
-    const cov = try coverage(&c, arena, literals.items);
-    var r: Result = .{ .items = c.items, .libs = c.libs, .sections = cov.sections, .gaps = cov.gaps };
     if (in.keep) {
         const kept = try arena.create(Ctx);
         kept.* = c;
         r.ctx = kept;
     }
     return r;
+}
+
+/// Item i compared (the result of a run with Inputs.keep and without Inputs.items).
+pub fn one(r: Result, arena: std.mem.Allocator, i: usize) !void {
+    const c = r.ctx.?;
+    if (!c.items[i].placed) return;
+    var w: Worker = .{ .arena = .init(arena), .lo = i, .hi = i + 1 };
+    try compareRun(c, &w);
 }
 
 // ------------------------------------------------------------------------------------------------ an object
@@ -951,6 +981,24 @@ fn sites(arena: std.mem.Allocator, img: pe.Image) ![]u32 {
     while (it.next()) |s| try l.append(arena, s.va);
     std.mem.sortUnstable(u32, l.items, {}, std.sort.asc(u32));
     return l.items;
+}
+
+/// The map's symbols by address: `va << 32 | index`, sorted.
+fn byVa(arena: std.mem.Allocator, m: map.Map) ![]const u64 {
+    const l = try arena.alloc(u64, m.symbols.len);
+    for (m.symbols, l, 0..) |s, *x, k| x.* = (@as(u64, s.va) << 32) | k;
+    std.mem.sortUnstable(u64, l, {}, std.sort.asc(u64));
+    return l;
+}
+
+fn lowerBound64(xs: []const u64, v: u64) usize {
+    var lo: usize = 0;
+    var hi: usize = xs.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (xs[mid] < v) lo = mid + 1 else hi = mid;
+    }
+    return lo;
 }
 
 fn lowerBound(xs: []const u32, v: u32) usize {

@@ -527,7 +527,8 @@ test "cross-check the comparison on the project" {
     var timing: client.Timing = .{};
     const targets = try client.model(arena, io, p, work, &timing, &msg);
     for (p.targets, targets) |pt, t| {
-        var in = main.loadTarget(arena, io, pt, t, p.root, work, &msg) catch |x| {
+        const map_path = try client.mapFile(arena, io, pt.name, t, work, &msg);
+        var in = main.loadTarget(arena, io, pt, t, p.root, map_path, &msg) catch |x| {
             std.debug.print("{s}\n", .{msg});
             return x;
         };
@@ -566,8 +567,9 @@ test "cross-check the comparison on the project" {
         }
         // the guard: written, then passing (in the work directory, not the project's)
         var discard: std.Io.Writer.Discarding = .init(&.{});
-        try std.testing.expectEqual(0, try main.guard(arena, io, &discard.writer, work, pt, in, r, true));
-        try std.testing.expectEqual(0, try main.guard(arena, io, &discard.writer, work, pt, in, r, false));
+        const o: main.cache.Outcome = .{ .facts = main.facts(pt, in), .r = r };
+        try std.testing.expectEqual(0, try main.guard(arena, io, &discard.writer, work, pt, o, true));
+        try std.testing.expectEqual(0, try main.guard(arena, io, &discard.writer, work, pt, o, false));
         std.debug.print("xcheck {s}: diff of {d} items equal; check --update, then check: ok\n", .{ pt.name, shown });
     }
 }

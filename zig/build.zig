@@ -50,7 +50,9 @@ pub fn build(b: *std.Build) void {
     mod.addImport("zydis", zydis_h.createModule());
     mod.linkLibrary(zydis_lib);
 
-    const exe = b.addExecutable(.{ .name = "dcp", .root_module = mod });
+    // the binary's name: `dcp`; another (`-Dname=dcpz`) installs it beside a `dcp` already on the PATH
+    const name = b.option([]const u8, "name", "the binary's name (default dcp)") orelse "dcp";
+    const exe = b.addExecutable(.{ .name = name, .root_module = mod });
     b.installArtifact(exe);
 
     const run = b.addRunArtifact(exe);
@@ -62,5 +64,18 @@ pub fn build(b: *std.Build) void {
     // the opt-in cross-check (src/xcheck.zig) reads outside files: with it on, the tests run every time (inherited
     // stdio: a step with side effects; has_side_effects is not read by this Zig's build runner)
     if (b.graph.environ_map.get("DCP_XCHECK_ROOT") != null) run_tests.stdio = .inherit;
-    b.step("test", "run the unit tests").dependOn(&run_tests.step);
+    const test_step = b.step("test", "run the unit tests (and the e2e test when DCP_VC6 and DCP_NINJA are set)");
+    test_step.dependOn(&run_tests.step);
+
+    // the end-to-end test (src/e2e.zig): a tiny VC6 project driven through the binary; skipped without its tools
+    const e2e = b.addExecutable(.{ .name = "dcp-e2e", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/e2e.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const run_e2e = b.addRunArtifact(e2e);
+    run_e2e.addArtifactArg(exe);
+    run_e2e.stdio = .inherit;
+    b.step("e2e", "run the end-to-end test (DCP_VC6, DCP_NINJA)").dependOn(&run_e2e.step);
+    if (b.graph.environ_map.get("DCP_VC6") != null and b.graph.environ_map.get("DCP_NINJA") != null) test_step.dependOn(&run_e2e.step);
 }

@@ -10,7 +10,9 @@
 //!   dcp replay <target> <unit> [file]      the unit's compile replayed (with the text of `file`): its object
 //!                                          against the build's
 //!   dcp map <target>                       the target's /MAP (the build's, else the link replayed with /MAP)
-//! A target's comparison with the original (compare.zig; the target: the first one by default):
+//! A target's comparison with the original (compare.zig; the target: the first one by default). status, list,
+//! uncovered, check and build read its outcome from the result cache (cache.zig) while the inputs are unchanged; diff
+//! and try compare the one item they show. The output goes through sys.zig's writer (any console, file or pipe):
 //!   dcp status [target] [--time]           progress: the items by state (count and bytes), library code, per
 //!                                          section of the original what covers its bytes, the image's sha256
 //!   dcp list [target] [--state S] [--unit U] [--by diff]
@@ -44,6 +46,8 @@ pub const compare = @import("compare.zig");
 pub const lib = @import("lib.zig");
 pub const diff = @import("diff.zig");
 pub const trial = @import("trial.zig");
+pub const sys = @import("sys.zig");
+pub const cache = @import("cache.zig");
 
 const usage =
     \\usage: dcp dump-pe <image>
@@ -65,8 +69,8 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     var args = try init.minimal.args.toSlice(arena);
     var buf: [64 * 1024]u8 = undefined;
-    var fw = std.Io.File.stdout().writerStreaming(init.io, &buf); // streaming: stdout may be a pipe
-    const w = &fw.interface;
+    var out = sys.Stdout.init(&buf); // not std's file writer: Git Bash's pipes (sys.zig)
+    const w = &out.interface;
     defer w.flush() catch {};
     var root: ?[]const u8 = null;
     if (args.len >= 3 and std.mem.eql(u8, args[1], "--root")) {
@@ -157,9 +161,8 @@ fn projectCommand(init: std.process.Init, w: *std.Io.Writer, root_arg: ?[]const 
         if (r.code != 0 and r.failed.len == 0 and r.other.len == 0) try w.print("{s}\n", .{r.out});
         var fallen: usize = 0;
         if (r.code == 0) for (p.targets, targets) |pt, t| {
-            const in = loadTarget(arena, io, pt, t, p.root, work, &msg) catch |e| return failMsg(w, e, msg);
-            const cr = try compare.run(arena, io, in);
-            fallen += try guard(arena, io, w, p.root, pt, in, cr, false);
+            const o = outcome(arena, io, p, pt, t, work, &msg, null) catch |e| return failMsg(w, e, msg);
+            fallen += try guard(arena, io, w, p.root, pt, o, false);
         };
         if (r.code != 0 or fallen > 0) return fail(w, "");
     } else if (std.mem.eql(u8, cmd, "replay") and args.len >= 3) {
@@ -196,9 +199,8 @@ fn projectCommand(init: std.process.Init, w: *std.Io.Writer, root_arg: ?[]const 
         var fallen: usize = 0;
         for (p.targets, targets) |pt, t| {
             if (only) |n| if (!std.mem.eql(u8, n, pt.name)) continue;
-            const in = loadTarget(arena, io, pt, t, p.root, work, &msg) catch |e| return failMsg(w, e, msg);
-            const r = try compare.run(arena, io, in);
-            fallen += try guard(arena, io, w, p.root, pt, in, r, update);
+            const o = outcome(arena, io, p, pt, t, work, &msg, null) catch |e| return failMsg(w, e, msg);
+            fallen += try guard(arena, io, w, p.root, pt, o, update);
         }
         try w.print("ms={d:.1}\n", .{ms(io, t0)});
         if (fallen > 0) return fail(w, "");
@@ -220,13 +222,17 @@ fn projectCommand(init: std.process.Init, w: *std.Io.Writer, root_arg: ?[]const 
         if (pos.items.len != want and pos.items.len != want + 1) return fail(w, usage);
         const ti = if (pos.items.len > want) targetIndex(p, pos.items[0]) orelse return fail(w, "dcp: no such target\n") else 0;
         const rest = pos.items[pos.items.len - want ..];
-        var in = loadTarget(arena, io, p.targets[ti], targets[ti], p.root, work, &msg) catch |e| return failMsg(w, e, msg);
+        const map_path = client.mapFile(arena, io, p.targets[ti].name, targets[ti], work, &msg) catch |e| return failMsg(w, e, msg);
+        var in = loadTarget(arena, io, p.targets[ti], targets[ti], p.root, map_path, &msg) catch |e| return failMsg(w, e, msg);
         in.keep = true;
+        in.items = false; // the one item, below
+        in.summary = false;
         const r = try compare.run(arena, io, in);
         const i = findItem(r, rest[0]) orelse {
             try w.print("dcp: {s}: no item of the table of {s}\n", .{ rest[0], p.targets[ti].name });
             return fail(w, "");
         };
+        try compare.one(r, arena, i);
         if (cmd[0] == 'd') {
             try diff.show(arena, w, r, i, context);
             try w.print("ms={d:.1}\n", .{ms(io, t0)});
@@ -257,14 +263,13 @@ fn projectCommand(init: std.process.Init, w: *std.Io.Writer, root_arg: ?[]const 
         }
         const ti = if (o.target) |n| targetIndex(p, n) orelse return fail(w, "dcp: no such target\n") else 0;
         if (p.targets.len == 0) return fail(w, "dcp: no target\n");
-        var t1 = std.Io.Timestamp.now(io, .awake);
-        const in = loadTarget(arena, io, p.targets[ti], targets[ti], p.root, work, &msg) catch |e| return failMsg(w, e, msg);
-        const load_ms = ms(io, t1);
-        t1 = std.Io.Timestamp.now(io, .awake);
-        const r = try compare.run(arena, io, in);
+        const t1 = std.Io.Timestamp.now(io, .awake);
+        var cached = false;
+        const oc = outcome(arena, io, p, p.targets[ti], targets[ti], work, &msg, &cached) catch |e| return failMsg(w, e, msg);
         const cmp_ms = ms(io, t1);
+        const r = oc.r;
         if (std.mem.eql(u8, cmd, "status")) {
-            try status(w, p.targets[ti], in, r);
+            try status(w, p.targets[ti], oc);
         } else if (std.mem.eql(u8, cmd, "list")) {
             try list(arena, w, r, o);
         } else {
@@ -272,11 +277,14 @@ fn projectCommand(init: std.process.Init, w: *std.Io.Writer, root_arg: ?[]const 
                 var kb: [32]u8 = undefined;
                 const kind = if (g.kind == .directory) try std.fmt.bufPrint(&kb, "directory:{s}", .{compare.directory_names[g.dir]}) else @tagName(g.kind);
                 if (o.kind) |want| if (!std.mem.eql(u8, want, kind) and !std.mem.eql(u8, want, @tagName(g.kind))) continue;
-                const s = in.original.sectionOf(g.lo);
-                try w.print("0x{x:0>8} 0x{x:0>8} {d} {s} {s}\n", .{ g.lo, g.hi, g.hi - g.lo, if (s) |x| x.name else "-", kind });
+                var sec: []const u8 = "-";
+                for (r.sections) |x| if (g.lo -% x.va < x.size) {
+                    sec = x.name;
+                };
+                try w.print("0x{x:0>8} 0x{x:0>8} {d} {s} {s}\n", .{ g.lo, g.hi, g.hi - g.lo, sec, kind });
             }
         }
-        if (o.time) try w.print("ms: model={d:.1} load={d:.1} compare={d:.1} total={d:.1}\n", .{ ms(io, t0) - load_ms - cmp_ms, load_ms, cmp_ms, ms(io, t0) });
+        if (o.time) try w.print("ms: model={d:.1} {s}={d:.1} total={d:.1}\n", .{ ms(io, t0) - cmp_ms, if (cached) "cached" else "compare", cmp_ms, ms(io, t0) });
     } else return fail(w, usage);
 }
 
@@ -379,7 +387,8 @@ fn tryVariants(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, r: compa
 }
 
 /// The status line: the image, the items byte of all, by kind, the states.
-fn summary(w: *std.Io.Writer, pt: config.Target, in: compare.Inputs, r: compare.Result) !void {
+fn summary(w: *std.Io.Writer, pt: config.Target, o: cache.Outcome) !void {
+    const r = o.r;
     var n: [4][2]usize = @splat(.{ 0, 0 }); // all, functions, data, library: (byte, count)
     var st: [4]usize = @splat(0);
     for (r.items) |it| {
@@ -390,23 +399,50 @@ fn summary(w: *std.Io.Writer, pt: config.Target, in: compare.Inputs, r: compare.
         }
     }
     try w.print("{s}: image={s} byte={d}/{d} (functions {d}/{d}, data {d}/{d}, library {d}/{d}) draft={d} missing={d} unplaced={d}\n", .{
-        pt.name, if (imageEqual(pt, in)) "equal" else "differs", n[0][0], n[0][1], n[1][0], n[1][1], n[2][0], n[2][1], n[3][0], n[3][1], st[1], st[2], st[3],
+        pt.name, if (o.facts.equal) "equal" else "differs", n[0][0], n[0][1], n[1][0], n[1][1], n[2][0], n[2][1], n[3][0], n[3][1], st[1], st[2], st[3],
     });
 }
 
-fn imageEqual(pt: config.Target, in: compare.Inputs) bool {
-    if (pt.sha256.len == 0) return std.mem.eql(u8, in.ours.data, in.original.data);
+/// The image's facts (cache.Facts).
+pub fn facts(pt: config.Target, in: compare.Inputs) cache.Facts {
     var sha: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(in.ours.data, &sha, .{});
-    var hex: [64]u8 = undefined;
-    _ = std.fmt.bufPrint(&hex, "{x}", .{&sha}) catch unreachable;
-    return std.ascii.eqlIgnoreCase(&hex, pt.sha256);
+    var f: cache.Facts = .{ .sha256 = undefined, .equal = false, .headers = false };
+    _ = std.fmt.bufPrint(&f.sha256, "{x}", .{&sha}) catch unreachable;
+    f.equal = if (pt.sha256.len > 0) std.ascii.eqlIgnoreCase(&f.sha256, pt.sha256) else std.mem.eql(u8, in.ours.data, in.original.data);
+    const hn = @min(in.original.headers_size, in.original.data.len);
+    f.headers = in.ours.data.len >= hn and std.mem.eql(u8, in.ours.data[0..hn], in.original.data[0..hn]);
+    return f;
+}
+
+/// A target's comparison outcome: kept in the result cache (cache.zig) while its inputs are unchanged, else
+/// compared (and kept).
+fn outcome(arena: std.mem.Allocator, io: std.Io, p: config.Project, pt: config.Target, t: ninja.Target, work: []const u8, msg: *[]const u8, cached: ?*bool) !cache.Outcome {
+    const map_path = try client.mapFile(arena, io, pt.name, t, work, msg);
+    const paths = try arena.alloc([]const u8, t.units.len + 5);
+    paths[0] = try sys.selfPath(arena);
+    paths[1] = pt.path;
+    paths[2] = t.image;
+    paths[3] = map_path;
+    paths[4] = try std.fmt.allocPrint(arena, "{s}/addrs/{s}.txt", .{ p.root, pt.name });
+    for (t.units, paths[5..]) |u, *x| x.* = u.object;
+    const extra = try std.fmt.allocPrint(arena, "{s}|{s}", .{ pt.name, pt.sha256 });
+    const file = try std.fmt.allocPrint(arena, "{s}/{s}.result", .{ work, pt.name });
+    if (cache.load(arena, io, file, paths, extra)) |o| {
+        if (cached) |c| c.* = true;
+        return o;
+    }
+    const in = try loadTarget(arena, io, pt, t, p.root, map_path, msg);
+    const o: cache.Outcome = .{ .facts = facts(pt, in), .r = try compare.run(arena, io, in) };
+    cache.store(arena, io, file, paths, in.archives, extra, o) catch {};
+    return o;
 }
 
 /// The regression guard of a target: the status line, each item of matched/<target>.txt no longer byte (returned:
 /// their count), the byte items the list lacks; with `update` the list rewritten (the byte items now).
-pub fn guard(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, root: []const u8, pt: config.Target, in: compare.Inputs, r: compare.Result, update: bool) !usize {
-    try summary(w, pt, in, r);
+pub fn guard(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, root: []const u8, pt: config.Target, o: cache.Outcome, update: bool) !usize {
+    const r = o.r;
+    try summary(w, pt, o);
     const path = try std.fmt.allocPrint(arena, "{s}/matched/{s}.txt", .{ root, pt.name });
     const dir = std.Io.Dir.cwd();
     if (update) {
@@ -477,105 +513,125 @@ const Opts = struct {
     kind: ?[]const u8 = null,
 };
 
-/// A target's comparison inputs: the original, our image, its map, the address table, our objects (the files read
-/// in parallel; they live until the process ends).
-pub fn loadTarget(arena: std.mem.Allocator, io: std.Io, pt: config.Target, t: ninja.Target, root: []const u8, work: []const u8, msg: *[]const u8) !compare.Inputs {
-    const map_path = try client.mapFile(arena, io, pt.name, t, work, msg);
-    const files = try arena.alloc(File, t.units.len + 3);
+/// A target's comparison inputs: the original, our image, its map, the address table, our objects and the archive
+/// members the map names. The files are read in parallel: the map in a task of its own (parsed there, its indexes
+/// made and its archives read), the rest in runs; the table meanwhile. They live until the process ends.
+pub fn loadTarget(arena: std.mem.Allocator, io: std.Io, pt: config.Target, t: ninja.Target, root: []const u8, map_path: []const u8, msg: *[]const u8) !compare.Inputs {
+    const files = try arena.alloc(File, t.units.len + 2);
     files[0] = .{ .path = pt.path };
     files[1] = .{ .path = t.image };
-    files[2] = .{ .path = map_path, .is_map = true };
-    for (t.units, files[3..]) |u, *f| f.* = .{ .path = u.object };
+    for (t.units, files[2..]) |u, *f| f.* = .{ .path = u.object };
+    var mj: MapJob = .{ .path = map_path, .t = t };
     var g: std.Io.Group = .init;
-    const ntasks = @min(files.len, 24);
-    for (0..ntasks) |k| g.async(io, File.readAll, .{ files[files.len * k / ntasks .. files.len * (k + 1) / ntasks], io });
+    g.async(io, MapJob.run, .{&mj});
+    const ntasks = @min(files.len, read_tasks);
+    for (0..ntasks) |k| g.async(io, File.readAll, .{files[files.len * k / ntasks .. files.len * (k + 1) / ntasks]});
     const table = addrs.load(arena, io, root, pt.name, msg) catch |e| {
         g.cancel(io);
         return e;
     };
     try g.await(io);
-    for (files[0..3]) |f| if (f.data == null) {
+    for (files[0..2]) |f| if (f.data == null) {
         msg.* = try std.fmt.allocPrint(arena, "{s}: {s}{s}", .{ f.path, @errorName(f.err), if (f.path.ptr == t.image.ptr) " (run the build)" else "" });
         return error.Failed;
     };
+    const m = mj.map orelse {
+        msg.* = try std.fmt.allocPrint(arena, "{s}: {s}", .{ map_path, @errorName(mj.err) });
+        return error.Failed;
+    };
     var objects: std.ArrayList(compare.Object) = .empty;
-    for (t.units, files[3..]) |u, f| {
+    try objects.ensureTotalCapacity(arena, t.units.len + mj.members.items.len);
+    for (t.units, files[2..]) |u, f| {
         const data = f.data orelse continue; // not built: its items are unplaced
         const b = u.object[if (std.mem.lastIndexOfAny(u8, u.object, "/\\")) |k| k + 1 else 0..];
-        try objects.append(arena, .{ .name = b, .unit = ninja.stem(u.file), .obj = coff.Obj.parse(data) catch continue });
+        objects.appendAssumeCapacity(.{ .name = b, .unit = ninja.stem(u.file), .obj = coff.Obj.parse(data) catch continue });
     }
-    try archiveMembers(arena, io, t, files[2].map orelse return files[2].err, &objects);
+    objects.appendSliceAssumeCapacity(mj.members.items);
     return .{
         .original = try pe.Image.parse(files[0].data.?),
         .ours = try pe.Image.parse(files[1].data.?),
-        .map = files[2].map orelse return files[2].err,
+        .map = m,
         .table = table,
         .objects = objects.items,
+        .index = mj.index,
+        .names = mj.names,
+        .archives = mj.archives.items,
     };
 }
 
-/// The archive members the map names (`LIBC:memmove.obj`) as objects, from the archives where the link finds them
-/// (lib.zig); an archive not found leaves its symbols library code of no object.
-fn archiveMembers(arena: std.mem.Allocator, io: std.Io, t: ninja.Target, m: map.Map, objects: *std.ArrayList(compare.Object)) !void {
-    var wanted: std.StringArrayHashMapUnmanaged(std.StringHashMapUnmanaged(void)) = .empty; // lib -> member names
-    for (m.symbols) |s| {
-        const l = s.lib orelse continue;
-        if (!std.ascii.endsWithIgnoreCase(s.object, ".obj")) continue;
-        const g = try wanted.getOrPut(arena, l);
-        if (!g.found_existing) g.value_ptr.* = .empty;
-        try g.value_ptr.put(arena, try std.ascii.allocLowerString(arena, s.object), {});
-    }
-    for (wanted.keys(), wanted.values()) |l, names| {
-        for (try lib.candidates(arena, l, t.inputs, t.args)) |path| {
-            const data = std.Io.Dir.cwd().readFileAlloc(io, path, std.heap.smp_allocator, .unlimited) catch continue;
-            var it = lib.members(data) catch continue;
-            var low: [256]u8 = undefined;
-            while (it.next()) |x| {
-                const b = lib.baseName(x.name);
-                if (b.len > low.len or !names.contains(std.ascii.lowerString(&low, b))) continue;
-                try objects.append(arena, .{ .name = b, .unit = ninja.stem(b), .obj = coff.Obj.parse(x.data) catch continue, .lib = l });
-            }
-            break;
-        }
-    }
-}
+/// The tasks reading the files but the map (the map's is one more).
+const read_tasks = 10;
 
-/// A file read in a task of its own (the map parsed there too); it lives until the process ends.
-const File = struct {
+/// The map read and parsed, its indexes made, the archive members it names read (lib.zig: where the link finds
+/// them; an archive not found leaves its symbols library code of no object).
+const MapJob = struct {
     path: []const u8,
-    is_map: bool = false,
-    data: ?[]const u8 = null,
+    t: ninja.Target,
+    arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
     map: ?map.Map = null,
+    index: ?compare.Index = null,
+    names: ?map.Names = null,
+    members: std.ArrayList(compare.Object) = .empty,
+    archives: std.ArrayList([]const u8) = .empty,
     err: anyerror = error.Unread,
 
-    fn readAll(fs: []File, io: std.Io) void {
-        for (fs) |*f| f.read(io);
+    fn run(j: *MapJob) void {
+        j.go() catch |e| {
+            j.map = null;
+            j.err = e;
+        };
     }
 
-    fn read(f: *File, io: std.Io) void {
-        const data = std.Io.Dir.cwd().readFileAlloc(io, f.path, std.heap.smp_allocator, .unlimited) catch |e| {
-            f.err = e;
-            return;
-        };
-        f.data = data;
-        if (!f.is_map) return;
-        var a = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-        f.map = map.parse(a.allocator(), data) catch |e| {
-            f.err = e;
-            return;
-        };
+    fn go(j: *MapJob) !void {
+        const a = j.arena.allocator();
+        const m = try map.parse(a, try sys.mapFile(j.path));
+        j.map = m;
+        j.index = try compare.indexMap(a, m);
+        j.names = try map.Names.init(a, m);
+        var wanted: std.StringArrayHashMapUnmanaged(std.StringHashMapUnmanaged(void)) = .empty; // lib -> member names
+        for (m.symbols) |s| {
+            const l = s.lib orelse continue;
+            if (!std.ascii.endsWithIgnoreCase(s.object, ".obj")) continue;
+            const g = try wanted.getOrPut(a, l);
+            if (!g.found_existing) g.value_ptr.* = .empty;
+            try g.value_ptr.put(a, try std.ascii.allocLowerString(a, s.object), {});
+        }
+        for (wanted.keys(), wanted.values()) |l, names| {
+            for (try lib.candidates(a, l, j.t.inputs, j.t.args)) |path| {
+                const data = sys.mapFile(path) catch continue;
+                var it = lib.members(data) catch continue;
+                try j.archives.append(a, path);
+                var low: [256]u8 = undefined;
+                while (it.next()) |x| {
+                    const b = lib.baseName(x.name);
+                    if (b.len > low.len or !names.contains(std.ascii.lowerString(&low, b))) continue;
+                    try j.members.append(a, .{ .name = b, .unit = ninja.stem(b), .obj = coff.Obj.parse(x.data) catch continue, .lib = l });
+                }
+                break;
+            }
+        }
     }
 };
 
-fn status(w: *std.Io.Writer, pt: config.Target, in: compare.Inputs, r: compare.Result) !void {
-    var sha: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(in.ours.data, &sha, .{});
-    var hex: [64]u8 = undefined;
-    _ = std.fmt.bufPrint(&hex, "{x}", .{&sha}) catch unreachable;
-    const equal = if (pt.sha256.len > 0) std.ascii.eqlIgnoreCase(&hex, pt.sha256) else std.mem.eql(u8, in.ours.data, in.original.data);
-    const hn = @min(in.original.headers_size, in.original.data.len);
-    const headers = in.ours.data.len >= hn and std.mem.eql(u8, in.ours.data[0..hn], in.original.data[0..hn]);
-    try w.print("target={s} image={s} sha256={s} headers={s}\n", .{ pt.name, if (equal) "equal" else "differs", &hex, if (headers) "equal" else "differ" });
+/// A file read in a task of its own; it lives until the process ends.
+const File = struct {
+    path: []const u8,
+    data: ?[]const u8 = null,
+    err: anyerror = error.Unread,
+
+    fn readAll(fs: []File) void {
+        for (fs) |*f| {
+            f.data = sys.mapFile(f.path) catch |e| blk: {
+                f.err = e;
+                break :blk null;
+            };
+        }
+    }
+};
+
+fn status(w: *std.Io.Writer, pt: config.Target, o: cache.Outcome) !void {
+    const r = o.r;
+    try w.print("target={s} image={s} sha256={s} headers={s}\n", .{ pt.name, if (o.facts.equal) "equal" else "differs", &o.facts.sha256, if (o.facts.headers) "equal" else "differ" });
     // the table's items: all, then the sources' functions and data, then the library symbols the table names
     const Row = struct { count: [4]usize = @splat(0), bytes: [4]u64 = @splat(0) };
     var rows: [4]Row = @splat(.{});
@@ -747,5 +803,7 @@ test {
     _ = lib;
     _ = diff;
     _ = trial;
+    _ = sys;
+    _ = cache;
     _ = @import("xcheck.zig");
 }
