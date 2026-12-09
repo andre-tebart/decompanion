@@ -219,9 +219,17 @@ pub const Image = struct {
                 k += n;
                 continue;
             };
-            out[k] = 0;
-            k += 1;
+            // no file backing: zeros up to the section's end (one byte outside a section)
+            const n = if (self.sectionOf(at)) |s| @min(s.end() - at, out.len - k) else 1;
+            @memset(out[k..][0..n], 0);
+            k += n;
         }
+    }
+
+    /// The n bytes at va lie past their section's file data, all of them in the section: the loader's zeros.
+    pub fn unbacked(self: *const Image, va: u32, n: u32) bool {
+        const s = self.sectionOf(va) orelse return false;
+        return va - s.va >= s.raw_size and @as(u64, va) + n <= s.end();
     }
 
     pub fn u16At(self: *const Image, va: u32) u16 {

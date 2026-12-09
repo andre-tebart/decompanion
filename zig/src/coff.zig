@@ -295,6 +295,60 @@ pub const Obj = struct {
     }
 };
 
+/// The named symbols of an object by section and value: `Obj.extent`'s answers (and a datum's end) without a walk
+/// over every symbol per question.
+pub const Marks = struct {
+    list: []const Mark,
+
+    pub const Mark = struct { sec: u16, value: u32, dollar: bool };
+
+    pub fn init(arena: std.mem.Allocator, obj: *const Obj) !Marks {
+        var l: std.ArrayList(Mark) = .empty;
+        var it = obj.symbols();
+        while (it.next()) |s| if (s.secnum > 0 and s.named())
+            try l.append(arena, .{ .sec = @intCast(s.secnum), .value = s.value, .dollar = s.name.len > 0 and s.name[0] == '$' });
+        std.mem.sort(Mark, l.items, {}, struct {
+            fn lt(_: void, a: Mark, b: Mark) bool {
+                return a.sec < b.sec or (a.sec == b.sec and a.value < b.value);
+            }
+        }.lt);
+        return .{ .list = l.items };
+    }
+
+    /// The index of the first mark after (sec, value).
+    fn after(m: Marks, sec: u16, value: u32) usize {
+        var lo: usize = 0;
+        var hi: usize = m.list.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            const x = m.list[mid];
+            if (x.sec < sec or (x.sec == sec and x.value <= value)) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    /// `Obj.extent` of a symbol at `value` in section `sec` of `size` bytes.
+    pub fn extent(m: Marks, sec: u16, size: u32, value: u32) Extent {
+        var e: Extent = .{ .start = value, .end = size, .code_end = size };
+        for (m.list[m.after(sec, value)..]) |x| {
+            if (x.sec != sec) break;
+            if (!x.dollar) {
+                e.end = x.value;
+                break;
+            }
+            e.code_end = @min(e.code_end, x.value);
+        }
+        e.code_end = @min(e.code_end, e.end);
+        return e;
+    }
+
+    /// A datum's end: the next named symbol of its section (a `$SG` string's too), else the section's end.
+    pub fn dataEnd(m: Marks, sec: u16, size: u32, value: u32) u32 {
+        const k = m.after(sec, value);
+        return if (k < m.list.len and m.list[k].sec == sec) m.list[k].value else size;
+    }
+};
+
 pub const SymbolIterator = struct {
     obj: *const Obj,
     i: u32 = 0,
@@ -477,6 +531,14 @@ test "sections, symbols, aux records, relocations" {
     try t.expectEqual(Extent{ .start = 0, .end = 16, .code_end = 12 }, obj.extent(f));
     try t.expectEqual(Extent{ .start = 16, .end = 17, .code_end = 17 }, obj.extent(obj.find("_g@4").?));
     try t.expect(obj.find("_x") == null);
+
+    var a = std.heap.ArenaAllocator.init(t.allocator);
+    defer a.deinit();
+    const m = try Marks.init(a.allocator(), &obj);
+    try t.expectEqual(obj.extent(f), m.extent(1, text.size, 0));
+    try t.expectEqual(obj.extent(obj.find("_g@4").?), m.extent(1, text.size, 16));
+    try t.expectEqual(@as(u32, 12), m.dataEnd(1, text.size, 0)); // a `$` label ends a datum
+    try t.expectEqual(@as(u32, 4), m.dataEnd(2, 4, 0));
 }
 
 test "undecorate" {

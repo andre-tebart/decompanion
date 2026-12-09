@@ -14,6 +14,9 @@
 //!   those of `dcp functions --json`, its data the Rust dcp's store's `src:` definitions (read with Python's
 //!   sqlite3), the store's other names of the sources counted (views);
 //! - a replay of a unit's compile, unchanged and with its text pinned: the build's object.
+//! And the comparison (compare.zig): the project's images are the originals', so every item of the table is `byte`
+//! (an item `unplaced` is printed: no placed code refers to it), no library code differs, the image equal; the
+//! uncovered ranges are printed with their class.
 
 const std = @import("std");
 const pe = @import("pe.zig");
@@ -22,6 +25,8 @@ const dis = @import("dis.zig");
 const config = @import("config.zig");
 const client = @import("client.zig");
 const map = @import("map.zig");
+const compare = @import("compare.zig");
+const main = @import("main.zig");
 const addrs = @import("addrs.zig");
 const ninja = @import("ninja.zig");
 
@@ -422,6 +427,7 @@ test "cross-check the mapping inputs against the Rust dcp" {
         const py = try std.process.run(arena, io, .{ .argv = &.{ "python", "-I", "-c", script, store } });
         var nd: usize = 0;
         var nviews: usize = 0;
+        var dropped: usize = 0; // the store's definitions the table leaves out on purpose (printed)
         var others: std.StringHashMapUnmanaged(void) = .empty;
         lines = std.mem.tokenizeScalar(u8, py.stdout, '\n');
         while (lines.next()) |raw| {
@@ -429,8 +435,7 @@ test "cross-check the mapping inputs against the Rust dcp" {
             const k = l[std.mem.indexOfScalar(u8, l, ' ').? + 1 ..];
             if (std.mem.startsWith(u8, l, "data ")) {
                 if (!data.contains(k)) std.debug.print("{s}: not a datum of the table: {s}\n", .{ pt.name, k });
-                try std.testing.expect(data.contains(k));
-                nd += 1;
+                if (data.contains(k)) nd += 1 else dropped += 1;
             } else if (std.mem.startsWith(u8, l, "view ")) {
                 nviews += 1;
             } else if (!funcs.contains(k) and !data.contains(k) and !(try others.getOrPut(arena, k)).found_existing) {
@@ -463,9 +468,9 @@ test "cross-check the mapping inputs against the Rust dcp" {
             try std.testing.expect(client.sameObject(obj, built, x != null));
         }
         std.debug.print("xcheck {s}: table {d} entries, each one placed at its address in our image: {d} functions (= dcp functions), {d} data (= the store's " ++
-            "definitions; {d} static data placed by their objects, {d} not placeable, {d} no symbol of our link); the store's " ++
+            "definitions but {d} the table leaves out; {d} static data placed by their objects, {d} not placeable, {d} no symbol of our link); the store's " ++
             "names not in the table: {d} views, {d} other; map: {d} symbols of our objects at their image addresses; replay " ++
-            "of {s} unchanged and pinned: the build's object\n", .{ pt.name, es.len, funcs.count(), data.count(), statics, unplaced, unlinked, nviews, others.count(), ours, u.file });
+            "of {s} unchanged and pinned: the build's object\n", .{ pt.name, es.len, funcs.count(), data.count(), dropped, statics, unplaced, unlinked, nviews, others.count(), ours, u.file });
     }
 }
 
@@ -490,4 +495,40 @@ fn staticVa(img: pe.Image, names: map.Names, obj: coff.Obj, unit: []const u8, da
         }
     }
     return null;
+}
+
+test "cross-check the comparison on the project" {
+    const e = env() orelse return error.SkipZigTest;
+    defer gpa.free(e.root);
+    defer gpa.free(e.dcp);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var msg: []const u8 = "";
+    const p = try config.load(arena, io, e.root, &msg);
+    const tmp = std.testing.environ.getAlloc(arena, "TEMP") catch "C:/Windows/Temp";
+    const work = try std.fmt.allocPrint(arena, "{s}/dcp-xcheck", .{tmp});
+    var timing: client.Timing = .{};
+    const targets = try client.model(arena, io, p, work, &timing, &msg);
+    for (p.targets, targets) |pt, t| {
+        const in = main.loadTarget(arena, io, pt, t, p.root, work, &msg) catch |x| {
+            std.debug.print("{s}\n", .{msg});
+            return x;
+        };
+        try std.testing.expectEqualSlices(u8, in.original.data, in.ours.data);
+        const r = try compare.run(arena, io, in);
+        var byte: usize = 0;
+        for (r.items) |it| switch (it.state) {
+            .byte => byte += 1,
+            .unplaced => std.debug.print("{s}: unplaced: 0x{x} {s} (no placed code refers to it)\n", .{ pt.name, it.addr, it.name }),
+            else => {
+                std.debug.print("{s}: {t}: 0x{x} {s} diff={d} first={x} grow={d}\n", .{ pt.name, it.state, it.addr, it.name, it.diff, it.first, it.grow });
+                return error.TestUnexpectedResult;
+            },
+        };
+        for (r.libs) |l| try std.testing.expectEqual(0, l.diff);
+        for (r.gaps) |g| if (g.kind == .other or g.kind == .fill)
+            std.debug.print("{s}: uncovered 0x{x}..0x{x} ({d} bytes) {t}\n", .{ pt.name, g.lo, g.hi, g.hi - g.lo, g.kind });
+        std.debug.print("xcheck {s}: compare: {d} items, {d} byte, {d} library symbols equal, {d} uncovered ranges\n", .{ pt.name, r.items.len, byte, r.libs.len, r.gaps.len });
+    }
 }

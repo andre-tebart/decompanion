@@ -66,8 +66,9 @@ pub const Names = struct {
 
     pub fn init(arena: std.mem.Allocator, m: Map) !Names {
         var n: Names = .{ .m = m };
+        try n.first.ensureTotalCapacity(arena, @intCast(m.symbols.len));
         for (m.symbols, 0..) |s, k| {
-            const g = try n.first.getOrPut(arena, undecorate(s.name));
+            const g = n.first.getOrPutAssumeCapacity(undecorate(s.name));
             if (!g.found_existing or (s.ours() and !m.symbols[g.value_ptr.*].ours())) g.value_ptr.* = @intCast(k);
         }
         return n;
@@ -76,10 +77,15 @@ pub const Names = struct {
     /// The symbol of a name (ours, a common, a library's); with a unit, the one of the unit's object (`unit.obj`,
     /// `unit.c.obj`, `lib:unit.c.obj`).
     pub fn get(n: Names, name: []const u8, unit: ?[]const u8) ?Symbol {
+        return n.m.symbols[n.index(name, unit) orelse return null];
+    }
+
+    /// `get`'s symbol as its index in the map's symbols.
+    pub fn index(n: Names, name: []const u8, unit: ?[]const u8) ?u32 {
         const k = n.first.get(name) orelse return null;
-        const u = unit orelse return n.m.symbols[k];
-        for (n.m.symbols) |s| if (std.mem.eql(u8, undecorate(s.name), name) and
-            s.object.len > u.len and std.mem.startsWith(u8, s.object, u) and s.object[u.len] == '.') return s;
+        const u = unit orelse return k;
+        for (n.m.symbols, 0..) |s, j| if (std.mem.eql(u8, undecorate(s.name), name) and
+            s.object.len > u.len and std.mem.startsWith(u8, s.object, u) and s.object[u.len] == '.') return @intCast(j);
         return null;
     }
 };

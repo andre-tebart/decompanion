@@ -9,8 +9,15 @@
 //!   dcp replay <target> <unit> [file]      the unit's compile replayed (with the text of `file`): its object
 //!                                          against the build's
 //!   dcp map <target>                       the target's /MAP (the build's, else the link replayed with /MAP)
-//!   dcp addrs [target]                     the address table (addrs/<target>.txt) joined with the map: the
-//!                                          original's address, the name, ours, f or data, the object
+//! A target's comparison with the original (compare.zig; the target: the first one by default):
+//!   dcp status [target] [--time]           progress: the items by state (count and bytes), library code, per
+//!                                          section of the original what covers its bytes, the image's sha256
+//!   dcp list [target] [--state S] [--unit U] [--by diff]
+//!                                          what still needs matching: per item its state, original address,
+//!                                          name, size, differing bytes, unit (a draft's first difference and
+//!                                          size difference after them)
+//!   dcp uncovered [target] [--kind K]      the original's ranges no item, library code or literal covers, by
+//!                                          class (directory:<name>, fill, zero, other)
 
 const std = @import("std");
 pub const pe = @import("pe.zig");
@@ -21,17 +28,20 @@ pub const ninja = @import("ninja.zig");
 pub const client = @import("client.zig");
 pub const map = @import("map.zig");
 pub const addrs = @import("addrs.zig");
+pub const compare = @import("compare.zig");
 
 const usage =
     \\usage: dcp dump-pe <image>
     \\       dcp dump-obj <obj>
     \\       dcp disasm <image> <addr> [count]
     \\       dcp disasm-obj <obj> <symbol>
-    \\       dcp [--root DIR] model | build | replay <target> <unit> [file] | map <target> | addrs [target]
+    \\       dcp [--root DIR] model | build | replay <target> <unit> [file] | map <target>
+    \\       dcp [--root DIR] status [target] [--time] | uncovered [target] [--kind K]
+    \\       dcp [--root DIR] list [target] [--state byte|draft|missing|unplaced] [--unit U] [--by diff]
     \\
 ;
 
-const project_commands = [_][]const u8{ "model", "build", "replay", "map", "addrs" };
+const project_commands = [_][]const u8{ "model", "build", "replay", "map", "status", "list", "uncovered" };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -151,28 +161,190 @@ fn projectCommand(init: std.process.Init, w: *std.Io.Writer, root_arg: ?[]const 
             if (s.function) funcs += 1;
         };
         try w.print("map={s}  module={s}  base=0x{x}  sections={d}  symbols={d}  ours={d}  functions={d}  ms={d:.1}\n", .{ path, m.module, m.base, m.sections.len, m.symbols.len, ours, funcs, ms(io, t0) });
-    } else if (std.mem.eql(u8, cmd, "addrs")) {
-        for (p.targets, targets) |pt, t| {
-            if (args.len >= 2 and !std.mem.eql(u8, args[1], pt.name)) continue;
-            const es = addrs.load(arena, io, p.root, pt.name, &msg) catch |e| return failMsg(w, e, msg);
-            const path = client.mapFile(arena, io, pt.name, t, work, &msg) catch |e| return failMsg(w, e, msg);
-            const m = try map.parse(arena, try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited));
-            const names = try map.Names.init(arena, m);
-            var n: struct { functions: usize = 0, data: usize = 0, moved: usize = 0, missing: usize = 0 } = .{};
-            for (es) |e| {
-                const s = names.get(e.symbol(), e.unit()) orelse {
-                    n.missing += 1;
-                    try w.print("0x{x:0>8} {s}  -\n", .{ e.addr, e.name });
-                    continue;
-                };
-                if (s.function) n.functions += 1 else n.data += 1;
-                if (s.va != e.addr) n.moved += 1;
-                try w.print("0x{x:0>8} {s}  0x{x:0>8} {s} {s}\n", .{ e.addr, e.name, s.va, if (s.function) "f" else "data", s.object });
-            }
-            try w.print("target={s} entries={d} functions={d} data={d} elsewhere={d} not_in_map={d}\n", .{ pt.name, es.len, n.functions, n.data, n.moved, n.missing });
+    } else if (std.mem.eql(u8, cmd, "status") or std.mem.eql(u8, cmd, "list") or std.mem.eql(u8, cmd, "uncovered")) {
+        var o: Opts = .{};
+        var k: usize = 1;
+        while (k < args.len) : (k += 1) {
+            const a = args[k];
+            const val = k + 1 < args.len;
+            if (std.mem.eql(u8, a, "--time")) {
+                o.time = true;
+            } else if (std.mem.eql(u8, a, "--state") and val) {
+                k += 1;
+                o.state = std.meta.stringToEnum(compare.State, args[k]) orelse return fail(w, "dcp: --state byte|draft|missing|unplaced\n");
+            } else if (std.mem.eql(u8, a, "--unit") and val) {
+                k += 1;
+                o.unit = args[k];
+            } else if (std.mem.eql(u8, a, "--by") and val and std.mem.eql(u8, args[k + 1], "diff")) {
+                k += 1;
+                o.by_diff = true;
+            } else if (std.mem.eql(u8, a, "--kind") and val) {
+                k += 1;
+                o.kind = args[k];
+            } else if (a.len > 0 and a[0] != '-' and o.target == null) {
+                o.target = a;
+            } else return fail(w, usage);
         }
-        try w.print("ms={d:.1}\n", .{ms(io, t0)});
+        const ti = if (o.target) |n| targetIndex(p, n) orelse return fail(w, "dcp: no such target\n") else 0;
+        if (p.targets.len == 0) return fail(w, "dcp: no target\n");
+        var t1 = std.Io.Timestamp.now(io, .awake);
+        const in = loadTarget(arena, io, p.targets[ti], targets[ti], p.root, work, &msg) catch |e| return failMsg(w, e, msg);
+        const load_ms = ms(io, t1);
+        t1 = std.Io.Timestamp.now(io, .awake);
+        const r = try compare.run(arena, io, in);
+        const cmp_ms = ms(io, t1);
+        if (std.mem.eql(u8, cmd, "status")) {
+            try status(w, p.targets[ti], in, r);
+        } else if (std.mem.eql(u8, cmd, "list")) {
+            try list(arena, w, r, o);
+        } else {
+            for (r.gaps) |g| {
+                var kb: [32]u8 = undefined;
+                const kind = if (g.kind == .directory) try std.fmt.bufPrint(&kb, "directory:{s}", .{compare.directory_names[g.dir]}) else @tagName(g.kind);
+                if (o.kind) |want| if (!std.mem.eql(u8, want, kind) and !std.mem.eql(u8, want, @tagName(g.kind))) continue;
+                const s = in.original.sectionOf(g.lo);
+                try w.print("0x{x:0>8} 0x{x:0>8} {d} {s} {s}\n", .{ g.lo, g.hi, g.hi - g.lo, if (s) |x| x.name else "-", kind });
+            }
+        }
+        if (o.time) try w.print("ms: model={d:.1} load={d:.1} compare={d:.1} total={d:.1}\n", .{ ms(io, t0) - load_ms - cmp_ms, load_ms, cmp_ms, ms(io, t0) });
     } else return fail(w, usage);
+}
+
+const Opts = struct {
+    target: ?[]const u8 = null,
+    time: bool = false,
+    state: ?compare.State = null,
+    unit: ?[]const u8 = null,
+    by_diff: bool = false,
+    kind: ?[]const u8 = null,
+};
+
+/// A target's comparison inputs: the original, our image, its map, the address table, our objects (the files read
+/// in parallel; they live until the process ends).
+pub fn loadTarget(arena: std.mem.Allocator, io: std.Io, pt: config.Target, t: ninja.Target, root: []const u8, work: []const u8, msg: *[]const u8) !compare.Inputs {
+    const map_path = try client.mapFile(arena, io, pt.name, t, work, msg);
+    const files = try arena.alloc(File, t.units.len + 3);
+    files[0] = .{ .path = pt.path };
+    files[1] = .{ .path = t.image };
+    files[2] = .{ .path = map_path, .is_map = true };
+    for (t.units, files[3..]) |u, *f| f.* = .{ .path = u.object };
+    var g: std.Io.Group = .init;
+    const ntasks = @min(files.len, 24);
+    for (0..ntasks) |k| g.async(io, File.readAll, .{ files[files.len * k / ntasks .. files.len * (k + 1) / ntasks], io });
+    const table = addrs.load(arena, io, root, pt.name, msg) catch |e| {
+        g.cancel(io);
+        return e;
+    };
+    try g.await(io);
+    for (files[0..3]) |f| if (f.data == null) {
+        msg.* = try std.fmt.allocPrint(arena, "{s}: {s}{s}", .{ f.path, @errorName(f.err), if (f.path.ptr == t.image.ptr) " (run the build)" else "" });
+        return error.Failed;
+    };
+    var objects: std.ArrayList(compare.Object) = .empty;
+    for (t.units, files[3..]) |u, f| {
+        const data = f.data orelse continue; // not built: its items are unplaced
+        const b = u.object[if (std.mem.lastIndexOfAny(u8, u.object, "/\\")) |k| k + 1 else 0..];
+        try objects.append(arena, .{ .name = b, .unit = ninja.stem(u.file), .obj = coff.Obj.parse(data) catch continue });
+    }
+    return .{
+        .original = try pe.Image.parse(files[0].data.?),
+        .ours = try pe.Image.parse(files[1].data.?),
+        .map = files[2].map orelse return files[2].err,
+        .table = table,
+        .objects = objects.items,
+    };
+}
+
+/// A file read in a task of its own (the map parsed there too); it lives until the process ends.
+const File = struct {
+    path: []const u8,
+    is_map: bool = false,
+    data: ?[]const u8 = null,
+    map: ?map.Map = null,
+    err: anyerror = error.Unread,
+
+    fn readAll(fs: []File, io: std.Io) void {
+        for (fs) |*f| f.read(io);
+    }
+
+    fn read(f: *File, io: std.Io) void {
+        const data = std.Io.Dir.cwd().readFileAlloc(io, f.path, std.heap.smp_allocator, .unlimited) catch |e| {
+            f.err = e;
+            return;
+        };
+        f.data = data;
+        if (!f.is_map) return;
+        var a = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        f.map = map.parse(a.allocator(), data) catch |e| {
+            f.err = e;
+            return;
+        };
+    }
+};
+
+fn status(w: *std.Io.Writer, pt: config.Target, in: compare.Inputs, r: compare.Result) !void {
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(in.ours.data, &sha, .{});
+    var hex: [64]u8 = undefined;
+    _ = std.fmt.bufPrint(&hex, "{x}", .{&sha}) catch unreachable;
+    const equal = if (pt.sha256.len > 0) std.ascii.eqlIgnoreCase(&hex, pt.sha256) else std.mem.eql(u8, in.ours.data, in.original.data);
+    const hn = @min(in.original.headers_size, in.original.data.len);
+    const headers = in.ours.data.len >= hn and std.mem.eql(u8, in.ours.data[0..hn], in.original.data[0..hn]);
+    try w.print("target={s} image={s} sha256={s} headers={s}\n", .{ pt.name, if (equal) "equal" else "differs", &hex, if (headers) "equal" else "differ" });
+    const Row = struct { count: [4]usize = @splat(0), bytes: [4]u64 = @splat(0) };
+    var rows: [3]Row = @splat(.{}); // all, functions, data
+    for (r.items) |it| {
+        const s = @backingInt(it.state);
+        // a missing or unplaced item: the original's room (up to its next item)
+        const n: u64 = if (it.state == .byte or it.state == .draft) it.size else it.room;
+        for ([_]usize{ 0, if (it.function) 1 else 2 }) |k| {
+            rows[k].count[s] += 1;
+            rows[k].bytes[s] += n;
+        }
+    }
+    for (rows, [_][]const u8{ "items", "functions", "data" }) |row, name| {
+        try w.print("{s:<9} count={d} byte={d} draft={d} missing={d} unplaced={d}\n", .{ name, row.count[0] + row.count[1] + row.count[2] + row.count[3], row.count[0], row.count[1], row.count[2], row.count[3] });
+        try w.print("{s:<9} bytes={d} byte={d} draft={d} missing={d} unplaced={d}\n", .{ name, row.bytes[0] + row.bytes[1] + row.bytes[2] + row.bytes[3], row.bytes[0], row.bytes[1], row.bytes[2], row.bytes[3] });
+    }
+    var lb: u64 = 0;
+    var ld: u64 = 0;
+    var ln: usize = 0;
+    for (r.libs) |l| {
+        lb += l.size;
+        ld += l.diff;
+        if (l.diff > 0) ln += 1;
+    }
+    try w.print("library   count={d} bytes={d} differ={d} differing={d}\n", .{ r.libs.len, lb, ln, ld });
+    for (r.sections) |s| {
+        try w.print("section {s:<8} va=0x{x:0>8} size={d}", .{ s.name, s.va, s.size });
+        for (s.bytes, 0..) |n, k| try w.print(" {s}={d}", .{ @tagName(@as(compare.Kind, @fromBackingInt(@intCast(k)))), n });
+        try w.writeAll("\n");
+    }
+}
+
+fn list(arena: std.mem.Allocator, w: *std.Io.Writer, r: compare.Result, o: Opts) !void {
+    var rows: std.ArrayList(*const compare.Item) = .empty;
+    for (r.items) |*it| {
+        if (o.state) |s| if (it.state != s) continue;
+        if (o.unit) |u| if (it.unit == null or !std.ascii.eqlIgnoreCase(it.unit.?, u)) continue;
+        try rows.append(arena, it);
+    }
+    if (o.by_diff) std.mem.sort(*const compare.Item, rows.items, {}, struct {
+        fn lt(_: void, a: *const compare.Item, b: *const compare.Item) bool {
+            const x = a.diff + @abs(a.grow);
+            const y = b.diff + @abs(b.grow);
+            return x > y or (x == y and a.addr < b.addr);
+        }
+    }.lt);
+    for (rows.items) |it| {
+        switch (it.state) {
+            .byte, .draft => try w.print("{s} 0x{x:0>8} {s} {d} {d} {s}", .{ @tagName(it.state), it.addr, it.name, it.size, it.diff, it.unit orelse "-" }),
+            .missing, .unplaced => try w.print("{s} 0x{x:0>8} {s} - - {s}", .{ @tagName(it.state), it.addr, it.name, it.unit orelse "-" }),
+        }
+        if (it.state == .draft and it.first != compare.none) try w.print(" first=+0x{x}", .{it.first});
+        if (it.grow != 0) try w.print(" grow={s}{d}", .{ if (it.grow > 0) "+" else "", it.grow });
+        try w.writeAll("\n");
+    }
 }
 
 fn targetIndex(p: config.Project, name: []const u8) ?usize {
@@ -284,5 +456,6 @@ test {
     _ = client;
     _ = map;
     _ = addrs;
+    _ = compare;
     _ = @import("xcheck.zig");
 }

@@ -23,6 +23,14 @@ pub fn tokens(arena: std.mem.Allocator, s: []const u8, base: usize) ![]Tok {
         while (i < s.len and (s[i] == ' ' or s[i] == '\t')) i += 1;
         if (i >= s.len) break;
         const lo = i;
+        // a word without quotes and backslashes is its text
+        var e = i;
+        while (e < s.len and s[e] != ' ' and s[e] != '\t' and s[e] != '"' and s[e] != '\\') e += 1;
+        if (e == s.len or s[e] == ' ' or s[e] == '\t') {
+            try out.append(arena, .{ .lo = base + lo, .hi = base + e, .v = s[lo..e] });
+            i = e;
+            continue;
+        }
         var v: std.ArrayList(u8) = .empty;
         var q = false;
         while (i < s.len and (q or (s[i] != ' ' and s[i] != '\t'))) {
@@ -186,6 +194,7 @@ pub fn stem(file: []const u8) []const u8 {
 }
 
 const CompdbEntry = struct { directory: []const u8, command: []const u8, file: []const u8, output: []const u8 };
+const Compdb = std.StringHashMapUnmanaged(CompdbEntry);
 
 /// The compile of a compdb entry; null for a command that runs no CL.EXE.
 fn compileOf(arena: std.mem.Allocator, root: []const u8, e: CompdbEntry) !?Unit {
@@ -211,7 +220,7 @@ fn compileOf(arena: std.mem.Allocator, root: []const u8, e: CompdbEntry) !?Unit 
 
 /// A target from its commands (`ninja -t commands <output>`: the link is the last that runs LINK.EXE) and the compdb
 /// entries of those commands.
-fn targetOf(arena: std.mem.Allocator, root: []const u8, build_dir: []const u8, output: []const u8, commands: []const []const u8, compdb: []const CompdbEntry, msg: *[]const u8) !Target {
+fn targetOf(arena: std.mem.Allocator, root: []const u8, build_dir: []const u8, output: []const u8, commands: []const []const u8, compdb: Compdb, msg: *[]const u8) !Target {
     var c = commands.len;
     const link = while (c > 0) {
         c -= 1;
@@ -266,19 +275,22 @@ fn targetOf(arena: std.mem.Allocator, root: []const u8, build_dir: []const u8, o
 
     // the units: the compdb entries of the target's commands, in link order, then the rest in the commands' order
     var units: std.ArrayList(Unit) = .empty;
-    for (commands) |cmd| for (compdb) |e| {
-        if (e.command.len == 0 or !std.mem.eql(u8, e.command, cmd)) continue;
+    for (commands) |cmd| if (compdb.get(cmd)) |e| {
         if (try compileOf(arena, root, e)) |u| try units.append(arena, u);
-        break;
     };
+    // the link line's inputs by their paths (as `samePath` compares them: case-insensitive), the first of each
+    var by_path: std.StringHashMapUnmanaged(usize) = .empty;
+    for (inputs.items, 0..) |in, j| {
+        const g = try by_path.getOrPut(arena, try std.ascii.allocLowerString(arena, in));
+        if (!g.found_existing) g.value_ptr.* = j;
+    }
     const at = try arena.alloc(usize, units.items.len);
     for (units.items, at) |*u, *a| {
         a.* = std.math.maxInt(usize);
-        for (inputs.items, 0..) |in, j| if (samePath(in, u.object)) {
+        if (by_path.get(try std.ascii.allocLowerString(arena, u.object))) |j| {
             a.* = j;
             u.linked = true;
-            break;
-        };
+        }
     }
     const Ctx = struct { at: []usize };
     const order = try arena.alloc(usize, units.items.len);
@@ -314,12 +326,18 @@ pub fn model(arena: std.mem.Allocator, root: []const u8, build_dir: []const u8, 
         msg.* = try std.fmt.allocPrint(arena, "ninja -t compdb: {s}", .{@errorName(e)});
         return error.Build;
     };
+    // the entries by their commands (the first of each)
+    var by_command: Compdb = .empty;
+    for (entries) |e| if (e.command.len > 0) {
+        const g = try by_command.getOrPut(arena, e.command);
+        if (!g.found_existing) g.value_ptr.* = e;
+    };
     const out = try arena.alloc(Target, outputs.len);
     for (outputs, commands, out) |o, text, *t| {
         var lines: std.ArrayList([]const u8) = .empty;
         var it = std.mem.tokenizeAny(u8, text, "\r\n");
         while (it.next()) |l| if (std.mem.trim(u8, l, " \t").len > 0) try lines.append(arena, l);
-        t.* = try targetOf(arena, root, build_dir, o, lines.items, entries, msg);
+        t.* = try targetOf(arena, root, build_dir, o, lines.items, by_command, msg);
     }
     return out;
 }

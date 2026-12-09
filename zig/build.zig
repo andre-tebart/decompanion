@@ -59,7 +59,8 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = mod });
     const run_tests = b.addRunArtifact(tests);
-    // the opt-in cross-check (src/xcheck.zig) reads outside files: never cached when it is on
-    run_tests.has_side_effects = b.graph.environ_map.get("DCP_XCHECK_ROOT") != null;
+    // the opt-in cross-check (src/xcheck.zig) reads outside files: with it on, the tests run every time (inherited
+    // stdio: a step with side effects; has_side_effects is not read by this Zig's build runner)
+    if (b.graph.environ_map.get("DCP_XCHECK_ROOT") != null) run_tests.stdio = .inherit;
     b.step("test", "run the unit tests").dependOn(&run_tests.step);
 }

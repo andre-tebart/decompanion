@@ -1,0 +1,1035 @@
+//! A target's image against the original's, item by item of its address table (addrs.zig), by our link's /MAP and
+//! our objects.
+//!
+//! An item is placed in our image at its map address; a static datum (a VC6 map lists none) through its object
+//! section's placement: the map address of a listed symbol of that section less the symbol's offset in it, else the
+//! value of a DIR32 field of placed code pointing into the section (a section so placed may place others). Its extent
+//! is the object's: a function's (`coff.Obj.extent`: up to the next named symbol, a switch's `$L` tables included), a
+//! datum's up to the next named symbol of its section (a `$SG` string's too) or the section's end, a common's its
+//! size (the largest of our objects' tentative definitions).
+//!
+//! The item is `byte` when, over our extent at the table's address in the original:
+//! - every byte no relocation of ours rewrites is equal;
+//! - every relocated field (DIR32, REL32, DIR32NB) refers to the same thing: our target T lies in our item S (the
+//!   item of the relocation's symbol, else the placed item or library code holding T) at offset d, and the
+//!   original's field refers to table(S) + d (library code: to T itself). A target in no item (a string literal, a
+//!   function's static, a section-relative reference) translates through the nearest placed item at or before it in
+//!   its object section; without one it is unnamed data (up to the next symbol of its section): the original's field
+//!   must refer to data equal by these same rules (its own fields followed a few levels deep), whose bytes then count
+//!   as covered (`literal`). Else the reference is unresolved, the field a difference;
+//! - with base relocations in the original (a DLL): each field of ours has one exactly where the original has one;
+//! - no item outgrows its room in the original (up to its next item or library symbol); a function's original ends
+//!   where ours does: the bytes after ours up to the function alignment are fill (a contribution may start there,
+//!   unnamed library data for one: the uncovered ranges show what follows).
+//! Else it is `draft`: the bytes not shown equal (each such field counts its width), the first of them, the size
+//! difference. `missing`: no symbol of our link; `unplaced`: in our link, not placed by the rules above.
+//!
+//! Library code (a map symbol of an archive member, `LIBC:memmove.obj`, an import's `kernel32:KERNEL32.dll`) is not
+//! in the tables: assumed at the original's address, compared there byte for byte up to the next symbol of the map.
+//! Coverage: per section of the original, the bytes items, library code and unnamed data cover; the rest are gaps,
+//! classed by what the bytes are: linker-made tables (a data directory of the image, the import lookup tables and
+//! names), fill (int3 / nop runs), zeros, other.
+//!
+//! The work per object and the comparison of the items run in parallel (the shared state is read-only there; each
+//! task has its own arena and caches).
+
+const std = @import("std");
+const pe = @import("pe.zig");
+const coff = @import("coff.zig");
+const map = @import("map.zig");
+const addrs = @import("addrs.zig");
+
+pub const none = std.math.maxInt(u32);
+
+/// The parallel tasks of a phase (each a run of objects or items).
+const tasks = 24;
+
+/// VC6's: CL aligns its functions to it, LINK its COMDAT contributions.
+const function_alignment = 16;
+
+/// One of our objects: the map's name for it (the file's name, `bio.c.obj`), its unit (the source's stem).
+pub const Object = struct { name: []const u8, unit: []const u8, obj: coff.Obj };
+
+pub const Inputs = struct {
+    original: pe.Image,
+    ours: pe.Image,
+    map: map.Map,
+    table: []const addrs.Entry,
+    objects: []const Object,
+};
+
+pub const State = enum { byte, draft, missing, unplaced };
+
+pub const Item = struct {
+    addr: u32, // the original's (the table's)
+    name: []const u8, // the table's
+    state: State = .missing,
+    function: bool = false,
+    unit: ?[]const u8 = null,
+    ours: u32 = 0,
+    size: u32 = 0, // our extent
+    room: u32 = 0, // the original's: up to its next item or library symbol, or its section's end
+    diff: u32 = 0, // the bytes not shown equal
+    first: u32 = none, // the first of them (an offset)
+    grow: i64 = 0, // our size less the original's (0: it fits)
+    placed: bool = false,
+    library: bool = false, // a library symbol of our map: compared as library code
+    // the object symbol (obj none: a common or library code)
+    obj: u32 = none,
+    sym: u32 = 0,
+    sec: u16 = 0,
+    off: u32 = 0,
+};
+
+/// Library code: one address of the map's library symbols (the first name there).
+pub const Lib = struct { va: u32, size: u32, name: []const u8, object: []const u8, diff: u32 = 0 };
+
+pub const Kind = enum { item, library, literal, directory, fill, zero, other };
+
+pub const Gap = struct { lo: u32, hi: u32, kind: Kind, dir: u8 = 0 };
+
+/// A section of the original: its bytes by what covers them (gaps by their class).
+pub const Section = struct { name: []const u8, va: u32, size: u32, bytes: [@typeInfo(Kind).@"enum".field_names.len]u32 = @splat(0) };
+
+pub const Result = struct {
+    items: []Item,
+    libs: []Lib,
+    sections: []Section,
+    gaps: []Gap, // in address order; `item`, `library`, `literal` never
+};
+
+pub const directory_names = [16][]const u8{ "export", "import", "resource", "exception", "security", "basereloc", "debug", "copyright", "globalptr", "tls", "loadconfig", "boundimport", "iat", "delayimport", "com", "reserved" };
+
+const MapKind = enum(u8) { ours, common, library, absolute };
+const Res = union(enum) { unknown, item: u32, library, section: struct { obj: u32, sec: u16 }, none };
+const Iv = struct { lo: u32, hi: u32, kind: Kind };
+const Span = struct { lo: u32, hi: u32, item: u32 };
+const SecKey = struct { key: u64, item: u32 };
+
+/// What the work per object finds (its own arena's).
+const Prep = struct {
+    arena: std.heap.ArenaAllocator,
+    marks: coff.Marks = .{ .list = &.{} },
+    bases: []u32 = &.{}, // per section number: our address, none: unplaced
+    relocs: [][]const coff.Reloc = &.{}, // per section number: those that rewrite bytes, by offset
+    pairs: std.ArrayList([2]u32) = .empty, // (map symbol, symbol index): our symbols the map lists
+    commons: std.ArrayList(coff.Symbol) = .empty,
+    statics: std.ArrayList(u32) = .empty, // the named static symbols (no `$` label)
+    err: ?anyerror = null,
+};
+
+/// A task of the comparison: its items, its arena and caches, the unnamed data it found equal.
+const Worker = struct {
+    arena: std.heap.ArenaAllocator,
+    lo: usize,
+    hi: usize,
+    res: []?[]Res = &.{}, // per object, per symbol index: what a relocation against it refers to (made on first use)
+    verified: std.AutoHashMapUnmanaged(u64, bool) = .empty, // unnamed data compared: (ours << 32 | original's)
+    literals: std.ArrayList(Iv) = .empty,
+    err: ?anyerror = null,
+};
+
+const Ctx = struct {
+    in: Inputs,
+    items: []Item,
+    kind: []MapKind, // per map symbol
+    first: std.StringHashMapUnmanaged(u32) = .empty, // decorated name -> its first map symbol
+    next: []u32, // the next map symbol of the same name
+    msym: [][2]u32, // per map symbol of ours: its object and symbol index (none: not found)
+    item_of_map: []u32,
+    sym_item: std.AutoHashMapUnmanaged(u64, u32) = .empty, // (object << 32 | symbol index) -> placed item
+    preps: []Prep,
+    spans: []Span = &.{}, // placed items by our address
+    by_sec: []SecKey = &.{}, // placed items of an object section, by object, section, offset
+    libs: []Lib = &.{},
+    orig_sites: []u32 = &.{}, // the original's base relocations (sorted), empty without
+    our_sites: []u32 = &.{},
+};
+
+pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
+    const m = in.map;
+    var c: Ctx = .{
+        .in = in,
+        .items = try arena.alloc(Item, in.table.len),
+        .kind = try arena.alloc(MapKind, m.symbols.len),
+        .next = try arena.alloc(u32, m.symbols.len),
+        .msym = try arena.alloc([2]u32, m.symbols.len),
+        .item_of_map = try arena.alloc(u32, m.symbols.len),
+        .preps = try arena.alloc(Prep, in.objects.len),
+    };
+    @memset(c.msym, .{ none, 0 });
+    @memset(c.item_of_map, none);
+    for (c.preps) |*p| p.* = .{ .arena = .init(std.heap.smp_allocator) };
+    defer for (c.preps) |*p| p.arena.deinit();
+
+    // the map's symbols: whose, by name (each name's symbols chained in the map's order)
+    var by_obj: std.StringHashMapUnmanaged(void) = .empty;
+    for (in.objects) |o| try by_obj.put(arena, o.name, {});
+    try c.first.ensureTotalCapacity(arena, @intCast(m.symbols.len));
+    var mi = m.symbols.len;
+    while (mi > 0) {
+        mi -= 1;
+        const s = m.symbols[mi];
+        c.kind[mi] = if (s.section == 0) .absolute else if (std.mem.eql(u8, s.object, "<common>")) .common else if (by_obj.contains(s.object)) .ours else .library;
+        const g = c.first.getOrPutAssumeCapacity(s.name);
+        c.next[mi] = if (g.found_existing) g.value_ptr.* else none;
+        g.value_ptr.* = @intCast(mi);
+    }
+
+    // the objects, in parallel; meanwhile the table's names: a map symbol, else a static of an object
+    var group: std.Io.Group = .init;
+    const nprep = @min(c.preps.len, tasks);
+    for (0..nprep) |t| group.async(io, prepare, .{ &c, c.preps.len * t / nprep, c.preps.len * (t + 1) / nprep });
+    const names = try map.Names.init(arena, m);
+    var want: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
+    for (in.table, c.items, 0..) |e, *it, i| {
+        it.* = .{ .addr = e.addr, .name = e.name };
+        const k = names.index(e.symbol(), e.unit()) orelse {
+            const g = try want.getOrPut(arena, e.symbol());
+            if (!g.found_existing) g.value_ptr.* = .empty;
+            try g.value_ptr.append(arena, @intCast(i));
+            continue;
+        };
+        const s = m.symbols[k];
+        c.item_of_map[k] = @intCast(i);
+        it.state = .unplaced;
+        it.function = s.function;
+        it.ours = s.va;
+        switch (c.kind[k]) {
+            .library => it.library = true,
+            .common => it.unit = "<common>",
+            .ours, .absolute => {},
+        }
+    }
+    try group.await(io);
+    for (c.preps) |p| if (p.err) |e| return e;
+
+    // the objects' findings: their symbols in the map, commons' sizes, the static data the table names
+    var commons: std.StringHashMapUnmanaged(u32) = .empty;
+    for (c.preps, in.objects, 0..) |p, o, k| {
+        for (p.pairs.items) |x| if (c.msym[x[0]][0] == none) {
+            c.msym[x[0]] = .{ @intCast(k), x[1] };
+        };
+        for (p.commons.items) |s| {
+            const g = try commons.getOrPut(arena, s.name);
+            g.value_ptr.* = if (g.found_existing) @max(g.value_ptr.*, s.value) else s.value;
+        }
+        if (want.count() > 0) for (p.statics.items) |index| {
+            const s = o.obj.symbol(index);
+            const l = want.get(coff.undecorate(s.name)) orelse continue;
+            for (l.items) |i| {
+                if (c.items[i].obj != none) continue;
+                if (in.table[i].unit()) |u| if (!std.ascii.eqlIgnoreCase(u, o.unit)) continue;
+                c.items[i].obj = @intCast(k);
+                c.items[i].sym = index;
+                c.items[i].state = .unplaced;
+                break;
+            }
+        };
+    }
+
+    // the items' placement and extent
+    for (m.symbols, 0..) |s, k| {
+        const i = c.item_of_map[k];
+        if (i == none) continue;
+        const it = &c.items[i];
+        switch (c.kind[k]) {
+            .ours => {
+                const ms = c.msym[k];
+                if (ms[0] == none) continue; // its object or symbol not among ours: unplaced
+                it.obj = ms[0];
+                it.sym = ms[1];
+            },
+            .common => {
+                it.size = commons.get(s.name) orelse continue;
+                it.placed = true;
+            },
+            .library, .absolute => {},
+        }
+    }
+    for (c.items, 0..) |*it, i| {
+        if (it.obj == none) continue;
+        const o = &in.objects[it.obj];
+        const s = o.obj.symbol(it.sym);
+        const sec = o.obj.section(@intCast(s.secnum));
+        const base = c.preps[it.obj].bases[sec.number];
+        if (base == none) continue;
+        it.unit = o.unit;
+        it.sec = sec.number;
+        it.off = s.value;
+        it.ours = base +% s.value;
+        it.function = it.function or sec.code();
+        const marks = c.preps[it.obj].marks;
+        it.size = if (it.function) marks.extent(sec.number, sec.size, s.value).end - s.value else marks.dataEnd(sec.number, sec.size, s.value) - s.value;
+        it.placed = true;
+        try c.sym_item.put(arena, (@as(u64, it.obj) << 32) | it.sym, @intCast(i));
+    }
+
+    // library code: each address of the map's library symbols up to the next symbol of the map or placed item
+    var starts: std.ArrayList(u32) = .empty;
+    for (m.symbols, c.kind) |s, k| if (k != .absolute) try starts.append(arena, s.va);
+    for (c.items) |it| if (it.placed) try starts.append(arena, it.ours);
+    std.mem.sortUnstable(u32, starts.items, {}, std.sort.asc(u32));
+    var libs: std.ArrayList(Lib) = .empty;
+    for (m.symbols, c.kind, c.item_of_map) |s, k, i| {
+        if (k != .library) continue;
+        const size = libSize(&c, starts.items, s);
+        if (i != none) {
+            c.items[i].size = size;
+            c.items[i].placed = true;
+            continue;
+        }
+        try libs.append(arena, .{ .va = s.va, .size = size, .name = s.name, .object = s.object });
+    }
+    std.mem.sort(Lib, libs.items, {}, struct {
+        fn lt(_: void, a: Lib, b: Lib) bool {
+            return a.va < b.va;
+        }
+    }.lt);
+    var nl: usize = 0;
+    for (libs.items) |l| {
+        if (nl > 0 and libs.items[nl - 1].va == l.va) continue;
+        libs.items[nl] = l;
+        nl += 1;
+    }
+    c.libs = libs.items[0..nl];
+
+    // the placed items by our address, and by object section
+    var spans: std.ArrayList(Span) = .empty;
+    var by_sec: std.ArrayList(SecKey) = .empty;
+    for (c.items, 0..) |it, i| if (it.placed) {
+        try spans.append(arena, .{ .lo = it.ours, .hi = it.ours +| it.size, .item = @intCast(i) });
+        if (it.obj != none) try by_sec.append(arena, .{ .key = secKey(it.obj, it.sec, it.off), .item = @intCast(i) });
+    };
+    std.mem.sortUnstable(Span, spans.items, {}, struct {
+        fn lt(_: void, a: Span, b: Span) bool {
+            return a.lo < b.lo;
+        }
+    }.lt);
+    std.mem.sortUnstable(SecKey, by_sec.items, {}, struct {
+        fn lt(_: void, a: SecKey, b: SecKey) bool {
+            return a.key < b.key;
+        }
+    }.lt);
+    c.spans = spans.items;
+    c.by_sec = by_sec.items;
+
+    // the base relocations, when the original has them
+    if (in.original.directory(pe.dir.basereloc) != null) {
+        c.orig_sites = try sites(arena, in.original);
+        c.our_sites = try sites(arena, in.ours);
+    }
+
+    // the original's room of each item
+    for (c.items, 0..) |*it, i| {
+        const s = in.original.sectionOf(it.addr) orelse continue;
+        var end = s.va + sectionSize(s);
+        if (i + 1 < c.items.len) end = @min(end, c.items[i + 1].addr);
+        const l = firstLibAfter(c.libs, it.addr);
+        if (l < c.libs.len) end = @min(end, c.libs[l].va);
+        it.room = end - it.addr;
+    }
+
+    // the items, in parallel (each task a run of them: mostly one object's)
+    const ntasks = @min(c.items.len / 64 + 1, tasks);
+    const workers = try arena.alloc(Worker, ntasks);
+    for (workers, 0..) |*w, k| w.* = .{ .arena = .init(std.heap.smp_allocator), .lo = c.items.len * k / ntasks, .hi = c.items.len * (k + 1) / ntasks };
+    defer for (workers) |*w| w.arena.deinit();
+    group = .init;
+    for (workers) |*w| group.async(io, compareItems, .{ &c, w });
+    try group.await(io);
+    var literals: std.ArrayList(Iv) = .empty;
+    for (workers) |w| {
+        if (w.err) |e| return e;
+        try literals.appendSlice(arena, w.literals.items);
+    }
+
+    for (c.libs) |*l| {
+        var d: Diffs = .{};
+        try rawDiff(&c, arena, l.va, l.va, l.size, &d);
+        l.diff = d.n;
+    }
+    const cov = try coverage(&c, arena, literals.items);
+    return .{ .items = c.items, .libs = c.libs, .sections = cov.sections, .gaps = cov.gaps };
+}
+
+// ------------------------------------------------------------------------------------------------ an object
+
+/// The objects lo..hi.
+fn prepare(c: *const Ctx, lo: usize, hi: usize) void {
+    for (c.preps[lo..hi], lo..) |*p, k| prepareObject(c, k, p) catch |e| {
+        p.err = e;
+    };
+}
+
+/// An object's marks, the sections its map-listed symbols place, those DIR32 fields of placed sections place, its
+/// relocations by offset, its commons and named statics.
+fn prepareObject(c: *const Ctx, k: usize, p: *Prep) !void {
+    const a = p.arena.allocator();
+    const o = &c.in.objects[k];
+    const obj = &o.obj;
+    p.marks = try coff.Marks.init(a, obj);
+    const n = @as(usize, obj.nsections) + 1;
+    p.bases = try a.alloc(u32, n);
+    @memset(p.bases, none);
+    var it = obj.symbols();
+    while (it.next()) |s| {
+        if (s.common()) {
+            try p.commons.append(a, s);
+            continue;
+        }
+        if (s.secnum <= 0 or !s.named()) continue;
+        if (s.cls == coff.sym_class.static and s.name.len > 0 and s.name[0] != '$') try p.statics.append(a, s.index);
+        var j = c.first.get(s.name) orelse none;
+        while (j != none) : (j = c.next[j]) {
+            const ms = c.in.map.symbols[j];
+            if (c.kind[j] != .ours or !std.mem.eql(u8, ms.object, o.name)) continue;
+            try p.pairs.append(a, .{ j, s.index });
+            const sec: u16 = @intCast(s.secnum);
+            if (p.bases[sec] == none) p.bases[sec] = ms.va -% s.value;
+            break;
+        }
+    }
+    // the sections no listed symbol places, by DIR32 fields of placed ones (a section so placed may place others)
+    var open = false;
+    for (1..n) |x| {
+        const sec = obj.section(x);
+        if (p.bases[x] == none and !sec.discard() and sec.chars & 0x0200_0000 == 0) open = true; // not discardable
+    }
+    var changed = open;
+    while (changed) {
+        changed = false;
+        for (1..n) |x| {
+            if (p.bases[x] == none) continue;
+            const sec = obj.section(x);
+            for (0..sec.nrelocs) |j| {
+                const r = sec.reloc(j);
+                if (r.typ != coff.rel.dir32) continue;
+                const t = obj.symbol(r.symbol);
+                if (t.secnum <= 0 or p.bases[@intCast(t.secnum)] != none) continue;
+                p.bases[@intCast(t.secnum)] = c.in.ours.u32At(p.bases[x] +% r.offset) -% sec.addend(r) -% t.value;
+                changed = true;
+            }
+        }
+    }
+    // the relocations that rewrite bytes, by offset
+    p.relocs = try a.alloc([]const coff.Reloc, n);
+    p.relocs[0] = &.{};
+    for (1..n) |x| {
+        const sec = obj.section(x);
+        var l: std.ArrayList(coff.Reloc) = .empty;
+        if (!sec.discard() and sec.chars & 0x0200_0000 == 0) {
+            try l.ensureTotalCapacity(a, sec.nrelocs);
+            for (0..sec.nrelocs) |j| {
+                const r = sec.reloc(j);
+                if (r.width() > 0) l.appendAssumeCapacity(r);
+            }
+            std.mem.sortUnstable(coff.Reloc, l.items, {}, struct {
+                fn lt(_: void, u: coff.Reloc, v: coff.Reloc) bool {
+                    return u.offset < v.offset;
+                }
+            }.lt);
+        }
+        p.relocs[x] = l.items;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ the items
+
+fn compareItems(c: *const Ctx, w: *Worker) void {
+    compareRun(c, w) catch |e| {
+        w.err = e;
+    };
+}
+
+fn compareRun(c: *const Ctx, w: *Worker) !void {
+    w.res = try w.arena.allocator().alloc(?[]Res, c.in.objects.len);
+    @memset(w.res, null);
+    for (c.items[w.lo..w.hi], w.lo..) |*it, i| if (it.placed) try compareItem(c, w, it, @intCast(i));
+}
+
+fn compareItem(c: *const Ctx, w: *Worker, it: *Item, self: u32) !void {
+    const a = w.arena.allocator();
+    const n = it.size;
+    var d: Diffs = .{};
+    if (it.obj == none) {
+        try rawDiff(c, a, it.ours, it.addr, n, &d);
+    } else {
+        try compareRange(c, w, it.obj, it.sec, it.off, n, it.ours, it.addr, self, 0, &d);
+        // a DLL's base relocations: where the original has them (a field already differing counts once)
+        if (c.orig_sites.len > 0) {
+            var p = lowerBound(c.our_sites, it.ours);
+            var q = lowerBound(c.orig_sites, it.addr);
+            while (true) {
+                const x = if (p < c.our_sites.len and c.our_sites[p] -% it.ours < n) c.our_sites[p] - it.ours else none;
+                const y = if (q < c.orig_sites.len and c.orig_sites[q] -% it.addr < n) c.orig_sites[q] - it.addr else none;
+                if (x == none and y == none) break;
+                const z = @min(x, y);
+                if (x == y) {
+                    p += 1;
+                    q += 1;
+                    continue;
+                }
+                if (x < y) p += 1 else q += 1;
+                if (std.mem.indexOfScalar(u32, d.fields.items, z) == null) d.add(z, 4);
+            }
+        }
+    }
+    it.diff = d.n;
+    it.first = d.first;
+    // the size: no item outgrows its room; a function's original ends where ours does (fill up to the function
+    // alignment: another contribution may start there)
+    if (n > it.room) {
+        it.grow = @as(i64, n) - it.room;
+    } else if (it.function and n < it.room) {
+        const end = @min(it.room, std.mem.alignForward(u32, it.addr + n, function_alignment) - it.addr);
+        const tail = try view(a, &c.in.original, it.addr + n, end - n);
+        if (tail) |x| if (!isFill(x)) {
+            var e = x.len;
+            while (e > 0 and (x[e - 1] == 0xcc or x[e - 1] == 0x90)) e -= 1;
+            it.grow = -@as(i64, @intCast(e));
+        };
+    }
+    if (it.grow != 0) it.first = @min(it.first, @min(n, it.room));
+    it.state = if (it.diff == 0 and it.grow == 0) .byte else .draft;
+}
+
+/// The differences of a range: the bytes not shown equal, the first of them, the relocated fields among them.
+const Diffs = struct {
+    n: u32 = 0,
+    first: u32 = none,
+    fields: std.ArrayList(u32) = .empty,
+
+    fn add(d: *Diffs, k: u32, n: u32) void {
+        d.n += n;
+        d.first = @min(d.first, k);
+    }
+};
+
+/// Our n bytes at `ours` against the original's at `orig`, byte for byte.
+fn rawDiff(c: *const Ctx, a: std.mem.Allocator, ours: u32, orig: u32, n: u32, d: *Diffs) !void {
+    const x = try view(a, &c.in.ours, ours, n);
+    const y = try view(a, &c.in.original, orig, n);
+    if (x == null and y == null) return;
+    if (x != null and y != null and std.mem.eql(u8, x.?, y.?)) return;
+    for (0..n) |k| if (at(x, k) != at(y, k)) d.add(@intCast(k), 1);
+}
+
+/// n bytes of an object section from `off`, ours placed at `ours`, against the original's at `orig`: the bytes no
+/// relocation rewrites equal, each relocated field referring to the same thing (unnamed data it refers to compared
+/// the same way, `depth` levels deep). `self`: the item the range is (none for unnamed data).
+fn compareRange(c: *const Ctx, w: *Worker, k_obj: u32, sec_n: u16, off: u32, n: u32, ours: u32, orig: u32, self: u32, depth: u8, d: *Diffs) error{OutOfMemory}!void {
+    const a = w.arena.allocator();
+    const x = try view(a, &c.in.ours, ours, n);
+    const y = try view(a, &c.in.original, orig, n);
+    // the relocated fields of the range, in offset order
+    const all = c.preps[k_obj].relocs[sec_n];
+    var lo: usize = 0;
+    var hi: usize = all.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (all[mid].offset < off) lo = mid + 1 else hi = mid;
+    }
+    hi = lo;
+    while (hi < all.len and all[hi].offset + all[hi].width() <= off + n) hi += 1;
+    const fields = all[lo..hi];
+    // the bytes no field covers
+    const same = (x == null and y == null) or (x != null and y != null and std.mem.eql(u8, x.?, y.?));
+    if (!same) {
+        var f: usize = 0;
+        var k: u32 = 0;
+        while (k < n) : (k += 1) {
+            while (f < fields.len and fields[f].offset - off + fields[f].width() <= k) f += 1;
+            if (f < fields.len and fields[f].offset - off <= k) continue;
+            if (at(x, k) != at(y, k)) d.add(k, 1);
+        }
+    }
+    // the fields: the same thing on both sides
+    for (fields) |r| {
+        const k = r.offset - off;
+        const v = rd32(x, k);
+        const u = rd32(y, k);
+        const t, const target = switch (r.typ) {
+            coff.rel.dir32 => .{ v, u },
+            coff.rel.rel32 => .{ ours +% k +% 4 +% v, orig +% k +% 4 +% u },
+            coff.rel.dir32nb => .{ v +% c.in.ours.base, u +% c.in.original.base },
+            else => continue, // SECTION / SECREL: debug information
+        };
+        const ok = switch (try expect(c, w, k_obj, r, t, self)) {
+            .addr => |e| e == target,
+            .unnamed => |un| depth < 4 and try unnamed(c, w, un, t, target, depth + 1),
+            .none => false,
+        };
+        if (!ok) {
+            d.add(k, r.width());
+            try d.fields.append(a, k);
+        }
+    }
+}
+
+const Unnamed = struct { obj: u32, sec: u16, off: u32, len: u32 };
+const Expect = union(enum) { addr: u32, unnamed: Unnamed, none };
+
+/// The original's address a relocation against `r.symbol` of object `k` must refer to, ours referring to `t` (from
+/// item `self`, none from unnamed data); or the unnamed data (a string literal, a function's static) it refers to.
+fn expect(c: *const Ctx, w: *Worker, k: u32, r: coff.Reloc, t: u32, self: u32) !Expect {
+    const res = try resolve(c, w, k, r.symbol);
+    switch (res) {
+        .item => |i| return .{ .addr = translate(c, i, t) },
+        .library => return .{ .addr = t },
+        else => {},
+    }
+    if (self != none and t -% c.items[self].ours < c.items[self].size) return .{ .addr = translate(c, self, t) };
+    if (itemAt(c, t)) |i| return .{ .addr = translate(c, i, t) };
+    const l = firstLibAfter(c.libs, t);
+    if (l > 0 and t - c.libs[l - 1].va < c.libs[l - 1].size) return .{ .addr = t };
+    const os = switch (res) {
+        .section => |s| s,
+        else => return .none,
+    };
+    const base = c.preps[os.obj].bases[os.sec];
+    if (base == none) return .none;
+    const off = t -% base;
+    if (preceding(c, os.obj, os.sec, off)) |i| return .{ .addr = c.items[i].addr +% (off - c.items[i].off) };
+    // unnamed: up to the next symbol of its section
+    const sec = c.in.objects[os.obj].obj.section(os.sec);
+    if (off >= sec.size) return .none;
+    return .{ .unnamed = .{ .obj = os.obj, .sec = os.sec, .off = off, .len = c.preps[os.obj].marks.dataEnd(os.sec, sec.size, off) - off } };
+}
+
+/// What a relocation against a symbol of an object refers to: an item, library code, an object section.
+fn resolve(c: *const Ctx, w: *Worker, k: u32, index: u32) !Res {
+    if (c.sym_item.get((@as(u64, k) << 32) | index)) |i| return .{ .item = i };
+    const cache = w.res[k] orelse blk: {
+        const r = try w.arena.allocator().alloc(Res, c.in.objects[k].obj.nsym);
+        @memset(r, .unknown);
+        w.res[k] = r;
+        break :blk r;
+    };
+    if (cache[index] != .unknown) return cache[index];
+    const s = c.in.objects[k].obj.symbol(index);
+    var r: Res = .none;
+    // a symbol of this object, unless an external one of a section the link dropped (another object's COMDAT won)
+    if (s.secnum > 0 and (!s.external() or c.preps[k].bases[@intCast(s.secnum)] != none)) {
+        r = .{ .section = .{ .obj = k, .sec = @intCast(s.secnum) } };
+    } else if (c.first.get(s.name)) |j| {
+        const i = c.item_of_map[j];
+        if (i != none and c.items[i].placed) {
+            r = .{ .item = i };
+        } else if (c.kind[j] == .library) {
+            r = .library;
+        } else if (c.msym[j][0] != none) {
+            const o = c.msym[j][0];
+            r = .{ .section = .{ .obj = o, .sec = @intCast(c.in.objects[o].obj.symbol(c.msym[j][1]).secnum) } };
+        }
+    }
+    cache[index] = r;
+    return r;
+}
+
+fn translate(c: *const Ctx, i: u32, t: u32) u32 {
+    return c.items[i].addr +% (t -% c.items[i].ours);
+}
+
+/// The placed item holding our address t.
+fn itemAt(c: *const Ctx, t: u32) ?u32 {
+    var lo: usize = 0;
+    var hi: usize = c.spans.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (c.spans[mid].lo <= t) lo = mid + 1 else hi = mid;
+    }
+    if (lo == 0 or t >= c.spans[lo - 1].hi) return null;
+    return c.spans[lo - 1].item;
+}
+
+/// The placed item of an object section at or before an offset in it.
+fn preceding(c: *const Ctx, obj: u32, sec: u16, off: u32) ?u32 {
+    const key = secKey(obj, sec, off);
+    var lo: usize = 0;
+    var hi: usize = c.by_sec.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (c.by_sec[mid].key <= key) lo = mid + 1 else hi = mid;
+    }
+    if (lo == 0 or c.by_sec[lo - 1].key >> 32 != key >> 32) return null;
+    return c.by_sec[lo - 1].item;
+}
+
+/// An object section and an offset in it, ordered.
+fn secKey(obj: u32, sec: u16, off: u32) u64 {
+    return (@as(u64, obj) << 48) | (@as(u64, sec) << 32) | off;
+}
+
+/// Unnamed data of ours at `t` against the original's at `target`: when equal, its bytes are covered.
+fn unnamed(c: *const Ctx, w: *Worker, u: Unnamed, t: u32, target: u32, depth: u8) error{OutOfMemory}!bool {
+    const key = (@as(u64, t) << 32) | target;
+    if (w.verified.get(key)) |ok| return ok;
+    var d: Diffs = .{};
+    try compareRange(c, w, u.obj, u.sec, u.off, u.len, t, target, none, depth, &d);
+    const a = w.arena.allocator();
+    if (d.n == 0) try w.literals.append(a, .{ .lo = target, .hi = target +| u.len, .kind = .literal });
+    try w.verified.put(a, key, d.n == 0);
+    return d.n == 0;
+}
+
+/// VC6's fill between functions: int3 and nop runs, and CL's two- and three-byte alignment forms.
+pub fn isFill(b: []const u8) bool {
+    var k: usize = 0;
+    while (k < b.len) {
+        if (b[k] == 0xcc or b[k] == 0x90) {
+            k += 1;
+        } else if (std.mem.startsWith(u8, b[k..], "\x8b\xff")) {
+            k += 2;
+        } else if (std.mem.startsWith(u8, b[k..], "\x8d\x49\x00")) {
+            k += 3;
+        } else return false;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------------------------------------ helpers
+
+/// n bytes of an image at va: a slice of the file, else read; null when they are all the loader's zeros.
+fn view(a: std.mem.Allocator, img: *const pe.Image, va: u32, n: u32) !?[]const u8 {
+    if (n == 0) return "";
+    if (img.bytes(va, n)) |b| return b;
+    if (img.unbacked(va, n)) return null;
+    const buf = try a.alloc(u8, n);
+    img.read(va, buf);
+    return buf;
+}
+
+fn at(b: ?[]const u8, k: usize) u8 {
+    return if (b) |x| x[k] else 0;
+}
+
+fn rd32(b: ?[]const u8, k: usize) u32 {
+    const x = b orelse return 0;
+    return std.mem.readInt(u32, x[k..][0..4], .little);
+}
+
+/// A section's size in memory (its virtual size, else its raw size).
+fn sectionSize(s: pe.Section) u32 {
+    return if (s.vsize != 0) s.vsize else s.raw_size;
+}
+
+/// The extent of library code at a map symbol: up to the next start, within the map's section contribution.
+fn libSize(c: *const Ctx, starts: []const u32, s: map.Symbol) u32 {
+    var lo: usize = 0;
+    var hi: usize = starts.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (starts[mid] <= s.va) lo = mid + 1 else hi = mid;
+    }
+    var end: u32 = if (lo < starts.len) starts[lo] else none;
+    if (s.section >= 1 and s.section <= c.in.ours.nsections) {
+        const sva = c.in.ours.section(s.section - 1).va;
+        for (c.in.map.sections) |g| if (g.index == s.section and g.start <= s.offset and s.offset < g.start + g.length) {
+            end = @min(end, sva + g.start + g.length);
+        };
+    }
+    return if (end != none and end > s.va) end - s.va else 0;
+}
+
+fn firstLibAfter(libs: []const Lib, va: u32) usize {
+    var lo: usize = 0;
+    var hi: usize = libs.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (libs[mid].va <= va) lo = mid + 1 else hi = mid;
+    }
+    return lo;
+}
+
+fn sites(arena: std.mem.Allocator, img: pe.Image) ![]u32 {
+    var l: std.ArrayList(u32) = .empty;
+    var it = img.relocations();
+    while (it.next()) |s| try l.append(arena, s.va);
+    std.mem.sortUnstable(u32, l.items, {}, std.sort.asc(u32));
+    return l.items;
+}
+
+fn lowerBound(xs: []const u32, v: u32) usize {
+    var lo: usize = 0;
+    var hi: usize = xs.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (xs[mid] < v) lo = mid + 1 else hi = mid;
+    }
+    return lo;
+}
+
+// ------------------------------------------------------------------------------------------------ coverage
+
+fn coverage(c: *const Ctx, arena: std.mem.Allocator, literals: []const Iv) !struct { sections: []Section, gaps: []Gap } {
+    const img = &c.in.original;
+    var ivs: std.ArrayList(Iv) = .empty;
+    for (c.items) |it| if (it.placed) try ivs.append(arena, .{ .lo = it.addr, .hi = it.addr +| it.size, .kind = .item });
+    for (c.libs) |l| try ivs.append(arena, .{ .lo = l.va, .hi = l.va +| l.size, .kind = .library });
+    try ivs.appendSlice(arena, literals);
+    std.mem.sortUnstable(Iv, ivs.items, {}, struct {
+        fn lt(_: void, a: Iv, b: Iv) bool {
+            return a.lo < b.lo or (a.lo == b.lo and @backingInt(a.kind) < @backingInt(b.kind));
+        }
+    }.lt);
+    var dirs: std.ArrayList(Gap) = .empty;
+    for (0..16) |k| if (img.directory(k)) |d| if (d.va != 0 and d.size > 0)
+        try dirs.append(arena, .{ .lo = d.va, .hi = d.va +| d.size, .kind = .directory, .dir = @intCast(k) });
+    try importTables(img, arena, &dirs);
+    std.mem.sortUnstable(Gap, dirs.items, {}, struct {
+        fn lt(_: void, a: Gap, b: Gap) bool {
+            return a.lo < b.lo;
+        }
+    }.lt);
+
+    var sections = try arena.alloc(Section, img.nsections);
+    var gaps: std.ArrayList(Gap) = .empty;
+    var j: usize = 0;
+    for (0..img.nsections) |k| {
+        const s = img.section(k);
+        const lo = s.va;
+        const hi = s.va + sectionSize(s);
+        var sec: Section = .{ .name = s.name, .va = lo, .size = hi - lo };
+        var cur = lo;
+        while (j < ivs.items.len and ivs.items[j].hi <= lo) j += 1;
+        var i = j;
+        while (i < ivs.items.len and ivs.items[i].lo < hi) : (i += 1) {
+            const v = ivs.items[i];
+            const start = @max(v.lo, cur);
+            const end = @min(v.hi, hi);
+            if (end <= start) continue;
+            if (start > cur) try gap(img, arena, &gaps, &sec, dirs.items, cur, start);
+            sec.bytes[@backingInt(v.kind)] += end - start;
+            cur = end;
+        }
+        if (cur < hi) try gap(img, arena, &gaps, &sec, dirs.items, cur, hi);
+        sections[k] = sec;
+    }
+    return .{ .sections = sections, .gaps = gaps.items };
+}
+
+/// The import machinery outside the import directory's descriptors: per descriptor its lookup table, its DLL's
+/// name, its hint/name entries (each padded to an even length), as the import directory's.
+fn importTables(img: *const pe.Image, arena: std.mem.Allocator, dirs: *std.ArrayList(Gap)) !void {
+    const d = img.directory(pe.dir.import) orelse return;
+    var desc: u32 = d.va;
+    while (true) : (desc += 20) {
+        const ilt = img.u32At(desc);
+        const name = img.u32At(desc + 12);
+        const iat = img.u32At(desc + 16);
+        if (name == 0 and iat == 0) break;
+        const n: u32 = @intCast(img.cstr(img.base +% name).len);
+        try dirs.append(arena, .{ .lo = img.base +% name, .hi = img.base +% name +% ((n + 1 + 1) & ~@as(u32, 1)), .kind = .directory, .dir = pe.dir.import });
+        if (ilt == 0) continue;
+        var k: u32 = 0;
+        while (true) : (k += 1) {
+            const e = img.u32At(img.base +% ilt +% 4 * k);
+            if (e == 0) break;
+            if (e & 0x8000_0000 != 0) continue;
+            const len: u32 = @intCast(img.cstr(img.base +% e +% 2).len);
+            try dirs.append(arena, .{ .lo = img.base +% e, .hi = img.base +% e +% ((2 + len + 1 + 1) & ~@as(u32, 1)), .kind = .directory, .dir = pe.dir.import });
+        }
+        try dirs.append(arena, .{ .lo = img.base +% ilt, .hi = img.base +% ilt +% 4 * (k + 1), .kind = .directory, .dir = pe.dir.import });
+    }
+}
+
+/// An uncovered range: the parts in linker-made tables, the rest by its bytes.
+fn gap(img: *const pe.Image, arena: std.mem.Allocator, gaps: *std.ArrayList(Gap), sec: *Section, dirs: []const Gap, lo: u32, hi: u32) !void {
+    var cur = lo;
+    for (dirs) |d| {
+        if (d.hi <= cur or d.lo >= hi) continue;
+        if (d.lo > cur) try classify(img, arena, gaps, sec, cur, d.lo);
+        const start = @max(d.lo, cur);
+        const end = @min(d.hi, hi);
+        sec.bytes[@backingInt(Kind.directory)] += end - start;
+        cur = end;
+        if (gaps.items.len > 0) {
+            const p = &gaps.items[gaps.items.len - 1];
+            if (p.hi == start and p.kind == .directory and p.dir == d.dir) {
+                p.hi = end;
+                continue;
+            }
+        }
+        try gaps.append(arena, .{ .lo = start, .hi = end, .kind = .directory, .dir = d.dir });
+    }
+    if (cur < hi) try classify(img, arena, gaps, sec, cur, hi);
+}
+
+fn classify(img: *const pe.Image, arena: std.mem.Allocator, gaps: *std.ArrayList(Gap), sec: *Section, lo: u32, hi: u32) !void {
+    const b = try view(arena, img, lo, hi - lo);
+    const kind: Kind = if (b == null or std.mem.allEqual(u8, b.?, 0)) .zero else if (isFill(b.?)) .fill else .other;
+    sec.bytes[@backingInt(kind)] += hi - lo;
+    if (gaps.items.len > 0) {
+        const p = &gaps.items[gaps.items.len - 1];
+        if (p.hi == lo and p.kind == kind) {
+            p.hi = hi;
+            return;
+        }
+    }
+    try gaps.append(arena, .{ .lo = lo, .hi = hi, .kind = kind });
+}
+
+// ------------------------------------------------------------------------------------------------ tests
+
+/// One object `a.c.obj`: f reads x (DIR32) and calls g (REL32), g pushes an unnamed literal (DIR32 to its own
+/// section, placed by that field), x and the static st share .data, u is a static of a section nothing places. The
+/// map lists f, g, x and the library function memcpy; the table f, g, x, st, a name of no symbol, u.
+const tst = struct {
+    const pt = pe.testpe;
+    const map_text =
+        \\ test
+        \\
+        \\ Timestamp is 3f7a8411 (Wed Oct 01 09:36:49 2003)
+        \\
+        \\ Preferred load address is 10000000
+        \\
+        \\ Start         Length     Name                   Class
+        \\ 0001:00000000 00000030H .text                   CODE
+        \\ 0002:00000000 00000200H .data                   DATA
+        \\
+        \\  Address         Publics by Value              Rva+Base     Lib:Object
+        \\
+        \\ 0001:00000000       _f                         10001000 f   a.c.obj
+        \\ 0001:00000010       _g                         10001010 f   a.c.obj
+        \\ 0001:00000020       _memcpy                    10001020 f   LIBC:memcpy.obj
+        \\ 0002:00000180       _x                         10002180     a.c.obj
+        \\
+        \\ entry point at        0001:00000000
+        \\
+    ;
+    const f_code = [_]u8{ 0xa1, 0, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc };
+    const g_code = [_]u8{ 0x68, 0, 0, 0, 0, 0xc3 };
+    const table = [_]addrs.Entry{
+        .{ .addr = 0x1000_1000, .name = "f", .line = 1 },
+        .{ .addr = 0x1000_1010, .name = "g", .line = 2 },
+        .{ .addr = 0x1000_2180, .name = "x", .line = 3 },
+        .{ .addr = 0x1000_2184, .name = "st", .line = 4 },
+        .{ .addr = 0x1000_2190, .name = "nothere", .line = 5 },
+        .{ .addr = 0x1000_2194, .name = "u", .line = 6 },
+    };
+
+    /// Our image: f, g at 0x10001000; memcpy's 8 bytes at 0x10001020 (its extent: up to the map's contribution end
+    /// 0x10001030); a stray byte at 0x10001040; x, st at
+    /// 0x10002180, the literal "hi" at 0x100021a0; base relocations at f's and g's DIR32 fields.
+    fn ours() [0xa00]u8 {
+        var d = pt.build(&(f_code ++ g_code), &.{ 0x3001, 0x3011 });
+        pt.put32(&d, 0x401, 0x1000_2180);
+        pt.put32(&d, 0x406, 6);
+        pt.put32(&d, 0x411, 0x1000_21a0);
+        @memset(d[0x416..0x420], 0xcc);
+        @memcpy(d[0x420..0x428], "\x55\x8b\xec\x5d\xc3\xcc\xcc\xcc");
+        d[0x440] = 0x12;
+        pt.put32(&d, 0x780, 0x1122_3344);
+        pt.put32(&d, 0x784, 5);
+        @memcpy(d[0x7a0..0x7a3], "hi\x00");
+        return d;
+    }
+
+    fn object(buf: []u8) !coff.Obj {
+        const T = coff.testobj;
+        const c = coff.sym_class;
+        return coff.Obj.parse(T.build(buf, &.{
+            .{ .name = ".text", .chars = 0x6030_0020, .data = &(f_code ++ g_code), .relocs = &.{
+                .{ .offset = 1, .symbol = 2, .typ = coff.rel.dir32 },
+                .{ .offset = 6, .symbol = 1, .typ = coff.rel.rel32 },
+                .{ .offset = 17, .symbol = 5, .typ = coff.rel.dir32 },
+            } },
+            .{ .name = ".data", .chars = 0xc030_0040, .data = "\x44\x33\x22\x11\x05\x00\x00\x00" },
+            .{ .name = ".rdata", .chars = 0x4030_0040, .data = "zz\x00\x00" },
+            .{ .name = ".rdata", .chars = 0x4030_0040, .data = "hi\x00\x00" },
+        }, &.{
+            .{ .name = "_f", .secnum = 1, .typ = 0x20, .cls = c.external }, // 0
+            .{ .name = "_g", .value = 16, .secnum = 1, .typ = 0x20, .cls = c.external }, // 1
+            .{ .name = "_x", .secnum = 2, .cls = c.external }, // 2
+            .{ .name = "_st", .value = 4, .secnum = 2, .cls = c.static }, // 3
+            .{ .name = "_u", .secnum = 3, .cls = c.static }, // 4
+            .{ .name = "$SG10", .secnum = 4, .cls = c.static }, // 5
+        }));
+    }
+
+    /// The comparison of our image against `original`.
+    fn run(arena: std.mem.Allocator, ours_img: []const u8, original: []const u8) !Result {
+        const buf = try arena.alloc(u8, 2048);
+        const objects = try arena.dupe(Object, &.{.{ .name = "a.c.obj", .unit = "a", .obj = try object(buf) }});
+        return compare.run(arena, std.testing.io, .{
+            .original = try pe.Image.parse(original),
+            .ours = try pe.Image.parse(ours_img),
+            .map = try map.parse(arena, map_text),
+            .table = &table,
+            .objects = objects,
+        });
+    }
+
+    fn states(r: Result) [table.len]State {
+        var s: [table.len]State = undefined;
+        for (r.items, &s) |it, *x| x.* = it.state;
+        return s;
+    }
+};
+const compare = @This();
+
+test "items: byte, missing, unplaced; library code; unnamed data; coverage" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const ours = tst.ours();
+    // the original: the same, but the literal elsewhere (0x100021b0)
+    var orig = ours;
+    tst.pt.put32(&orig, 0x411, 0x1000_21b0);
+    @memset(orig[0x7a0..0x7a3], 0);
+    @memcpy(orig[0x7b0..0x7b3], "hi\x00");
+    const r = try tst.run(a.allocator(), &ours, &orig);
+    try std.testing.expectEqual([_]State{ .byte, .byte, .byte, .byte, .missing, .unplaced }, tst.states(r));
+    try std.testing.expectEqual(@as(u32, 16), r.items[0].size);
+    try std.testing.expectEqual(@as(u32, 0x1000_2184), r.items[3].ours); // st: through x's section
+    try std.testing.expectEqual(@as(usize, 1), r.libs.len);
+    try std.testing.expectEqual(@as(u32, 0x10), r.libs[0].size);
+    try std.testing.expectEqual(@as(u32, 0), r.libs[0].diff);
+    // .text: items 0x16, library 0x10, fill 0x1016..0x1020, the rest (with the stray byte) one range of other
+    const text = r.sections[0];
+    try std.testing.expectEqual(@as(u32, 0x16), text.bytes[@backingInt(Kind.item)]);
+    try std.testing.expectEqual(@as(u32, 0x10), text.bytes[@backingInt(Kind.library)]);
+    try std.testing.expectEqual(@as(u32, 10), text.bytes[@backingInt(Kind.fill)]);
+    try std.testing.expectEqual(@as(u32, 0x1d0), text.bytes[@backingInt(Kind.other)]);
+    try std.testing.expectEqual(Gap{ .lo = 0x1000_1016, .hi = 0x1000_1020, .kind = .fill }, r.gaps[0]);
+    try std.testing.expectEqual(Gap{ .lo = 0x1000_1030, .hi = 0x1000_1200, .kind = .other }, r.gaps[1]);
+    // .data: the literal at the original's address covered, the import and export tables directories
+    const data = r.sections[1];
+    try std.testing.expectEqual(@as(u32, 4), data.bytes[@backingInt(Kind.literal)]);
+    try std.testing.expect(data.bytes[@backingInt(Kind.directory)] >= 0x3c + 0x80);
+}
+
+test "items: draft by a byte, a reference, a literal, a base relocation, the size" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const ours = tst.ours();
+    const cases = [_]struct { off: usize, v: u32, len: u8, item: usize, diff: u32, first: u32 }{
+        .{ .off = 0x40a, .v = 0xc2, .len = 1, .item = 0, .diff = 1, .first = 10 }, // f's ret
+        .{ .off = 0x401, .v = 0x1000_2184, .len = 4, .item = 0, .diff = 4, .first = 1 }, // f reads st, not x
+        .{ .off = 0x406, .v = 7, .len = 4, .item = 0, .diff = 4, .first = 6 }, // f calls g+1
+        .{ .off = 0x7a1, .v = 'o', .len = 1, .item = 1, .diff = 4, .first = 1 }, // the literal says "ho"
+        .{ .off = 0x784, .v = 6, .len = 1, .item = 3, .diff = 1, .first = 0 }, // st's initializer
+        .{ .off = 0x420, .v = 0x56, .len = 1, .item = none, .diff = 1, .first = 0 }, // memcpy
+        .{ .off = 0x80a, .v = 0, .len = 2, .item = 1, .diff = 4, .first = 1 }, // no base relocation at g's field
+        .{ .off = 0x416, .v = 0x90c3, .len = 2, .item = 1, .diff = 0, .first = 6 }, // the original's g is longer
+    };
+    for (cases) |cs| {
+        var orig = ours;
+        switch (cs.len) {
+            1 => orig[cs.off] = @intCast(cs.v),
+            2 => std.mem.writeInt(u16, orig[cs.off..][0..2], @intCast(cs.v), .little),
+            else => tst.pt.put32(&orig, cs.off, cs.v),
+        }
+        const r = try tst.run(a.allocator(), &ours, &orig);
+        if (cs.item == none) {
+            try std.testing.expectEqual(cs.diff, r.libs[0].diff);
+            continue;
+        }
+        const it = r.items[cs.item];
+        errdefer std.debug.print("case at 0x{x}: {any}\n", .{ cs.off, it });
+        try std.testing.expectEqual(State.draft, it.state);
+        try std.testing.expectEqual(cs.diff, it.diff);
+        try std.testing.expectEqual(cs.first, it.first);
+        for (r.items, 0..) |o, k| if (k != cs.item and k < 4) try std.testing.expectEqual(State.byte, o.state);
+    }
+}
