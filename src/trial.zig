@@ -12,7 +12,7 @@
 //! to what it must: a symbol by its name through the table (an item's original address, a library symbol without
 //! an entry at its own address, an absolute symbol's value, a static of the unit by `unit:name`), a label inside the
 //! function at the same offset of the original's, unnamed data (a string literal) by its bytes where the original's
-//! field points; no outgrowing the room, the tail up to the alignment fill. The rows as compare.zig's items.
+//! field points; the size by compare.growth. The rows as compare.zig's items.
 
 const std = @import("std");
 const coff = @import("coff.zig");
@@ -217,20 +217,7 @@ pub fn judge(arena: std.mem.Allocator, c: *const compare.Ctx, it: compare.Item, 
     var t: Ctx = .{ .c = c, .arena = arena, .obj = obj, .marks = marks, .unit = it.unit orelse "", .fn_sec = sec.number, .fn_off = e.start, .fn_len = n, .fn_addr = it.addr };
     var o: Outcome = .{ .state = .draft, .size = n };
     try range(&t, sec, e.start, n, it.addr, 0, &o);
-    // the size, as compare.zig's
-    if (n > it.room) {
-        o.grow = @as(i64, n) - it.room;
-    } else if (n < it.room) {
-        const al = compare.alignment(sec.chars);
-        const end = @min(it.room, std.mem.alignForward(u32, it.addr + n, al) - it.addr);
-        const x = try arena.alloc(u8, end - n);
-        c.in.original.read(it.addr + n, x);
-        if (!compare.isFill(x)) {
-            var k = x.len;
-            while (k > 0 and (x[k - 1] == 0xcc or x[k - 1] == 0x90)) k -= 1;
-            o.grow = -@as(i64, @intCast(k));
-        }
-    }
+    o.grow = try compare.growth(c, arena, &it, n, true, compare.alignment(sec.chars));
     if (o.grow != 0) o.first = @min(o.first, @min(n, it.room));
     o.state = if (o.diff == 0 and o.grow == 0) .byte else .draft;
     return o;

@@ -557,19 +557,9 @@ fn compareItem(c: *const Ctx, w: *Worker, it: *Item, self: u32) !void {
     }
     it.diff = d.n;
     it.first = d.first;
-    // the size: no item outgrows its room; a function's original ends where ours does (fill up to the alignment of
-    // its contribution, or up to where our next symbol starts: a contribution of lesser alignment may follow at once)
-    if (n > it.room) {
-        it.grow = @as(i64, n) - it.room;
-    } else if (it.function and n < it.room) {
+    if (it.function or n > it.room) {
         const al = if (it.obj == none) function_alignment else alignment(c.in.objects[it.obj].obj.section(it.sec).chars);
-        const end = @min(@min(it.room, std.mem.alignForward(u32, it.addr + n, al) - it.addr), @max(n, nextStart(c.starts, it.ours) -% it.ours));
-        const tail = try view(a, &c.in.original, it.addr + n, end - n);
-        if (tail) |x| if (!isFill(x)) {
-            var e = x.len;
-            while (e > 0 and (x[e - 1] == 0xcc or x[e - 1] == 0x90)) e -= 1;
-            it.grow = -@as(i64, @intCast(e));
-        };
+        it.grow = try growth(c, a, it, n, it.function, al);
     }
     if (it.grow != 0) it.first = @min(it.first, @min(n, it.room));
     it.state = if (it.diff == 0 and it.grow == 0) .byte else .draft;
@@ -958,6 +948,20 @@ fn libSize(c: *const Ctx, starts: []const u32, s: map.Symbol) u32 {
         };
     }
     return if (end != none and end > s.va) end - s.va else 0;
+}
+
+/// The size of item `it` at `n` bytes against the original's: no item outgrows its room; a function's original ends
+/// where ours does, in fill up to the alignment `al` of its contribution or up to where our next symbol starts (a
+/// contribution of lesser alignment may follow at once). The bytes grown (negative: the original's are longer).
+pub fn growth(c: *const Ctx, a: std.mem.Allocator, it: *const Item, n: u32, function: bool, al: u32) !i64 {
+    if (n > it.room) return @as(i64, n) - it.room;
+    if (!function or n == it.room) return 0;
+    const end = @min(@min(it.room, std.mem.alignForward(u32, it.addr + n, al) - it.addr), @max(n, nextStart(c.starts, it.ours) -% it.ours));
+    const x = (try view(a, &c.in.original, it.addr + n, end - n)) orelse return 0;
+    if (isFill(x)) return 0;
+    var e = x.len;
+    while (e > 0 and (x[e - 1] == 0xcc or x[e - 1] == 0x90)) e -= 1;
+    return -@as(i64, @intCast(e));
 }
 
 /// The first of `starts` after `va` (none when there is none).
