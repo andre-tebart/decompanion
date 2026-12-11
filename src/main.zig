@@ -322,9 +322,10 @@ fn tryVariants(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, r: compa
     if (vs.len == 0) return failMsg(w, error.Failed, try std.fmt.allocPrint(arena, "{s}: no variant (each starts with a line `//-- <label>`)", .{file}));
     const text = try std.Io.Dir.cwd().readFileAlloc(io, u.source, arena, .unlimited);
     const name = coff.undecorate(sym);
-    const span = trial.definition(text, name) catch |e| return failMsg(w, e, try std.fmt.allocPrint(arena, "{s}: {s} of {s} by a plain scan ({s})", .{ u.file, name, if (e == error.Ambiguous) "more than one definition" else "no definition", @errorName(e) }));
+    const span = trial.definition(arena, text, name, try ninja.defines(arena, u)) catch |e| return failMsg(w, e, try std.fmt.allocPrint(arena, "{s}: {s} of {s} by a plain scan ({s})", .{ u.file, name, if (e == error.Ambiguous) "more than one definition the compile may see" else "no definition", @errorName(e) }));
     if (apply) |n| {
         if (n < 1 or n > vs.len) return failMsg(w, error.Failed, try std.fmt.allocPrint(arena, "--apply {d}: the file holds {d} variants", .{ n, vs.len }));
+        if (span.keep.len > 0) return failMsg(w, error.Failed, try std.fmt.allocPrint(arena, "--apply: {s} in {s} has #if branches inside it; apply by hand", .{ name, u.file }));
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = u.source, .data = try trial.replaced(arena, text, span, vs[n - 1].text) });
         try w.print("applied variant {d} {s} to {s}\n", .{ n, vs[n - 1].label, u.file });
         return;

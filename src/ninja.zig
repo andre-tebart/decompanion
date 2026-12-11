@@ -459,6 +459,48 @@ pub fn compileCommand(arena: std.mem.Allocator, u: Unit, src: ?[]const u8, obj: 
     return splice(arena, u.command, edits.items);
 }
 
+/// A macro the compile defines before the source's first line.
+pub const Define = struct { name: []const u8, value: []const u8 };
+
+/// The compile's macros: VC6 CL.EXE's own (_MSC_VER, _WIN32, _M_IX86, _MT / _DLL / _DEBUG by /MT, /MD, /MTd, /MDd,
+/// __cplusplus for C++) and the command line's (`/DNAME`, `/D NAME=VALUE`; a later `/UNAME` drops one).
+pub fn defines(arena: std.mem.Allocator, u: Unit) ![]Define {
+    const w = try words(arena, u.command);
+    const seg = toolSegment(w, "cl") orelse return &.{};
+    var out: std.ArrayList(Define) = .empty;
+    try out.appendSlice(arena, &.{ .{ .name = "_MSC_VER", .value = "1200" }, .{ .name = "_WIN32", .value = "1" }, .{ .name = "_M_IX86", .value = "600" }, .{ .name = "_INTEGRAL_MAX_BITS", .value = "64" } });
+    const ext = std.fs.path.extension(u.source);
+    var cpp = std.ascii.eqlIgnoreCase(ext, ".cpp") or std.ascii.eqlIgnoreCase(ext, ".cxx") or std.ascii.eqlIgnoreCase(ext, ".cc");
+    var k = seg.tool + 1;
+    while (k < seg.end) : (k += 1) {
+        const t = w[k].v;
+        if (t.len == 3 and (t[0] == '/' or t[0] == '-') and std.mem.eql(u8, t[1..], "TP")) cpp = true;
+        if (t.len >= 3 and (t[0] == '/' or t[0] == '-') and (std.mem.eql(u8, t[1..], "MT") or std.mem.eql(u8, t[1..], "MTd") or std.mem.eql(u8, t[1..], "MD") or std.mem.eql(u8, t[1..], "MDd"))) {
+            try out.append(arena, .{ .name = "_MT", .value = "1" });
+            if (t[2] == 'D') try out.append(arena, .{ .name = "_DLL", .value = "1" });
+            if (t[t.len - 1] == 'd') try out.append(arena, .{ .name = "_DEBUG", .value = "1" });
+        }
+        if (t.len < 2 or (t[0] != '/' and t[0] != '-') or (t[1] != 'D' and t[1] != 'U')) continue;
+        var v = t[2..];
+        if (v.len == 0 and k + 1 < seg.end) {
+            k += 1;
+            v = w[k].v;
+        }
+        const eq = std.mem.indexOfAny(u8, v, "=#") orelse v.len;
+        const name = v[0..eq];
+        var n: usize = 0;
+        for (out.items) |d| {
+            if (std.mem.eql(u8, d.name, name)) continue;
+            out.items[n] = d;
+            n += 1;
+        }
+        out.items.len = n;
+        if (t[1] == 'D') try out.append(arena, .{ .name = name, .value = if (eq < v.len) v[eq + 1 ..] else "1" });
+    }
+    if (cpp) try out.append(arena, .{ .name = "__cplusplus", .value = "1" });
+    return out.items;
+}
+
 /// The target's link for a replay: /OUT, /MAP, /IMPLIB and /PDB in `out_dir` (/MAP added when the link has none);
 /// none of these changes the image. (the command, the image, the map)
 pub fn linkCommand(arena: std.mem.Allocator, t: Target, out_dir: []const u8) !struct { command: []const u8, image: []const u8, map: []const u8 } {
@@ -585,4 +627,14 @@ test "replays: the object's words and the source replaced, everything else the b
     t2.command = "LINK.EXE /OUT:x.dll a.obj";
     t2.image = "C:\\p\\out\\x.dll";
     try testing.expectEqualStrings("LINK.EXE /MAP:C:\\s\\x.map /OUT:C:\\s\\x.dll a.obj", (try linkCommand(a, t2, "C:\\s")).command);
+}
+
+test "the compile's macros: CL.EXE's own, /D and /U in order" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const u: Unit = .{ .file = "src/a.c", .source = "C:\\p\\src\\a.c", .object = "", .output = "", .dir = "C:\\p\\build", .command = "cmd /C \"cl.exe /nologo /MT /D A /DB=2 -DC /UA /DD#3 /c ..\\src\\a.c\"", .linked = true };
+    const d = try defines(a.allocator(), u);
+    var got: std.ArrayList(u8) = .empty;
+    for (d) |x| try got.print(a.allocator(), "{s}={s} ", .{ x.name, x.value });
+    try std.testing.expectEqualStrings("_MSC_VER=1200 _WIN32=1 _M_IX86=600 _INTEGRAL_MAX_BITS=64 _MT=1 B=2 C=1 D=3 ", got.items);
 }
