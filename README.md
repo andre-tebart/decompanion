@@ -32,7 +32,7 @@ zig build e2e                          # the end-to-end test: a tiny VC6 project
 
 With `DCP_VC6` and `DCP_NINJA` set, `zig build test` runs the end-to-end test too.
 
-The Rust dcp this one replaces is tag `rust-final`.
+The Rust dcp this one replaces is commit `79908c6`.
 
 ## A project
 
