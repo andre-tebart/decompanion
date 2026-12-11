@@ -18,7 +18,7 @@
 //!   must refer to data equal by these same rules (its own fields followed a few levels deep), whose bytes then count
 //!   as covered (`literal`). Else the reference is unresolved, the field a difference;
 //! - with base relocations in the original (a DLL): each field of ours has one exactly where the original has one;
-//! - no item outgrows its room in the original (up to its next item or library symbol); a function's original ends
+//! - no item outgrows its room in the original (up to its next item); a function's original ends
 //!   where ours does: the bytes after ours up to the function alignment are fill (a contribution may start there,
 //!   unnamed library data for one: the uncovered ranges show what follows).
 //! Else it is `draft`: the bytes not shown equal (a wrong field: the bytes in which the value it must hold differs
@@ -92,7 +92,7 @@ pub const Item = struct {
     unit: ?[]const u8 = null,
     ours: u32 = 0,
     size: u32 = 0, // our extent
-    room: u32 = 0, // the original's: up to its next item or library symbol, or its section's end
+    room: u32 = 0, // the original's: up to its next item, or its section's end
     diff: u32 = 0, // the bytes not shown equal
     first: u32 = none, // the first of them (an offset)
     grow: i64 = 0, // our size less the original's (0: it fits)
@@ -169,6 +169,7 @@ pub const Ctx = struct {
     spans: []Span = &.{}, // placed items by our address
     by_sec: []SecKey = &.{}, // placed items of an object section, by object, section, offset
     libs: []Lib = &.{},
+    starts: []u32 = &.{}, // our map's symbols and placed items, by our address
     our_imports: std.AutoHashMapUnmanaged(u32, pe.Import) = .empty, // by address table slot
     orig_imports: std.AutoHashMapUnmanaged(u32, pe.Import) = .empty,
     orig_sites: []u32 = &.{}, // the original's base relocations (sorted), empty without
@@ -315,6 +316,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
     for (m.symbols, c.kind) |s, k| if (k != .absolute) try starts.append(arena, s.va);
     for (c.items) |it| if (it.placed) try starts.append(arena, it.ours);
     std.mem.sortUnstable(u32, starts.items, {}, std.sort.asc(u32));
+    c.starts = starts.items;
     var libs: std.ArrayList(Lib) = .empty;
     for (m.symbols, c.kind, c.item_of_map) |s, k, i| {
         // a common no object of ours or archive member we read defines (its member holds nothing else of the
@@ -376,13 +378,12 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
         c.our_sites = try sites(arena, in.ours);
     }
 
-    // the original's room of each item
+    // the original's room of each item: up to the next table item. Unnamed library code does not bound it: its
+    // address is ours, the original's only once the layout is (an item grown over it differs there anyway).
     for (c.items, 0..) |*it, i| {
         const s = in.original.sectionOf(it.addr) orelse continue;
         var end = s.va + sectionSize(s);
         if (i + 1 < c.items.len) end = @min(end, c.items[i + 1].addr);
-        const l = firstLibAfter(c.libs, it.addr);
-        if (l < c.libs.len) end = @min(end, c.libs[l].va);
         it.room = end - it.addr;
     }
 
@@ -557,12 +558,12 @@ fn compareItem(c: *const Ctx, w: *Worker, it: *Item, self: u32) !void {
     it.diff = d.n;
     it.first = d.first;
     // the size: no item outgrows its room; a function's original ends where ours does (fill up to the alignment of
-    // its contribution: another one may start there)
+    // its contribution, or up to where our next symbol starts: a contribution of lesser alignment may follow at once)
     if (n > it.room) {
         it.grow = @as(i64, n) - it.room;
     } else if (it.function and n < it.room) {
         const al = if (it.obj == none) function_alignment else alignment(c.in.objects[it.obj].obj.section(it.sec).chars);
-        const end = @min(it.room, std.mem.alignForward(u32, it.addr + n, al) - it.addr);
+        const end = @min(@min(it.room, std.mem.alignForward(u32, it.addr + n, al) - it.addr), @max(n, nextStart(c.starts, it.ours) -% it.ours));
         const tail = try view(a, &c.in.original, it.addr + n, end - n);
         if (tail) |x| if (!isFill(x)) {
             var e = x.len;
@@ -949,13 +950,7 @@ fn sectionSize(s: pe.Section) u32 {
 
 /// The extent of library code at a map symbol: up to the next start, within the map's section contribution.
 fn libSize(c: *const Ctx, starts: []const u32, s: map.Symbol) u32 {
-    var lo: usize = 0;
-    var hi: usize = starts.len;
-    while (lo < hi) {
-        const mid = (lo + hi) / 2;
-        if (starts[mid] <= s.va) lo = mid + 1 else hi = mid;
-    }
-    var end: u32 = if (lo < starts.len) starts[lo] else none;
+    var end = nextStart(starts, s.va);
     if (s.section >= 1 and s.section <= c.in.ours.nsections) {
         const sva = c.in.ours.section(s.section - 1).va;
         for (c.in.map.sections) |g| if (g.index == s.section and g.start <= s.offset and s.offset < g.start + g.length) {
@@ -963,6 +958,17 @@ fn libSize(c: *const Ctx, starts: []const u32, s: map.Symbol) u32 {
         };
     }
     return if (end != none and end > s.va) end - s.va else 0;
+}
+
+/// The first of `starts` after `va` (none when there is none).
+fn nextStart(starts: []const u32, va: u32) u32 {
+    var lo: usize = 0;
+    var hi: usize = starts.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (starts[mid] <= va) lo = mid + 1 else hi = mid;
+    }
+    return if (lo < starts.len) starts[lo] else none;
 }
 
 fn firstLibAfter(libs: []const Lib, va: u32) usize {
