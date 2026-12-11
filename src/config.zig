@@ -8,7 +8,7 @@
 //!   [paths]       name = "directory": `{name}` in the values above stands for it; decompanion.local.toml (beside it,
 //!                 one machine's, [paths] only) overrides them.
 //!
-//! Every other table and key is the Rust dcp's and is skipped. The reader takes the TOML subset these files use:
+//! Every other table is skipped. The reader takes the TOML subset these files use:
 //! `[table]`, `[[array]]`, `key = "basic"`, `key = 'literal'`, `key = ["a", 'b']` (over lines), `# comments`;
 //! other values (numbers, booleans, inline tables) are skipped.
 

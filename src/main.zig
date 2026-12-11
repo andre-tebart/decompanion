@@ -805,5 +805,4 @@ test {
     _ = trial;
     _ = sys;
     _ = cache;
-    _ = @import("xcheck.zig");
 }

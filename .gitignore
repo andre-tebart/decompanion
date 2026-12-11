@@ -1,4 +1,5 @@
 /build/
-/target/
-.dcp/
 .claude/worktrees/
+.zig-cache/
+zig-out/
+zig-pkg/
