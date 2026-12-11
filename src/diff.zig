@@ -2,8 +2,8 @@
 //!
 //! A function: our instructions (our image at our placement) against the original's (at the table's address),
 //! aligned by a longest common subsequence of their texts. A reference reads as a name on both sides: ours by our
-//! relocations (what the field must refer to in the original: a name of the original, so an equal field reads the
-//! same), the original's by its value: an import's slot (`imp:Sleep`), an item or library code (`name`, `name+0x10`),
+//! relocations (an equal field by the original's name, so it reads the same; a differing one by what it refers to in
+//! our image), the original's by its value: an import's slot (`imp:Sleep`), an item or library code (`name`, `name+0x10`),
 //! a string literal (`"text"`), unnamed data after an item (`name+0x2c`). The original's fields read so are its
 //! 4-byte displacements and immediates whose value lies in the image (a DLL: those at its base relocations) and its
 //! branch targets outside the function; a branch inside the function reads `+0x1a` on both sides. An item of no
@@ -73,7 +73,9 @@ fn lines(arena: std.mem.Allocator, c: *const compare.Ctx, d: compare.Detail, it:
         if (relocated) {
             // our relocated fields, by what they must refer to
             for (d.fields) |f| if (f.off >= off and f.off < off + insn.len) {
-                text = try replaceHex(arena, text, f.ours_value, f.ours);
+                // a branch or call into the function itself reads `+0x1a`, as the original's does
+                const name = if (f.ours_value -% base < n) try std.fmt.allocPrint(arena, "+0x{x}", .{f.ours_value - base}) else f.ours;
+                text = try replaceHex(arena, text, f.ours_value, name);
                 named = true;
             };
         }

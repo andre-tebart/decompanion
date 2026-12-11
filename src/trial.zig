@@ -283,7 +283,7 @@ fn expected(t: *Ctx, r: coff.Reloc, a: u32, target: u32, depth: u8) !?u32 {
         // inside the function: the same offset of the original's
         if (s.secnum == t.fn_sec and at -% t.fn_off < t.fn_len) return t.fn_addr +% (at - t.fn_off);
         // a named symbol by its name; one of no item (a string literal) as unnamed data
-        if (s.named() and !s.sectionDefinition() and (s.name.len == 0 or s.name[0] != '$')) if (origOf(t, s.name)) |v| return v +% a;
+        if (s.named() and !s.sectionDefinition() and (s.name.len == 0 or s.name[0] != '$')) if (origOf(t, s.name, false)) |v| return v +% a;
         // a section's or a `$` label's: through the named symbol at or before it, else unnamed data by its bytes
         const sec = t.obj.section(@intCast(s.secnum));
         var syms = t.obj.symbols();
@@ -293,31 +293,34 @@ fn expected(t: *Ctx, r: coff.Reloc, a: u32, target: u32, depth: u8) !?u32 {
             if (x.name.len > 0 and x.name[0] == '$') continue;
             if (best == null or x.value > best.?.value) best = x;
         }
-        if (best) |b| if (origOf(t, b.name)) |v| return v +% (at - b.value);
+        if (best) |b| if (origOf(t, b.name, false)) |v| return v +% (at - b.value);
         if (at >= sec.size or depth >= 4) return null;
         const len = t.marks.dataEnd(sec.number, sec.size, at) - at;
         var o: Outcome = .{ .state = .draft };
         try range(t, sec, at, len, target, depth + 1, &o);
         return if (o.diff == 0) target else null;
     }
-    return if (origOf(t, s.name)) |v| v +% a else null;
+    return if (origOf(t, s.name, true)) |v| v +% a else null;
 }
 
-/// The original address of a symbol of our link by its (decorated) name: an item's (by the map, else a static of
-/// the unit), a library symbol's or a common's without an entry (its own), an absolute symbol's value.
-fn origOf(t: *Ctx, name: []const u8) ?u32 {
+/// The original address of a symbol of our link by its (decorated) name: an absolute symbol's value, an item's
+/// (compare.itemOrig: by the map, an alias included), a static of the unit's; with `raw`, a library symbol's or a
+/// common's without an item at its own address. (Without: a symbol this object defines is then compared by its bytes,
+/// as a COMDAT literal another member's copy of which the link took.)
+fn origOf(t: *Ctx, name: []const u8, raw: bool) ?u32 {
     const c = t.c;
     if (c.absolutes.get(name)) |v| return v;
-    if (c.first.get(name)) |j| {
-        const i = c.item_of_map[j];
-        if (i != compare.none and c.items[i].placed) return c.items[i].addr;
-        if (c.kind[j] != .ours) return c.in.map.symbols[j].va;
-    }
+    if (compare.itemOrig(c, name)) |v| return v;
     const u = coff.undecorate(name);
     for (c.items) |it| {
         const sym = it.name[if (std.mem.indexOfScalar(u8, it.name, ':')) |k| k + 1 else 0..];
         if (std.mem.eql(u8, sym, u) and it.unit != null and std.ascii.eqlIgnoreCase(it.unit.?, t.unit)) return it.addr;
     }
+    if (raw) if (c.first.get(name)) |j| if (c.kind[j] != .ours) {
+        const va = c.in.map.symbols[j].va;
+        if (c.our_imports.contains(va)) return compare.importOrig(c, t.arena, va); // an import's slot: the original's
+        return va;
+    };
     return null;
 }
 

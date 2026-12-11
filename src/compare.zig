@@ -11,12 +11,15 @@
 //! The item is `byte` when, over our extent at the table's address in the original:
 //! - every byte no relocation of ours rewrites is equal;
 //! - every relocated field (DIR32, REL32, DIR32NB) refers to the same thing: our target T lies in our item S (the
-//!   item of the relocation's symbol, else the placed item or library code holding T) at offset d, and the
-//!   original's field refers to table(S) + d (library code: to T itself). A target in no item (a string literal, a
-//!   function's static, a section-relative reference) translates through the nearest placed item at or before it in
-//!   its object section; without one it is unnamed data (up to the next symbol of its section): the original's field
-//!   must refer to data equal by these same rules (its own fields followed a few levels deep), whose bytes then count
-//!   as covered (`literal`). Else the reference is unresolved, the field a difference;
+//!   item of any map symbol of the relocation's symbol's name, else the placed item holding T: an alias such as
+//!   OLDNAMES' `_stricmp` of `__strcmpi`) at offset d, and the original's field refers to table(S) + d. An import's
+//!   address table slot refers to the original's slot of the same import. A target in no item (a string literal, a
+//!   function's static, a COMDAT literal or function another object's copy of which the link took, a library
+//!   member's internal helper) translates through the nearest placed item at or before it in its object section (of
+//!   ours or of an archive member we read); without one it is unnamed (up to the next symbol of its section): the
+//!   original's field must refer to bytes equal by these same rules (its own fields followed a few levels deep),
+//!   which then count as covered (`literal`). Library code no item, object or member gives: T itself. Else the
+//!   reference is unresolved, the field a difference;
 //! - with base relocations in the original (a DLL): each field of ours has one exactly where the original has one;
 //! - no item outgrows its room in the original (up to its next item); a function's original ends
 //!   where ours does: the bytes after ours up to the function alignment are fill (a contribution may start there,
@@ -126,7 +129,7 @@ pub const Result = struct {
 pub const directory_names = [16][]const u8{ "export", "import", "resource", "exception", "security", "basereloc", "debug", "copyright", "globalptr", "tls", "loadconfig", "boundimport", "iat", "delayimport", "com", "reserved" };
 
 const MapKind = enum(u8) { ours, common, library, absolute };
-const Res = union(enum) { unknown, item: u32, library, section: struct { obj: u32, sec: u16 }, none };
+const Res = union(enum) { unknown, item: u32, library, absolute, section: struct { obj: u32, sec: u16 }, none };
 const Iv = struct { lo: u32, hi: u32, kind: Kind };
 const Span = struct { lo: u32, hi: u32, item: u32 };
 const SecKey = struct { key: u64, item: u32 };
@@ -172,6 +175,7 @@ pub const Ctx = struct {
     starts: []u32 = &.{}, // our map's symbols and placed items, by our address
     our_imports: std.AutoHashMapUnmanaged(u32, pe.Import) = .empty, // by address table slot
     orig_imports: std.AutoHashMapUnmanaged(u32, pe.Import) = .empty,
+    orig_slots: std.StringHashMapUnmanaged(u32) = .empty, // the original's slot of an import, by importKey
     orig_sites: []u32 = &.{}, // the original's base relocations (sorted), empty without
     our_sites: []u32 = &.{},
 };
@@ -371,6 +375,8 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
         var it = img.imports();
         while (it.next()) |x| try h.put(arena, x.slot, x);
     }
+    var oi = c.orig_imports.valueIterator();
+    while (oi.next()) |x| try c.orig_slots.put(arena, try importKey(arena, x.*), x.slot);
 
     // the base relocations, when the original has them
     if (in.original.directory(pe.dir.basereloc) != null) {
@@ -567,7 +573,7 @@ fn compareItem(c: *const Ctx, w: *Worker, it: *Item, self: u32) !void {
 
 /// An item of no object (a common, library code of no archive member, what LINK makes for an import): byte for
 /// byte, but an import's address table slot (`__imp__Sleep@4`) is equal when both name the same import, and its
-/// thunk (`_Sleep@4`: `jmp dword ptr [slot]`) when its slot translates to the original's.
+/// thunk (`_Sleep@4`: `jmp dword ptr [slot]`) when its slot is the original's of the same import.
 fn linkerMade(c: *const Ctx, a: std.mem.Allocator, it: *const Item, d: *Diffs) !void {
     if (it.library and it.size == 4) if (c.our_imports.get(it.ours)) |x| {
         const y = c.orig_imports.get(it.addr) orelse return d.add(0, 4);
@@ -581,7 +587,7 @@ fn linkerMade(c: *const Ctx, a: std.mem.Allocator, it: *const Item, d: *Diffs) !
         if (c.our_imports.contains(slot)) {
             const y = (try view(a, &c.in.original, it.addr, 6)) orelse return d.add(0, 6);
             for (0..2) |k| if (x[k] != y[k]) d.add(@intCast(k), 1);
-            const e = if (itemAt(c, slot)) |i| translate(c, i, slot) else slot;
+            const e = importOrig(c, a, slot) orelse slot;
             const n = differing(std.mem.readInt(u32, y[2..6], .little), e);
             if (n > 0) d.add(2, n);
             var rest: Diffs = .{};
@@ -675,12 +681,9 @@ fn compareRange(c: *const Ctx, w: *Worker, k_obj: u32, sec_n: u16, off: u32, n: 
             try d.fields.append(a, k);
         }
         if (d.named) |l| {
-            // the names: what the original's field refers to; ours the same when equal, else what ours must be
+            // the names: what the original's field refers to; ours the same when equal, else what ours refers to
             const theirs = try origName(c, a, target);
-            const mine = if (n_diff == 0) theirs else switch (try expect(c, w, k_obj, r, t, self)) {
-                .addr => |e| try origName(c, a, e),
-                else => try ourName(c, a, t),
-            };
+            const mine = if (n_diff == 0) theirs else try ourName(c, a, t);
             try l.append(a, .{ .off = k, .width = r.width(), .equal = n_diff == 0, .ours = mine, .orig = theirs, .ours_value = t, .orig_value = target });
         }
     }
@@ -778,19 +781,25 @@ fn expect(c: *const Ctx, w: *Worker, k: u32, r: coff.Reloc, t: u32, self: u32) !
     const res = try resolve(c, w, k, r.symbol);
     switch (res) {
         .item => |i| return .{ .addr = translate(c, i, t) },
-        .library => return .{ .addr = t },
+        .absolute => return .{ .addr = t },
         else => {},
     }
+    if (c.our_imports.contains(t)) return if (importOrig(c, w.arena.allocator(), t)) |s| .{ .addr = s } else .none;
     if (self != none and t -% c.items[self].ours < c.items[self].size) return .{ .addr = translate(c, self, t) };
     if (itemAt(c, t)) |i| return .{ .addr = translate(c, i, t) };
+    if (res == .section) if (try inSection(c, res.section, t)) |e| return e;
+    // library code no item holds and no object of ours or member we read defines: at its own address
     const l = firstLibAfter(c.libs, t);
     if (l > 0 and t - c.libs[l - 1].va < c.libs[l - 1].size) return .{ .addr = t };
-    const os = switch (res) {
-        .section => |s| s,
-        else => return .none,
-    };
+    if (res == .library) return .{ .addr = t };
+    return .none;
+}
+
+/// A target in an object section (of ours or of a library member): through the placed item at or before it there,
+/// else unnamed (up to the next symbol of its section), compared by its bytes.
+fn inSection(c: *const Ctx, os: anytype, t: u32) !?Expect {
     const base = c.preps[os.obj].bases[os.sec];
-    if (base == none) return .none;
+    if (base == none) return null;
     const off = t -% base;
     if (preceding(c, os.obj, os.sec, off)) |i| return .{ .addr = c.items[i].addr +% (off - c.items[i].off) };
     // unnamed: up to the next symbol of its section
@@ -800,7 +809,7 @@ fn expect(c: *const Ctx, w: *Worker, k: u32, r: coff.Reloc, t: u32, self: u32) !
         const start = c.preps[os.obj].marks.before(os.sec, off);
         return .{ .unnamed = .{ .obj = os.obj, .sec = os.sec, .off = start, .len = off - start, .at = off - start } };
     }
-    if (off >= sec.size) return .none;
+    if (off >= sec.size) return null;
     return .{ .unnamed = .{ .obj = os.obj, .sec = os.sec, .off = off, .len = c.preps[os.obj].marks.dataEnd(os.sec, sec.size, off) - off } };
 }
 
@@ -820,20 +829,60 @@ fn resolve(c: *const Ctx, w: *Worker, k: u32, index: u32) !Res {
     if (s.secnum > 0 and (!s.external() or c.preps[k].bases[@intCast(s.secnum)] != none)) {
         r = .{ .section = .{ .obj = k, .sec = @intCast(s.secnum) } };
     } else if (s.secnum == -1 or c.absolutes.contains(s.name)) {
-        r = .library; // an absolute symbol: its value
-    } else if (c.first.get(s.name)) |j| {
-        const i = c.item_of_map[j];
-        if (i != none and c.items[i].placed) {
-            r = .{ .item = i };
-        } else if (c.kind[j] != .ours) { // no entry (library code, a common, an absolute symbol): at its own address
-            r = .library;
-        } else if (c.msym[j][0] != none) {
-            const o = c.msym[j][0];
-            r = .{ .section = .{ .obj = o, .sec = @intCast(c.in.objects[o].obj.symbol(c.msym[j][1]).secnum) } };
+        r = .absolute; // its value
+    } else if (c.first.get(s.name)) |j0| {
+        // the name's map symbols: one with an item, else the first defined by an object of ours or a member we read
+        // (its section), else library code, a common, an absolute symbol at its own address. A name with no item of
+        // its own may be an alias of an item's address (OLDNAMES' `_stricmp` of `__strcmpi`): expect() finds the
+        // item holding the address.
+        var j = j0;
+        r = if (c.kind[j0] == .absolute) .absolute else .library;
+        while (j != none) : (j = c.next[j]) {
+            const i = c.item_of_map[j];
+            if (i != none and c.items[i].placed) {
+                r = .{ .item = i };
+                break;
+            }
+        } else {
+            j = j0;
+            while (j != none) : (j = c.next[j]) if (c.msym[j][0] != none) {
+                const o = c.msym[j][0];
+                r = .{ .section = .{ .obj = o, .sec = @intCast(c.in.objects[o].obj.symbol(c.msym[j][1]).secnum) } };
+                break;
+            };
+            if (r != .section and c.kind[j0] == .ours) r = .none;
         }
     }
     cache[index] = r;
     return r;
+}
+
+/// The original's import address table slot of the import whose slot of ours is `t` (null: none, or the original
+/// imports it not).
+pub fn importOrig(c: *const Ctx, a: std.mem.Allocator, t: u32) ?u32 {
+    const x = c.our_imports.get(t) orelse return null;
+    return c.orig_slots.get(importKey(a, x) catch return null);
+}
+
+/// An import's identity: its DLL (any case) and its name or ordinal.
+fn importKey(a: std.mem.Allocator, x: pe.Import) ![]const u8 {
+    const dll = try std.ascii.allocLowerString(a, x.dll);
+    return if (x.name) |n| std.fmt.allocPrint(a, "{s}:{s}", .{ dll, n }) else std.fmt.allocPrint(a, "{s}#{d}", .{ dll, x.ordinal });
+}
+
+/// The original's address of a name of our map through the items: one of the name's map symbols with an item, else
+/// the item holding the name's address (an alias, OLDNAMES' `_stricmp` of `__strcmpi`). Null: no item.
+pub fn itemOrig(c: *const Ctx, name: []const u8) ?u32 {
+    const j0 = c.first.get(name) orelse return null;
+    var j = j0;
+    while (j != none) : (j = c.next[j]) {
+        const i = c.item_of_map[j];
+        if (i != none and c.items[i].placed) return c.items[i].addr;
+    }
+    if (c.kind[j0] == .absolute) return null;
+    const va = c.in.map.symbols[j0].va;
+    const i = itemAt(c, va) orelse return null;
+    return translate(c, i, va);
 }
 
 fn translate(c: *const Ctx, i: u32, t: u32) u32 {
