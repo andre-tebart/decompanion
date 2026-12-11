@@ -25,7 +25,9 @@
 //!   where ours does: the bytes after ours up to the function alignment are fill (a contribution may start there,
 //!   unnamed library data for one: the uncovered ranges show what follows).
 //! Else it is `draft`: the bytes not shown equal (a wrong field: the bytes in which the value it must hold differs
-//! from the original's; all of them when that value is unknown), the first of them, the size difference. `missing`: no symbol of our link; `unplaced`: in our link, not placed by the rules above.
+//! from the original's; all of them when that value is unknown), the first of them, the size difference. `missing`:
+//! no symbol of our link (a function when its address is in a code section of the original's); `unplaced`: in our
+//! link, not placed by the rules above.
 //!
 //! Library code (a map symbol of an archive member, `LIBC:memmove.obj`, an import's `kernel32:KERNEL32.dll`) is not
 //! in the tables: assumed at the original's address, compared there byte for byte up to the next symbol of the map.
@@ -385,9 +387,11 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
     }
 
     // the original's room of each item: up to the next table item. Unnamed library code does not bound it: its
-    // address is ours, the original's only once the layout is (an item grown over it differs there anyway).
+    // address is ours, the original's only once the layout is (an item grown over it differs there anyway). A
+    // missing item's kind: its section's in the original.
     for (c.items, 0..) |*it, i| {
         const s = in.original.sectionOf(it.addr) orelse continue;
+        if (it.state == .missing) it.function = s.code();
         var end = s.va + sectionSize(s);
         if (i + 1 < c.items.len) end = @min(end, c.items[i + 1].addr);
         it.room = end - it.addr;
@@ -1290,6 +1294,7 @@ test "items: byte, missing, unplaced; library code; unnamed data; coverage" {
     @memcpy(orig[0x7b0..0x7b3], "hi\x00");
     const r = try tst.run(a.allocator(), &ours, &orig);
     try std.testing.expectEqual([_]State{ .byte, .byte, .byte, .byte, .missing, .unplaced }, tst.states(r));
+    try std.testing.expect(!r.items[4].function); // missing, its address in the original's data
     try std.testing.expectEqual(@as(u32, 16), r.items[0].size);
     try std.testing.expectEqual(@as(u32, 0x1000_2184), r.items[3].ours); // st: through x's section
     try std.testing.expectEqual(@as(usize, 1), r.libs.len);
