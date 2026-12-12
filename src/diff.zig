@@ -73,8 +73,8 @@ fn lines(arena: std.mem.Allocator, c: *const compare.Ctx, d: compare.Detail, it:
         if (relocated) {
             // our relocated fields, by what they must refer to
             for (d.fields) |f| if (f.off >= off and f.off < off + insn.len) {
-                // a branch or call into the function itself reads `+0x1a`, as the original's does
-                const name = if (f.ours_value -% base < n) try std.fmt.allocPrint(arena, "+0x{x}", .{f.ours_value - base}) else f.ours;
+                // a reference into the function itself reads `+0x1a`, as the original's does
+                const name = if (inner(c, ours, base, n, f.ours_value)) try std.fmt.allocPrint(arena, "+0x{x}", .{f.ours_value - base}) else f.ours;
                 text = try replaceHex(arena, text, f.ours_value, name);
                 named = true;
             };
@@ -86,20 +86,42 @@ fn lines(arena: std.mem.Allocator, c: *const compare.Ctx, d: compare.Detail, it:
             // our constant (a field no relocation rewrites) reads as the original's would: the same value, the same text
             const name = if (relocated)
                 (if (c.orig_sites.len == 0 and v -% c.in.original.base < c.in.original.image_size) try compare.origName(c, arena, v) else continue)
+            else if (inner(c, ours, base, n, v) and reference(c, img, ours, base + off + fl.offset, v))
+                try std.fmt.allocPrint(arena, "+0x{x}", .{v - base})
             else if (!reference(c, img, ours, base + off + fl.offset, v))
                 continue
             else if (ours) try compare.ourName(c, arena, v) else try compare.origName(c, arena, v);
             text = try replaceHex(arena, text, v, name);
         };
         if (!named) if (insn.target()) |t| {
-            const inside = t -% base < n;
-            const name = if (inside) try std.fmt.allocPrint(arena, "+0x{x}", .{t - base}) else if (ours) try compare.ourName(c, arena, t) else try compare.origName(c, arena, t);
+            const name = if (inner(c, ours, base, n, t)) try std.fmt.allocPrint(arena, "+0x{x}", .{t - base}) else if (ours) try compare.ourName(c, arena, t) else try compare.origName(c, arena, t);
             text = try replaceHex(arena, text, t, name);
         };
         try out.append(arena, .{ .off = off, .len = insn.len, .text = text });
         off += insn.len;
     }
     return out.items;
+}
+
+/// An address inside the item's shown bytes (base, n) that no other item (or, in ours, map symbol) starts at: read
+/// as an offset into the item.
+fn inner(c: *const compare.Ctx, ours: bool, base: u32, n: u32, t: u32) bool {
+    if (t -% base >= n) return false;
+    if (t == base) return true;
+    if (ours) {
+        const k = std.sort.lowerBound(u32, c.starts, t, order);
+        return k == c.starts.len or c.starts[k] != t;
+    }
+    const k = std.sort.lowerBound(compare.Item, c.items, t, struct {
+        fn f(v: u32, x: compare.Item) std.math.Order {
+            return std.math.order(v, x.addr);
+        }
+    }.f);
+    return k == c.items.len or c.items[k].addr != t;
+}
+
+fn order(v: u32, x: u32) std.math.Order {
+    return std.math.order(v, x);
 }
 
 /// A 4-byte field value read as a reference: in a DLL a field at a base relocation, else a value in the image.

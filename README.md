@@ -119,7 +119,9 @@ bytes items, library code and unnamed data cover; the rest are gaps by class (`d
 ## Commands
 
 `dcp [--root DIR] <command> [target] ...`: the target is the first `[[target]]` unless named. Output is plain
-lines, addresses `0x%08x`; a command that finds something wrong exits 1 with the reason on standard output.
+lines, addresses `0x%08x`, on standard output. A command that finds something wrong (an item fallen) exits 1 with
+the findings there; one that cannot do its work (no such target, a failed link) exits 1 with the reason on standard
+error, so a redirected output does not hide it.
 
 ### dcp build
 

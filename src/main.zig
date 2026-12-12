@@ -81,8 +81,7 @@ pub fn main(init: std.process.Init) !void {
         return projectCommand(init, w, root, args[1..]) catch |e| switch (e) {
             error.Failed => std.process.exit(1), // the reason already written (fail flushed)
             else => {
-                try w.print("dcp: {s}\n", .{@errorName(e)});
-                w.flush() catch {};
+                _ = failMsg(w, e, "") == error.Failed; // written
                 std.process.exit(1);
             },
         };
@@ -90,8 +89,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len < 3) return fail(w, usage);
     const cmd = args[1];
     const data = std.Io.Dir.cwd().readFileAlloc(init.io, args[2], init.gpa, .unlimited) catch |e| {
-        try w.print("dcp: {s}: {s}\n", .{ args[2], @errorName(e) });
-        return fail(w, "");
+        return failMsg(w, e, try std.fmt.allocPrint(arena, "{s}: {s}", .{ args[2], @errorName(e) }));
     };
     defer init.gpa.free(data);
     if (std.mem.eql(u8, cmd, "dump-pe")) {
@@ -229,8 +227,7 @@ fn projectCommand(init: std.process.Init, w: *std.Io.Writer, root_arg: ?[]const 
         in.summary = false;
         const r = try compare.run(arena, io, in);
         const i = findItem(r, rest[0]) orelse {
-            try w.print("dcp: {s}: no item of the table of {s}\n", .{ rest[0], p.targets[ti].name });
-            return fail(w, "");
+            return failMsg(w, error.Failed, try std.fmt.allocPrint(arena, "{s}: no item of the table of {s}", .{ rest[0], p.targets[ti].name }));
         };
         try compare.one(r, arena, i);
         if (cmd[0] == 'd') {
@@ -697,13 +694,21 @@ fn targetIndex(p: config.Project, name: []const u8) ?usize {
 }
 
 fn failMsg(w: *std.Io.Writer, e: anyerror, msg: []const u8) error{Failed} {
-    w.print("dcp: {s}\n", .{if (msg.len > 0) msg else @errorName(e)}) catch {};
-    return fail(w, "");
+    var buf: [256]u8 = undefined;
+    var o = sys.Stdout.initErr(&buf);
+    w.flush() catch {};
+    o.interface.print("dcp: {s}\n", .{if (msg.len > 0) msg else @errorName(e)}) catch {};
+    o.interface.flush() catch {};
+    return error.Failed;
 }
 
+/// The output so far written, then `msg` to the standard error (what a script redirecting the output still sees).
 fn fail(w: *std.Io.Writer, msg: []const u8) error{Failed} {
-    w.writeAll(msg) catch {};
     w.flush() catch {};
+    var buf: [256]u8 = undefined;
+    var o = sys.Stdout.initErr(&buf);
+    o.interface.writeAll(msg) catch {};
+    o.interface.flush() catch {};
     return error.Failed;
 }
 

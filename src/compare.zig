@@ -175,6 +175,7 @@ pub const Ctx = struct {
     by_sec: []SecKey = &.{}, // placed items of an object section, by object, section, offset
     libs: []Lib = &.{},
     starts: []u32 = &.{}, // our map's symbols and placed items, by our address
+    by_va: []const u64 = &.{}, // our map's symbols by address (va << 32 | index)
     our_imports: std.AutoHashMapUnmanaged(u32, pe.Import) = .empty, // by address table slot
     orig_imports: std.AutoHashMapUnmanaged(u32, pe.Import) = .empty,
     orig_slots: std.StringHashMapUnmanaged(u32) = .empty, // the original's slot of an import, by importKey
@@ -261,14 +262,17 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
     }
 
     // the items' placement and extent
-    var by_va: []const u64 = &.{}; // the map's symbols by address (va << 32 | index), made when needed
+    c.by_va = try byVa(arena, m);
     for (m.symbols, 0..) |s, k| {
         const i = c.item_of_map[k];
         if (i == none) continue;
         const it = &c.items[i];
         switch (c.kind[k]) {
             .ours => {
-                const ms = c.msym[k];
+                // an /OPT:ICF fold's name the map gives the survivor's object (which does not define it): through a
+                // symbol of that object at its address, the survivor
+                var ms = c.msym[k];
+                if (ms[0] == none) ms = alias(&c, m, s);
                 if (ms[0] == none) continue; // its object or symbol not among ours: unplaced
                 it.obj = ms[0];
                 it.sym = ms[1];
@@ -283,14 +287,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, in: Inputs) !Result {
                 // a symbol of an archive member: placed and compared as ours; an alias the member does not define
                 // (OLDNAMES' `_stricmp` for `__stricmp`) through a symbol of the same member at its address
                 var ms = c.msym[k];
-                if (ms[0] == none) {
-                    if (by_va.len == 0) by_va = try byVa(arena, m);
-                    var j = lowerBound64(by_va, @as(u64, s.va) << 32);
-                    while (ms[0] == none and j < by_va.len and by_va[j] >> 32 == s.va) : (j += 1) {
-                        const x: u32 = @truncate(by_va[j]);
-                        if (std.mem.eql(u8, m.symbols[x].object, s.object)) ms = c.msym[x];
-                    }
-                }
+                if (ms[0] == none) ms = alias(&c, m, s);
                 if (ms[0] != none) {
                     it.obj = ms[0];
                     it.sym = ms[1];
@@ -738,13 +735,16 @@ pub fn origName(c: *const Ctx, a: std.mem.Allocator, v: u32) ![]const u8 {
     return std.fmt.allocPrint(a, "0x{x}", .{v});
 }
 
-/// An address of our image by name: an import's slot, a placed item or library code holding it, a string.
+/// An address of our image by name: an import's slot, a placed item or library code holding it, a string, a
+/// symbol of our map at it (the survivor of an /OPT:ICF fold no entry names: its first name).
 pub fn ourName(c: *const Ctx, a: std.mem.Allocator, v: u32) ![]const u8 {
     if (c.our_imports.get(v)) |x| return importName(a, x);
     if (itemAt(c, v)) |i| return plus(a, c.items[i].name, v - c.items[i].ours);
     const l = firstLibAfter(c.libs, v);
     if (l > 0 and v - c.libs[l - 1].va < c.libs[l - 1].size) return plus(a, coff.undecorate(c.libs[l - 1].name), v - c.libs[l - 1].va);
     if (try stringAt(a, &c.in.ours, v)) |s| return s;
+    const j = lowerBound64(c.by_va, @as(u64, v) << 32);
+    if (j < c.by_va.len and c.by_va[j] >> 32 == v) return coff.undecorate(c.in.map.symbols[@as(u32, @truncate(c.by_va[j]))].name);
     return std.fmt.allocPrint(a, "0x{x}", .{v});
 }
 
@@ -1047,6 +1047,16 @@ fn sites(arena: std.mem.Allocator, img: pe.Image) ![]u32 {
 }
 
 /// The map's symbols by address: `va << 32 | index`, sorted.
+/// The object symbol of another map symbol of s's object at s's address (an alias the object does not define).
+fn alias(c: *const Ctx, m: map.Map, s: map.Symbol) [2]u32 {
+    var j = lowerBound64(c.by_va, @as(u64, s.va) << 32);
+    while (j < c.by_va.len and c.by_va[j] >> 32 == s.va) : (j += 1) {
+        const x: u32 = @truncate(c.by_va[j]);
+        if (c.msym[x][0] != none and std.mem.eql(u8, m.symbols[x].object, s.object)) return c.msym[x];
+    }
+    return .{ none, 0 };
+}
+
 fn byVa(arena: std.mem.Allocator, m: map.Map) ![]const u64 {
     const l = try arena.alloc(u64, m.symbols.len);
     for (m.symbols, l, 0..) |s, *x, k| x.* = (@as(u64, s.va) << 32) | k;

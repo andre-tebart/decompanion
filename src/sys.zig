@@ -1,5 +1,5 @@
-//! dcp's own Windows I/O: standard output written through WriteFile on the raw handle, and files read as mapped
-//! views.
+//! dcp's own Windows I/O: standard output and error written through WriteFile on the raw handle, and files read as
+//! mapped views.
 //!
 //! The standard output: a console, a file, or a pipe of any kind. Git Bash (MSYS) hands its programs pipes that may
 //! be overlapped or in non-blocking mode; std's file writer takes a pipe for a synchronous handle and stops there
@@ -34,6 +34,7 @@ extern "kernel32" fn CreateFileMappingW(h: HANDLE, sa: ?*anyopaque, protect: u32
 extern "kernel32" fn MapViewOfFile(h: HANDLE, access: u32, hi: u32, lo: u32, n: usize) callconv(.winapi) ?[*]const u8;
 
 const std_output_handle: u32 = @bitCast(@as(i32, -11));
+const std_error_handle: u32 = @bitCast(@as(i32, -12));
 const file_type_pipe = 3;
 const error_io_pending = 997;
 const error_broken_pipe = 109;
@@ -48,7 +49,16 @@ pub const Stdout = struct {
     closed: bool = false, // the reader went away: the rest is dropped
 
     pub fn init(buffer: []u8) Stdout {
-        const h = GetStdHandle(std_output_handle);
+        return of(buffer, std_output_handle);
+    }
+
+    /// The standard error, the same way (dcp's messages: what went wrong, usage).
+    pub fn initErr(buffer: []u8) Stdout {
+        return of(buffer, std_error_handle);
+    }
+
+    fn of(buffer: []u8, which: u32) Stdout {
+        const h = GetStdHandle(which);
         const valid = h != null and h != windows.INVALID_HANDLE_VALUE;
         return .{
             .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer },
